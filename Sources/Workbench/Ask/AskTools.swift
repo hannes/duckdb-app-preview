@@ -364,6 +364,10 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
     private let subjects: [AskSubject]
     /// What ~ stands for in a path (the conversation says so; tests have a home of their own).
     public var homeDirectory = NSHomeDirectory()
+    /// The files and folders of the conversation (dropped into it or named in it): of the views of files in the
+    /// window's database, the model is told these files' only. `nil`: all of them (no conversation).
+    public var viewFiles: [String]? { get { lock.withLock { files } } set { lock.withLock { files = newValue } } }
+    private var files: [String]?
     /// The question this turn is about, as the person wrote it (for `AskLargeCount`). `nil`: not known.
     public var question: String?
     private let lock = NSLock()
@@ -664,14 +668,19 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
         qualified(database, schema, table, among: .empty)
     }
 
-    /// (Without the app's views of dropped files: the model is told about the files, as it was before there were views.)
-    private func snapshot() async -> CatalogSnapshot { AskFileViews.withoutViews((try? await instance?.catalog.snapshot()) ?? .empty) }
+    private func snapshot() async -> CatalogSnapshot {
+        let all = (try? await instance?.catalog.snapshot()) ?? .empty
+        return viewFiles.map { AskFileViews.only($0, in: all) } ?? all
+    }
+    /// The views of dropped files there are, by what they read (AskFileViews.swift).
+    func viewNames() async -> [String: String] { AskFileViews.names(in: await snapshot()) }
 
     /// A few lines about what there is to ask about, for the prompt's context.
     public func contextSummary() async -> String {
         var lines: [String] = []
         if let instance {
-            let tables = await snapshot().databases.flatMap { database in database.schemas.flatMap { schema in schema.tables.map { (database, schema, $0) } } }
+            // (The files' views are not the database's: they are said with the files.)
+            let tables = await snapshot().databases.filter { !AskFileViews.holdsViews($0) }.flatMap { database in database.schemas.flatMap { schema in schema.tables.map { (database, schema, $0) } } }
             lines.append("Database \"\(instance.databaseName)\"" + (instance.isReadOnly ? " (read-only)" : "") + ": " + (tables.isEmpty ? "no tables yet." : "\(tables.count) tables and views."))
         } else {
             lines.append("No database is open.")
@@ -679,13 +688,15 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
         // What the person added, with what the app can see of it without reading it.
         if !subjects.isEmpty {
             lines.append("The person added \(subjects.count == 1 ? "this" : "these") to ask about; \"it\" and \"the file\" mean \(subjects.count == 1 ? "it" : "them") unless they name something else.")
-            lines.append(AskFileFacts.block(for: subjects.map(\.path), home: homeDirectory))
+            lines.append(AskFileFacts.block(for: subjects.map(\.path), home: homeDirectory, views: await viewNames()))
         }
         return lines.joined(separator: "\n")
     }
 
     private func qualified(_ database: CatalogDatabase, _ schema: CatalogSchema, _ table: CatalogTable, among all: CatalogSnapshot) -> String {
         if database.isMain, schema.name == "main" { return AskSQL.identifier(table.name) }
+        // (A dropped file's view, as a person types it: files.penguins.)
+        if AskFileViews.holdsViews(database), schema.name == "main" { return AskFileViews.qualified(table.name, in: database.name) }
         return (database.isMain ? [schema.name, table.name] : [database.name, schema.name, table.name]).map(AskSQL.identifier).joined(separator: ".")
     }
 
@@ -705,7 +716,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
             }
         }
         if count > 60 { lines.append("... and \(count - 60) more tables.") }
-        for subject in subjects {
+        // (A file that is there as a view stands among the tables.)
+        let views = AskFileViews.names(in: all)
+        for subject in subjects where !AskFileViews.covers(subject.path, views: views) {
             lines.append("\(subject.isFolder ? "folder" : "file") \(subject.name): read it with FROM \(subject.source) (describe_table and sample_rows take the name \(subject.name))")
         }
         if lines.isEmpty { return ToolResult(text: instance == nil ? "No database is open and no file was added. Answer from what you know and the documentation." : "The database has no tables yet, and no file was added.") }
@@ -727,6 +740,8 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
                     var score = database.isMain ? 1 : 0
                     if parts.count >= 2, schema.name.lowercased() == parts[parts.count - 2] { score += 4 } else if schema.name == "main" { score += 1 }
                     if parts.count >= 3, database.name.lowercased() == parts[parts.count - 3] { score += 4 }
+                    // (database.table, as an attached database's main schema is written: files.penguins.)
+                    if parts.count == 2, !database.isMain, schema.name == "main", database.name.lowercased() == parts[0] { score += 4 }
                     if best.map({ score > $0.0 }) ?? true { best = (score, qualified(database, schema, table, among: all), table) }
                 }
             }
@@ -861,7 +876,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
             else if case .fileNotFound = error.cause, let hint = AskListingHint.words(for: sql, home: homeDirectory) { words += "\n" + hint }
             // The one thing to change, for the mistakes that are otherwise made again and again.
             let known = AskAdvice.wantsColumns(words) ? await columns(of: sql) : []
-            if let advice = AskAdvice.words(error: words, sql: sql, columns: known) { words += "\n" + advice }
+            // (A view of a dropped file is read plainly; the advice that gives the reader with options needs the file's path.)
+            let files = AskFileViews.sources(namedIn: sql, views: await viewNames()).map { AskFileFacts.fromHome($0, home: homeDirectory) }
+            if let advice = AskAdvice.words(error: words, sql: sql, columns: known, files: files) { words += "\n" + advice }
             // (Under an error as well: the mistake is the pattern, whatever DuckDB made of it. Not when it matched no file.)
             if case .noFilesMatch = error.cause {} else { words += await mixedWords(for: sql) }
             return ToolResult(text: words, isError: true)

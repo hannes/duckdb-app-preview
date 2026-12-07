@@ -216,8 +216,9 @@ private func call(_ name: String, _ arguments: [String: String] = [:]) -> ToolCa
         let assistant = try #require(ask.assistant as? MockAssistant)
 
         // Each kind of file: a turn at once, named after the file; the model is given what the app saw and how to read it.
-        for (name, kind, reader) in [("ducks.csv", "CSV", "FROM '\(folder.path)/ducks.csv' LIMIT 5"), ("ducks.csv.gz", "CSV, compressed with gzip", "FROM '\(folder.path)/ducks.csv.gz' LIMIT 5"),
-                                     ("ducks.parquet", "Parquet", "FROM '\(folder.path)/ducks.parquet' LIMIT 5"), ("ducks.json", "JSON", "FROM '\(folder.path)/ducks.json' LIMIT 5")] {
+        // (How to read it: by the view the app made of it, AskFileViews.swift; four files of one name are ducks, ducks_2, ...)
+        for (name, kind, reader) in [("ducks.csv", "CSV", "It is the view files.ducks.\n  Look at it with: FROM files.ducks LIMIT 5"), ("ducks.csv.gz", "CSV, compressed with gzip", "FROM files.ducks_2 LIMIT 5"),
+                                     ("ducks.parquet", "Parquet", "FROM files.ducks_3 LIMIT 5"), ("ducks.json", "JSON", "FROM files.ducks_4 LIMIT 5")] {
             let id = try #require(ask.investigate([folder.appendingPathComponent(name)]))
             #expect(ask.isRunning && ask.turns.last?.question == name)
             await ask.waitUntilIdle()

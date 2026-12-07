@@ -776,7 +776,7 @@ through the decision: the file does not exist yet.
 **The files as views, for the SQL editor** (`Sources/Workbench/Ask/AskFileViews.swift`: a schema of views on the
 files that are dropped, so that they can be seen in the query editor). Whatever way files
 come to a conversation (a drop, Open…, the sample, the queue, a conversation that comes back with its window or from the
-terminal), the app makes a view of each in a database in memory that it attaches to the window's instance,
+terminal, a path that a question names), the app makes a view of each in a database in memory that it attaches to the window's instance,
 `ATTACH ':memory:' AS files (READ_WRITE)`: the sidebar lists `files` with its views by itself
 (`onCatalogMayHaveChanged`), and `FROM files.penguins` works in every query tab. Not DuckDB's temporary catalog: 2.0.1
 takes no schema there ("Cannot create non-temporary entry"), a temporary view is seen only by the connection that made
@@ -788,11 +788,29 @@ the person's is called `files`. A view is `FROM '<path>'` (quotes doubled, `[`, 
 name the file's as an identifier that needs no quotes (`ais-2025-06-30.csv.zst`: `ais_2025_06_30`; `_2` when taken), its
 comment the path: by it a file that is given again finds its view. A folder is grouped as the Files block groups it: a
 file alone is a view, a series is one view over its pattern (named after the folder when it holds nothing else). They
-are made on a session of their own beside the turn, five seconds a file at most; one that cannot be made is left out
-and nothing is said. A view stays when its file is taken off the conversation or the conversation is closed (a query
-tab may be reading it). The model hears nothing of this: its tools' catalog leaves the database out
-(`AskFileViews.withoutViews`), it reads files by their paths as before, and its statements are read-only there as
-everywhere. `--render-shots <dir> --ask --only views` draws it.
+are made on a session of their own, five seconds a file and twenty a drop at most; one that cannot be made is left
+out and nothing is said. A view stays when its file is taken off the conversation or the conversation is closed (a query
+tab may be reading it).
+
+The model is told the views' names and writes them itself; no statement is rewritten for showing. A file that has its
+view is a table to it. The views stand in its list of tables
+like any other (`files.penguins (view) -- <path>` with the columns; the digest's and the tools' own entry for the file is
+left out then), and the Files block gives the statements that read the file with the view's name where it gave them
+with the path, and says once which view the file is: "File <path>: Parquet, 4 KB (...). It is the view files.penguins."
+then "Look at it with: FROM files.penguins LIMIT 5 ..." (`AskFileFacts.lines(views:)`; a folder's lines name the view
+of each file and series). A file or folder that a question names gets its views the same way before the model is
+asked, and is told in the same words (what "names" means is `AskFileFacts.paths`, unchanged: a word that begins with `/`
+or `~`, quoted or not, and is there on disk; so a pattern with `*`, an `https://` or `s3://` address and a path with
+nothing at it get no view; the paths in the app's own words about a drop are not looked at). A file without a view is
+said by its path, word for word as before; so is whatever the model finds on the disk itself during a turn. Of the
+views in the window's database a conversation is told its own files' only: what was dropped into it or named in one of
+its questions (`AskConversationModel.ownFiles`, `AskTools.viewFiles`, `AskFileViews.only`); the views of another
+conversation's files stay where they are, for the query tabs. The working method (`LlamaAgentPrompt.method`)
+is unchanged. A turn waits for the views that are being made before it reads what there is, so the model is never told
+of a view that is not there, and what it is told does not change within a turn. Under an error of a statement that
+reads a view, the advice that gives the reader with options has the file's path (`AskFileViews.sources(namedIn:)`).
+The model's statements are read-only in `files` as everywhere. `--ask` makes the views for `drop:<path>` and for a path in a question the same way.
+`--render-shots <dir> --ask --only views` draws it.
 
 The start page of a conversation (`Sources/DuckDB/Ask/AskStartPage.swift`; a model is ready
 and nothing has been asked: a new, empty conversation tab shows it too) is, from the top: the

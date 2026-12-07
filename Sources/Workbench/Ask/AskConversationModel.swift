@@ -154,7 +154,7 @@ public final class AskConversationModel {
         self.persistence = persistence
         session = try? instance.newSession()
         // What the conversation is about has its views in this database too (a window that came back, or came back from the terminal).
-        makeFileViews(for: subjects.map(\.path))
+        makeFileViews(for: ownFiles)
     }
 
     /// The instance goes (the window closes, the terminal takes the file): what runs is
@@ -237,6 +237,7 @@ public final class AskConversationModel {
                 defer { line?.leave(id) }
                 guard let tools = await self?.toolsOnceTheDatabaseIsThere(for: id, waits: settling, syntax: syntax) else { return }
                 guard let question = await self?.prepared(instruction, for: id, with: prepare) else { return }
+                await self?.takeFiles(prepare == nil ? AskFileFacts.paths(in: question, home: self?.homeInEffect ?? NSHomeDirectory()) : [], tools: tools)
                 if settling { self?.progress("Reading the tables…") }
                 await self?.runPipeline(id, question: question, entry: entry, brief: brief, previous: previous, assistant: assistant, tools: tools)
             }
@@ -251,8 +252,6 @@ public final class AskConversationModel {
             if settling { self?.progress("Thinking…") }
             // What there is, in full: the same for every question of the conversation (the stable head of the prompt).
             tools.question = question
-            let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens))
-            let context = await tools.contextSummary() + "\nThe person's home folder is \(self?.homeInEffect ?? NSHomeDirectory()) (~ stands for it in a path)." + "\n\n" + schema
             // Files the question names: what the app sees of them goes along with the question (the subjects' are in the context).
             var named = AskFileFacts.paths(in: question, home: self?.homeInEffect ?? NSHomeDirectory()).filter { path in !(self?.subjects.contains { $0.path == path } ?? false) }
             // A follow-up that names no file is about the files named before ("which was the coldest day in there?"): their
@@ -263,8 +262,13 @@ public final class AskConversationModel {
                 let before = self.turns.dropLast().reversed().flatMap { AskFileFacts.paths(in: $0.question, home: home) }
                 named = before.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(3).filter { path in !self.subjects.contains { $0.path == path } }
             }
+            // A file the person names gets its view as a dropped one does, before the model reads what there is (not what
+            // the app's own words about a drop name).
+            await self?.takeFiles(prepare == nil ? named : [], tools: tools)
+            let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens))
+            let context = await tools.contextSummary() + "\nThe person's home folder is \(self?.homeInEffect ?? NSHomeDirectory()) (~ stands for it in a path)." + "\n\n" + schema
             let columns = named.isEmpty ? "" : await tools.columnFacts(for: named)
-            let asked = named.isEmpty ? question : question + "\n\n" + AskFileFacts.block(for: named, home: self?.homeInEffect ?? NSHomeDirectory()) + (columns.isEmpty ? "" : "\n" + columns)
+            let asked = named.isEmpty ? question : question + "\n\n" + AskFileFacts.block(for: named, home: self?.homeInEffect ?? NSHomeDirectory(), views: await tools.viewNames()) + (columns.isEmpty ? "" : "\n" + columns)
             let request = AskRequest(model: entry.id, question: asked, history: Array(history), brief: brief, context: context, maxToolCalls: self?.maxToolCalls ?? 8)
             let started = Date()
             var last: AssistantEvent?
@@ -312,6 +316,8 @@ public final class AskConversationModel {
                 if let before { progress(before) }
             }
         }
+        // The model is told of the views of dropped files: the ones that are being made are there first, or are not to be.
+        await waitForFileViews()
         return makeTools(syntax: syntax)
     }
 
@@ -319,6 +325,7 @@ public final class AskConversationModel {
         let tools = AskTools(instance: instance, session: session, syntax: syntax, policy: AskPolicy.policy(from: basePolicy), knowledge: knowledge,
                              subjects: subjects, firstResult: nextResult)
         tools.homeDirectory = homeInEffect
+        tools.viewFiles = viewFiles
         self.tools = tools
         return tools
     }
@@ -596,9 +603,9 @@ public final class AskConversationModel {
         return true
     }
 
-    /// The files as views, for the SQL editor (AskFileViews.swift): made by the app in the background, on a session of
-    /// their own; the sidebar is told when there are new ones. The turn does not wait for them, and nothing is said
-    /// when one cannot be made.
+    /// The files as views, for the SQL editor and for the model (AskFileViews.swift): made by the app on a session of
+    /// their own; the sidebar is told when there are new ones. A turn waits for them before it reads what there is
+    /// (`toolsOnceTheDatabaseIsThere`), and nothing is said when one cannot be made: that file is read by its path.
     func makeFileViews(for paths: [String]) {
         guard let instance, !paths.isEmpty else { return }
         let home = homeInEffect, before = fileViewsTask
@@ -611,8 +618,37 @@ public final class AskConversationModel {
         }
     }
 
-    /// The views of what was dropped so far are there, or could not be made (tests, pictures).
+    /// The files and folders that belong to this conversation: what it is about, what was dropped into it, and what
+    /// its questions name (as `AskFileFacts.paths` finds them: paths that are there on disk).
+    var ownFiles: [String] {
+        let home = homeInEffect
+        let all = subjects.map(\.path) + turns.flatMap { ($0.dropped ?? []) + AskFileFacts.paths(in: $0.question, home: home) }
+        return all.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+    }
+
+    /// The same, with the folders its archives were unpacked into: whose views the model is told about.
+    private var viewFiles: [String] {
+        let own = ownFiles
+        return own + own.compactMap { AskFileFacts.facts(of: $0, home: homeInEffect).unpacked }
+    }
+
+    /// Files a question names get their views; then the tools know which views are this conversation's.
+    private func takeFiles(_ paths: [String], tools: AskTools) async {
+        if !paths.isEmpty {
+            makeFileViews(for: paths)
+            await waitForFileViews()
+        }
+        tools.viewFiles = viewFiles
+    }
+
+    /// The views of what was dropped so far are there, or could not be made.
     public func waitForFileViews() async { await fileViewsTask?.value }
+
+    /// The views of dropped files there are in the window's database, by what they read.
+    func fileViewNames() async -> [String: String] {
+        guard let instance, let snapshot = try? await instance.catalog.snapshot() else { return [:] }
+        return AskFileViews.names(in: snapshot)
+    }
 
     /// What the conversation is about from now on (a drop replaces what it was about before).
     func setSubjects(_ new: [AskSubject]) {
