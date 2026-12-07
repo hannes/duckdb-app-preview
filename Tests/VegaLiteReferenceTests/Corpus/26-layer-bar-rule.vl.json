@@ -1,0 +1,63 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "day": "Mon",
+    "orders": 31
+   },
+   {
+    "day": "Tue",
+    "orders": 47
+   },
+   {
+    "day": "Wed",
+    "orders": 52
+   },
+   {
+    "day": "Thu",
+    "orders": 38
+   },
+   {
+    "day": "Fri",
+    "orders": 61
+   },
+   {
+    "day": "Sat",
+    "orders": 85
+   },
+   {
+    "day": "Sun",
+    "orders": 74
+   }
+  ]
+ },
+ "layer": [
+  {
+   "mark": "bar",
+   "encoding": {
+    "x": {
+     "field": "day",
+     "type": "nominal"
+    },
+    "y": {
+     "field": "orders",
+     "type": "quantitative"
+    }
+   }
+  },
+  {
+   "mark": {
+    "type": "rule",
+    "color": "firebrick"
+   },
+   "encoding": {
+    "y": {
+     "field": "orders",
+     "type": "quantitative",
+     "aggregate": "mean"
+    }
+   }
+  }
+ ]
+}

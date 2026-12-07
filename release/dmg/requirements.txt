@@ -1,0 +1,16 @@
+# What release/dmg/dmg_layout.py needs beyond the standard library: two small pure-Python
+# packages (MIT licence, same author) that write Finder's .DS_Store file and the alias and
+# bookmark records in it. They are how the disk image gets its window layout without Finder
+# (no AppleScript, no GUI session).
+#
+# Installed into a virtual environment inside the job's workspace, never on the machine:
+#   python3 -m venv .venv-release
+#   .venv-release/bin/python -m pip install --require-hashes --only-binary :all: --no-deps --no-compile \
+#     -r release/dmg/requirements.txt
+#
+# Pinned with the hash of each wheel. To update:
+# `pip download --only-binary :all: --no-deps -d wheels ds_store mac_alias`, then `pip hash wheels/*`.
+ds-store==1.3.1 \
+    --hash=sha256:fbacbb0bd5193ab3e66e5a47fff63619f15e374ffbec8ae29744251a6c8f05b5
+mac-alias==2.2.2 \
+    --hash=sha256:504ab8ac546f35bbd75ad014d6ad977c426660aa721f2cd3acf3dc2f664141bd

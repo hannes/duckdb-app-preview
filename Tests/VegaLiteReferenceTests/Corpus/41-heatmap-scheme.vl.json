@@ -1,0 +1,102 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "weekday": "Mon",
+    "slot": "morning",
+    "load": 50
+   },
+   {
+    "weekday": "Mon",
+    "slot": "noon",
+    "load": 46
+   },
+   {
+    "weekday": "Mon",
+    "slot": "evening",
+    "load": 84
+   },
+   {
+    "weekday": "Tue",
+    "slot": "morning",
+    "load": 77
+   },
+   {
+    "weekday": "Tue",
+    "slot": "noon",
+    "load": 19
+   },
+   {
+    "weekday": "Tue",
+    "slot": "evening",
+    "load": 22
+   },
+   {
+    "weekday": "Wed",
+    "slot": "morning",
+    "load": 10
+   },
+   {
+    "weekday": "Wed",
+    "slot": "noon",
+    "load": 50
+   },
+   {
+    "weekday": "Wed",
+    "slot": "evening",
+    "load": 89
+   },
+   {
+    "weekday": "Thu",
+    "slot": "morning",
+    "load": 87
+   },
+   {
+    "weekday": "Thu",
+    "slot": "noon",
+    "load": 19
+   },
+   {
+    "weekday": "Thu",
+    "slot": "evening",
+    "load": 24
+   },
+   {
+    "weekday": "Fri",
+    "slot": "morning",
+    "load": 78
+   },
+   {
+    "weekday": "Fri",
+    "slot": "noon",
+    "load": 72
+   },
+   {
+    "weekday": "Fri",
+    "slot": "evening",
+    "load": 18
+   }
+  ]
+ },
+ "mark": "rect",
+ "encoding": {
+  "x": {
+   "field": "weekday",
+   "type": "ordinal",
+   "sort": null
+  },
+  "y": {
+   "field": "slot",
+   "type": "ordinal",
+   "sort": null
+  },
+  "color": {
+   "field": "load",
+   "type": "quantitative",
+   "scale": {
+    "scheme": "viridis"
+   }
+  }
+ }
+}

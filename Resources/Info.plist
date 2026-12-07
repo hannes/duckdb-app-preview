@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>DuckDB</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.duckdb.DuckDB</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>DuckDB</string>
+	<key>CFBundleDisplayName</key>
+	<string>DuckDB</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- Placeholders. scripts/build-app.sh stamps both from release/release.env
+	     (release/set-version.sh): short version = the app's own version (APP_VERSION, 0.1.0),
+	     bundle version = the app's running build number (APP_BUILD, 18), which is what Sparkle
+	     compares. Neither is the version of the DuckDB inside. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<!-- A regular app with a Dock icon: it stays open for as long as it has a window. (A run
+	     started with "check-for-updates" by `duckdb` in a shell makes itself an accessory
+	     without a Dock icon; see Sources/DuckDB/App.swift.) -->
+	<!-- UI mode: what the app is asked to open (double click in the Finder, Open With, a drop
+	     on the Dock icon, `open -a`; Sources/DuckDB/Window/AppHooks.swift) is taken for what
+	     it is: a database file opens in a database window, every other file and every folder
+	     goes to the conversation of the window in front (Sources/Workbench/OpenDecision.swift).
+	     ".duckdb" is the app's own type; ".db" and ".ddb" are claimed as an alternative only,
+	     since other programs use those extensions too; the data files DuckDB reads are offered
+	     under Open With, as a viewer; any other file or folder can be dropped on the Dock
+	     icon, and the app is never proposed for it (rank None). -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>DuckDB Database</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.duckdb.database</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Database File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>db</string>
+				<string>ddb</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Data File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>csv</string>
+				<string>tsv</string>
+				<string>parquet</string>
+				<string>json</string>
+				<string>jsonl</string>
+				<string>ndjson</string>
+				<string>xlsx</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>File or Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.data</string>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.duckdb.database</string>
+			<key>UTTypeDescription</key>
+			<string>DuckDB Database</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.database</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>duckdb</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright 2018-2026 Stichting DuckDB Foundation. MIT licence.</string>
+	<!-- Sparkle. scripts/build-app.sh adds SUFeedURL and replaces the key with the values in
+	     release/release.env; a bundle without them has no updater.
+	     The app looks for updates by itself (SUEnableAutomaticChecks; Sparkle's own interval,
+	     once a day), but never downloads or installs one by itself (SUAllowsAutomaticUpdates
+	     off, which also takes the "Automatically download and install updates" box out of
+	     Sparkle's window): installing relaunches the app, and that ends what runs in its
+	     windows, so it only happens when the person at the window says so. -->
+	<key>SUPublicEDKey</key>
+	<string>REPLACE_WITH_SPARKLE_PUBLIC_ED_KEY</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+</dict>
+</plist>

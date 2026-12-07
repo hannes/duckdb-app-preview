@@ -1,0 +1,33 @@
+{
+  "_comment": "The DMG window, in Finder's coordinates: points, origin at the top left of the window's content, y down. Icon positions are icon centres. window.width/height is the content (the background picture's size); Finder's stored window bounds add titleBarHeight. Read by make-background.swift (art and preview) and dmg_layout.py (.DS_Store). volumeName is a template: {version} is the app's version, so that images of different versions mount side by side and can be told apart.",
+  "volumeName": "DuckDB {version}",
+  "window": {
+    "x": 200,
+    "y": 120,
+    "width": 660,
+    "height": 400,
+    "titleBarHeight": 28
+  },
+  "iconSize": 128,
+  "textSize": 13,
+  "app": {
+    "name": "DuckDB.app",
+    "x": 165,
+    "y": 180
+  },
+  "applications": {
+    "name": "Applications",
+    "x": 495,
+    "y": 180
+  },
+  "arrow": {
+    "fromX": 262,
+    "toX": 398,
+    "y": 180
+  },
+  "caption": {
+    "text": "Drag DuckDB to Applications",
+    "y": 322
+  },
+  "background": ".background/background.tiff"
+}

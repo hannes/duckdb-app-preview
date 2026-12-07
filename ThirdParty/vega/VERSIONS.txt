@@ -1,0 +1,45 @@
+Charts: what Sources/VegaLite was ported from, and what its tests compare against.
+
+Nothing of this is in the repository or in the app as JavaScript. The sources were read as
+text (never built, never run through npm) to port the algorithms the chart subset needs into
+Swift; every ported file names its original in its first lines. The two minified bundles are
+fetched by scripts/fetch-vega-reference.sh into build/vega-ref and are run only by the tests
+(Tests/VegaLiteReferenceTests) and by scripts/chart-reference.sh and scripts/chart-fixtures.sh,
+in the system's JavaScriptCore, as the reference the Swift renderer is held against.
+
+Sources (sha256 of the archive as downloaded; unpack each into build/vega-src/<name>/):
+
+vega 6.4.0             BSD-3-Clause  https://github.com/vega/vega/archive/refs/tags/v6.4.0.tar.gz
+                       1053de7bc6a89017ed5a79d55d4cad56712ef19da863de2000e72000b04b5993
+vega-lite 6.5.0        BSD-3-Clause  https://github.com/vega/vega-lite/archive/refs/tags/v6.5.0.tar.gz
+                       063de9ac9f99e21da86958c82525680c041e654d9be0a7298ca431452ef2647f
+d3-array 3.2.4         ISC           https://registry.npmjs.org/d3-array/-/d3-array-3.2.4.tgz
+                       6dbf3f2be39e48f86775be6e166a5d3e5a585ca7144453cd6ad1912f5ae4417f
+d3-color 3.1.0         ISC           https://registry.npmjs.org/d3-color/-/d3-color-3.1.0.tgz
+                       d41bbcd99dd4f00e696546bffc73fed9b8fb6c3354905b6ea1721bff25f33b42
+d3-format 3.1.2        ISC           https://registry.npmjs.org/d3-format/-/d3-format-3.1.2.tgz
+                       5bc80e685f5707846d9405e8fd7aec4425960d83cc98200bb94d64d6e6f63c10
+d3-interpolate 3.0.1   ISC           https://registry.npmjs.org/d3-interpolate/-/d3-interpolate-3.0.1.tgz
+                       7e8df78d233cd102a0bb518658dc0b7d5c38442b6f2dbc8b95ffc14ba87c7c33
+d3-path 3.1.0          ISC           https://registry.npmjs.org/d3-path/-/d3-path-3.1.0.tgz
+                       94e9b69f82f113ed4ada36703c05f6b7406723c55affe2a443d69729d6d5da14
+d3-scale 4.0.2         ISC           https://registry.npmjs.org/d3-scale/-/d3-scale-4.0.2.tgz
+                       bf50a1f34ba0e6fa25cb7ae902abe0b9e2f85ced39fdca7b18fbe863fbaa39a7
+d3-scale-chromatic 3.1.0  ISC        https://registry.npmjs.org/d3-scale-chromatic/-/d3-scale-chromatic-3.1.0.tgz
+                       2573f980e0acbbecc919f5c5fdf7cd3a8110eda2497da7b94ae303fab9c32aa4
+d3-shape 3.2.0         ISC           https://registry.npmjs.org/d3-shape/-/d3-shape-3.2.0.tgz
+                       8b4b2bc9daa99a957abe17656c5944fd3f28efb88f788e6b4fdba346cb80e602
+d3-time 3.1.0          ISC           https://registry.npmjs.org/d3-time/-/d3-time-3.1.0.tgz
+                       a9f2c8e177b76e7068e7c9c77722c4924c71c9e54f9b1e245d27ef11b28dbc08
+d3-time-format 4.1.0   ISC           https://registry.npmjs.org/d3-time-format/-/d3-time-format-4.1.0.tgz
+                       46f1492ef6be8afe04a844876a644a4a964da7f87937e90e93f9585acff9d30e
+
+Reference bundles (tests only; sha256):
+
+vega.min.js 6.4.0        https://cdn.jsdelivr.net/npm/vega@6.4.0/build/vega.min.js
+                         8f6a3587cf8d4f42c7e08120e3eb05d067e746d554e39d2dcf52acc0bd5ba28f
+vega-lite.min.js 6.5.0   https://cdn.jsdelivr.net/npm/vega-lite@6.5.0/build/vega-lite.min.js
+                         83e215e84e308ee8688fa6503ba0f1cf8a3c05c0d61df2841a0b92bf86809e00
+
+Licences: vega-LICENSE.txt, vega-lite-LICENSE.txt and d3-LICENSES.txt beside this file; the
+app carries them in Contents/Resources/Licenses.
