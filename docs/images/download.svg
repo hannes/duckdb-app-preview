@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="52" viewBox="0 0 300 52" role="img" aria-label="Download DuckDB: latest release, macOS 13 or later, Apple silicon and Intel">
+  <title>Download DuckDB</title>
+  <rect width="300" height="52" rx="10" fill="#1A1A1A"/>
+  <g fill="none" stroke="#FFF100" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M28 13v18"/>
+    <path d="M20 24l8 8 8-8"/>
+    <path d="M18 39h20"/>
+  </g>
+  <text x="54" y="23" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="600">Download DuckDB</text>
+  <text x="54" y="40" fill="#FFFFFF" fill-opacity="0.75" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">latest release · macOS 13+ · Apple silicon and Intel</text>
+</svg>

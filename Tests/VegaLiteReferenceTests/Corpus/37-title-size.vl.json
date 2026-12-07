@@ -1,0 +1,51 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "title": "Orders by weekday",
+ "width": 320,
+ "height": 160,
+ "data": {
+  "values": [
+   {
+    "day": "Mon",
+    "orders": 31
+   },
+   {
+    "day": "Tue",
+    "orders": 47
+   },
+   {
+    "day": "Wed",
+    "orders": 52
+   },
+   {
+    "day": "Thu",
+    "orders": 38
+   },
+   {
+    "day": "Fri",
+    "orders": 61
+   },
+   {
+    "day": "Sat",
+    "orders": 85
+   },
+   {
+    "day": "Sun",
+    "orders": 74
+   }
+  ]
+ },
+ "mark": "bar",
+ "encoding": {
+  "x": {
+   "field": "day",
+   "type": "nominal",
+   "sort": null
+  },
+  "y": {
+   "field": "orders",
+   "type": "quantitative",
+   "title": "Orders"
+  }
+ }
+}

@@ -1,0 +1,168 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "region": "North",
+    "product": "Tea",
+    "revenue": 63.26,
+    "units": 21
+   },
+   {
+    "region": "North",
+    "product": "Tea",
+    "revenue": 83.24,
+    "units": 9
+   },
+   {
+    "region": "North",
+    "product": "Coffee",
+    "revenue": 148.74,
+    "units": 55
+   },
+   {
+    "region": "North",
+    "product": "Coffee",
+    "revenue": 35.32,
+    "units": 48
+   },
+   {
+    "region": "North",
+    "product": "Cocoa",
+    "revenue": 38.66,
+    "units": 17
+   },
+   {
+    "region": "North",
+    "product": "Cocoa",
+    "revenue": 161.79,
+    "units": 21
+   },
+   {
+    "region": "South",
+    "product": "Tea",
+    "revenue": 84.67,
+    "units": 26
+   },
+   {
+    "region": "South",
+    "product": "Tea",
+    "revenue": 113.3,
+    "units": 43
+   },
+   {
+    "region": "South",
+    "product": "Coffee",
+    "revenue": 90.64,
+    "units": 33
+   },
+   {
+    "region": "South",
+    "product": "Coffee",
+    "revenue": 140.32,
+    "units": 28
+   },
+   {
+    "region": "South",
+    "product": "Cocoa",
+    "revenue": 42.83,
+    "units": 48
+   },
+   {
+    "region": "South",
+    "product": "Cocoa",
+    "revenue": 159.12,
+    "units": 7
+   },
+   {
+    "region": "East",
+    "product": "Tea",
+    "revenue": 74.68,
+    "units": 12
+   },
+   {
+    "region": "East",
+    "product": "Tea",
+    "revenue": 123.71,
+    "units": 8
+   },
+   {
+    "region": "East",
+    "product": "Coffee",
+    "revenue": 85.07,
+    "units": 60
+   },
+   {
+    "region": "East",
+    "product": "Coffee",
+    "revenue": 165.21,
+    "units": 48
+   },
+   {
+    "region": "East",
+    "product": "Cocoa",
+    "revenue": 194.11,
+    "units": 7
+   },
+   {
+    "region": "East",
+    "product": "Cocoa",
+    "revenue": 85.22,
+    "units": 51
+   },
+   {
+    "region": "West",
+    "product": "Tea",
+    "revenue": 25.74,
+    "units": 17
+   },
+   {
+    "region": "West",
+    "product": "Tea",
+    "revenue": 174.71,
+    "units": 15
+   },
+   {
+    "region": "West",
+    "product": "Coffee",
+    "revenue": 70.89,
+    "units": 57
+   },
+   {
+    "region": "West",
+    "product": "Coffee",
+    "revenue": 155.14,
+    "units": 61
+   },
+   {
+    "region": "West",
+    "product": "Cocoa",
+    "revenue": 150.59,
+    "units": 14
+   },
+   {
+    "region": "West",
+    "product": "Cocoa",
+    "revenue": 103.18,
+    "units": 40
+   }
+  ]
+ },
+ "mark": "bar",
+ "encoding": {
+  "x": {
+   "field": "region",
+   "type": "nominal"
+  },
+  "y": {
+   "field": "revenue",
+   "type": "quantitative",
+   "aggregate": "sum",
+   "stack": "normalize"
+  },
+  "color": {
+   "field": "product",
+   "type": "nominal"
+  }
+ }
+}

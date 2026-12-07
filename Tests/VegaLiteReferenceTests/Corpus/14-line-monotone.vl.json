@@ -1,0 +1,171 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "day": "2024-01-01T00:00:00",
+    "visits": 219,
+    "site": "web"
+   },
+   {
+    "day": "2024-01-04T00:00:00",
+    "visits": 208,
+    "site": "app"
+   },
+   {
+    "day": "2024-01-07T00:00:00",
+    "visits": 280,
+    "site": "web"
+   },
+   {
+    "day": "2024-01-10T00:00:00",
+    "visits": 203,
+    "site": "app"
+   },
+   {
+    "day": "2024-01-13T00:00:00",
+    "visits": 234,
+    "site": "web"
+   },
+   {
+    "day": "2024-01-16T00:00:00",
+    "visits": 233,
+    "site": "app"
+   },
+   {
+    "day": "2024-01-19T00:00:00",
+    "visits": 223,
+    "site": "web"
+   },
+   {
+    "day": "2024-01-22T00:00:00",
+    "visits": 277,
+    "site": "app"
+   },
+   {
+    "day": "2024-01-25T00:00:00",
+    "visits": 214,
+    "site": "web"
+   },
+   {
+    "day": "2024-01-28T00:00:00",
+    "visits": 216,
+    "site": "app"
+   },
+   {
+    "day": "2024-01-31T00:00:00",
+    "visits": 280,
+    "site": "web"
+   },
+   {
+    "day": "2024-02-03T00:00:00",
+    "visits": 283,
+    "site": "app"
+   },
+   {
+    "day": "2024-02-06T00:00:00",
+    "visits": 244,
+    "site": "web"
+   },
+   {
+    "day": "2024-02-09T00:00:00",
+    "visits": 249,
+    "site": "app"
+   },
+   {
+    "day": "2024-02-12T00:00:00",
+    "visits": 218,
+    "site": "web"
+   },
+   {
+    "day": "2024-02-15T00:00:00",
+    "visits": 271,
+    "site": "app"
+   },
+   {
+    "day": "2024-02-18T00:00:00",
+    "visits": 222,
+    "site": "web"
+   },
+   {
+    "day": "2024-02-21T00:00:00",
+    "visits": 252,
+    "site": "app"
+   },
+   {
+    "day": "2024-02-24T00:00:00",
+    "visits": 223,
+    "site": "web"
+   },
+   {
+    "day": "2024-02-27T00:00:00",
+    "visits": 269,
+    "site": "app"
+   },
+   {
+    "day": "2024-03-01T00:00:00",
+    "visits": 279,
+    "site": "web"
+   },
+   {
+    "day": "2024-03-04T00:00:00",
+    "visits": 269,
+    "site": "app"
+   },
+   {
+    "day": "2024-03-07T00:00:00",
+    "visits": 256,
+    "site": "web"
+   },
+   {
+    "day": "2024-03-10T00:00:00",
+    "visits": 294,
+    "site": "app"
+   },
+   {
+    "day": "2024-03-13T00:00:00",
+    "visits": 229,
+    "site": "web"
+   },
+   {
+    "day": "2024-03-16T00:00:00",
+    "visits": 244,
+    "site": "app"
+   },
+   {
+    "day": "2024-03-19T00:00:00",
+    "visits": 256,
+    "site": "web"
+   },
+   {
+    "day": "2024-03-22T00:00:00",
+    "visits": 268,
+    "site": "app"
+   },
+   {
+    "day": "2024-03-25T00:00:00",
+    "visits": 287,
+    "site": "web"
+   },
+   {
+    "day": "2024-03-28T00:00:00",
+    "visits": 284,
+    "site": "app"
+   }
+  ]
+ },
+ "mark": {
+  "type": "line",
+  "interpolate": "monotone"
+ },
+ "encoding": {
+  "x": {
+   "field": "day",
+   "type": "temporal"
+  },
+  "y": {
+   "field": "visits",
+   "type": "quantitative"
+  }
+ }
+}

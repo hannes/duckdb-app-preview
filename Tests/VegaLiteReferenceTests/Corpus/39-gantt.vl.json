@@ -1,0 +1,41 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "task": "A",
+    "start": 1,
+    "end": 4
+   },
+   {
+    "task": "B",
+    "start": 3,
+    "end": 9
+   },
+   {
+    "task": "C",
+    "start": 8,
+    "end": 12
+   },
+   {
+    "task": "D",
+    "start": 5,
+    "end": 7
+   }
+  ]
+ },
+ "mark": "bar",
+ "encoding": {
+  "y": {
+   "field": "task",
+   "type": "nominal"
+  },
+  "x": {
+   "field": "start",
+   "type": "quantitative"
+  },
+  "x2": {
+   "field": "end"
+  }
+ }
+}

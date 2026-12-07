@@ -1,0 +1,4 @@
+module CDuckDB {
+    header "shim.h"
+    export *
+}

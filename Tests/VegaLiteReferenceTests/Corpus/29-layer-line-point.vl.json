@@ -1,0 +1,88 @@
+{
+ "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+ "data": {
+  "values": [
+   {
+    "date": "2021-01-01T00:00:00",
+    "revenue": 109.52,
+    "region": "North"
+   },
+   {
+    "date": "2021-02-01T00:00:00",
+    "revenue": 133.28,
+    "region": "South"
+   },
+   {
+    "date": "2021-03-01T00:00:00",
+    "revenue": 117.72,
+    "region": "East"
+   },
+   {
+    "date": "2021-04-01T00:00:00",
+    "revenue": 146.12,
+    "region": "North"
+   },
+   {
+    "date": "2021-05-01T00:00:00",
+    "revenue": 144.66,
+    "region": "South"
+   },
+   {
+    "date": "2021-06-01T00:00:00",
+    "revenue": 134.41,
+    "region": "East"
+   },
+   {
+    "date": "2021-07-01T00:00:00",
+    "revenue": 143.96,
+    "region": "North"
+   },
+   {
+    "date": "2021-08-01T00:00:00",
+    "revenue": 136.83,
+    "region": "South"
+   },
+   {
+    "date": "2021-09-01T00:00:00",
+    "revenue": 134.05,
+    "region": "East"
+   },
+   {
+    "date": "2021-10-01T00:00:00",
+    "revenue": 170.76,
+    "region": "North"
+   },
+   {
+    "date": "2021-11-01T00:00:00",
+    "revenue": 142.61,
+    "region": "South"
+   },
+   {
+    "date": "2021-12-01T00:00:00",
+    "revenue": 150.47,
+    "region": "East"
+   }
+  ]
+ },
+ "layer": [
+  {
+   "mark": "line"
+  },
+  {
+   "mark": {
+    "type": "point",
+    "filled": true
+   }
+  }
+ ],
+ "encoding": {
+  "x": {
+   "field": "date",
+   "type": "temporal"
+  },
+  "y": {
+   "field": "revenue",
+   "type": "quantitative"
+  }
+ }
+}

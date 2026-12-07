@@ -1,0 +1,77 @@
+// What the list of models says while a model downloads: the bytes, the time it will still
+// take at the pace of the last while, where the file comes from, and what a failure leaves.
+// The clock is the test's: no test waits for time to pass.
+import Assistant
+import Foundation
+import Testing
+@testable import Workbench
+
+@Suite @MainActor struct TheDownloadInTheListOfModels {
+    private let id = "slide-rule-12b"
+    private let total: Int64 = 7_400_000_000
+
+    private func row(_ setup: ModelSetupModel) -> ModelSetupModel.Row? { setup.rows.first { $0.id == id } }
+
+    /// The model hears of this state at this second.
+    private func tell(_ setup: ModelSetupModel, _ library: MockModelLibrary, _ state: ModelState, at second: Double, _ time: Clock) async {
+        time.now = second
+        let heard = AsyncStream<Void>.makeStream()
+        let token = setup.observe { heard.continuation.yield() }
+        library.set(state, for: id)
+        for await _ in heard.stream { break }
+        setup.stopObserving(token)
+    }
+
+    private final class Clock { var now = 0.0 }
+
+    @Test func theTimeLeftIsSaidOnceThePaceIsKnownAndForgottenAtAPause() async {
+        let library = MockModelLibrary()
+        let setup = ModelSetupModel(library: library, settings: AskSettings(store: UserDefaults(suiteName: "model-download-display-\(UUID().uuidString)")!))
+        let time = Clock()
+        setup.clock = { time.now }
+        // (The list is read first: what is told before would be answered by that reading.)
+        let loaded = AsyncStream<Void>.makeStream()
+        let token = setup.observe { loaded.continuation.yield() }
+        setup.start()
+        for await _ in loaded.stream { break }
+        setup.stopObserving(token)
+        await tell(setup, library, .downloading(received: 0, total: total, isPaused: false), at: 100, time)
+        #expect(row(setup)?.status == "0 MB of 7.4 GB" && row(setup)?.secondsLeft == nil)
+        // One second says little.
+        await tell(setup, library, .downloading(received: 20_000_000, total: total, isPaused: false), at: 101, time)
+        #expect(row(setup)?.secondsLeft == nil)
+        // 20 MB a second: 7.2 GB take six minutes.
+        await tell(setup, library, .downloading(received: 200_000_000, total: total, isPaused: false), at: 110, time)
+        #expect(row(setup)?.secondsLeft == 360 && row(setup)?.status == "200 MB of 7.4 GB · about 6 minutes left")
+        // The pace is that of the last twenty seconds: the connection became ten times slower.
+        await tell(setup, library, .downloading(received: 240_000_000, total: total, isPaused: false), at: 130, time)
+        await tell(setup, library, .downloading(received: 260_000_000, total: total, isPaused: false), at: 140, time)
+        #expect(row(setup)?.secondsLeft == 7_140_000_000 / 2_000_000 && row(setup)?.status == "260 MB of 7.4 GB · about 1 hour left")
+        // Paused: no promise; and a resume measures anew.
+        await tell(setup, library, .downloading(received: 260_000_000, total: total, isPaused: true), at: 141, time)
+        #expect(row(setup)?.status == "Paused at 260 MB of 7.4 GB" && row(setup)?.secondsLeft == nil)
+        await tell(setup, library, .downloading(received: 260_000_000, total: total, isPaused: false), at: 500, time)
+        #expect(row(setup)?.secondsLeft == nil)
+        await tell(setup, library, .failed(.network("the connection broke."), received: 300_000_000), at: 501, time)
+        #expect(row(setup)?.status == "The download stopped: the connection broke. 300 MB are kept.")
+    }
+
+    @Test func theTimeLeftIsSaidInRoundWords() {
+        #expect(DownloadPace.words(secondsLeft: 12) == "less than a minute left")
+        #expect(DownloadPace.words(secondsLeft: 61) == "about 1 minute left")
+        #expect(DownloadPace.words(secondsLeft: 1_500) == "about 25 minutes left")
+        #expect(DownloadPace.words(secondsLeft: 3_590) == "about 1 hour left")
+        #expect(DownloadPace.words(secondsLeft: 4_900) == "about 1 hour 20 minutes left")
+        #expect(DownloadPace.words(secondsLeft: 7_300) == "about 2 hours left")
+    }
+
+    @Test func aModelSaysWhereItsFileComesFromUntilItIsHere() {
+        var entry = MockModelLibrary.catalogue[1]
+        entry.source = "huggingface.co/example/Slide-Rule-12B-GGUF"
+        var row = ModelSetupModel.Row(entry: entry, state: .notDownloaded, isRecommended: true, fits: true, isChosen: false)
+        #expect(row.origin == "Downloaded from huggingface.co/example/Slide-Rule-12B-GGUF, then checked against its published checksum.")
+        row.state = .ready
+        #expect(row.origin == nil)
+        #expect(ModelSetupModel.Row(entry: MockModelLibrary.catalogue[1], state: .notDownloaded, isRecommended: true, fits: true, isChosen: false).origin == nil)
+    }
+}

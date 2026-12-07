@@ -1,0 +1,12 @@
+.DS_Store
+*.pyc
+__pycache__/
+# Notarization settings and anything else that is local to one Mac. Never committed.
+.local/
+# SwiftPM, the fetched DuckDB CLI, the assembled app.
+.build/
+build/
+# What a release produces.
+dist/
+# The virtual environment of release/dmg/requirements.txt.
+.venv-release/
