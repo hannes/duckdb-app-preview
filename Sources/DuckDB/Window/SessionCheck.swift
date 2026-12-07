@@ -12,9 +12,15 @@
 //                and a `verify` after it must find everything
 //   quit-log     the app's own account of why it went: SIGPIPE does not end it, and a signal that
 //                does (SIGTERM, sent by itself) is in the log with its sender before the process is gone
+//   quit-timing[:model|answering|statement]  how long a quit takes, through NSApp.terminate as ⌘Q goes: a scratch
+//                window with a table and a window on a database file with changes in it; `model` with the
+//                real model loaded and idle (DUCKDB_APP_MODEL_PATH names its file), `answering` while it
+//                writes an answer, `statement` while a statement runs in the editor. The steps and
+//                their times are in the quit log of the home in effect, which must not be the account's
 //   verify       starts again as a launch does, and compares what came back with what was
 //                written down; prints "session check: PASSED" or what differs
 import AppKit
+import AssistantLlama
 import DuckDBEngine
 import LauncherCore
 import Workbench
@@ -51,7 +57,7 @@ extension Shots {
         }
     }
 
-    private static func coordinator(_ options: Options, keepingFrames: Bool = false) throws -> WorkbenchCoordinator {
+    private static func coordinator(_ options: Options, keepingFrames: Bool = false, ask: AskServices? = nil) throws -> WorkbenchCoordinator {
         let appSettings = AppSettings()
         let settings = WorkbenchSettings()
         // Scratch databases in files: the table has to be there after a kill.
@@ -62,7 +68,7 @@ extension Shots {
         let coordinator = WorkbenchCoordinator(appSettings: appSettings, settings: settings) {
             var made = base
             made.settings = settings
-            made.ask = AskShots.sessionServices
+            made.ask = ask ?? AskShots.sessionServices
             let store = SessionStore(directory: options.home.appendingPathComponent("Session"))
             let tabs = TabStore(directory: options.home.appendingPathComponent("Tabs"))
             tabs.backing = store
@@ -84,6 +90,7 @@ extension Shots {
     }
 
     static func sessionCheck(_ phase: String, _ options: Options) async throws {
+        if phase.hasPrefix("quit-timing") { return try await quitTiming(String(phase.split(separator: ":").dropFirst().first ?? ""), options) }
         let expectationFile = options.home.appendingPathComponent("session-check.json")
         let coordinator = try coordinator(options, keepingFrames: phase == "verify" || phase.hasPrefix("quit-at-once"))
         switch phase {
@@ -326,6 +333,90 @@ extension Shots {
         default:
             throw Failure(description: "unknown phase \(phase)")
         }
+    }
+
+    /// `--session-check quit-timing[:<what>]`: see the head of this file. The quit is NSApp.terminate's:
+    /// the notification every part of the app hears, then exit() with its handlers.
+    private static func quitTiming(_ given: String, _ options: Options) async throws {
+        let what = given == "plain" ? "" : given
+        guard Surroundings.homeIsIsolated else { throw Failure(description: "quit timing: only with a home directory of its own (CFFIXED_USER_HOME, HOME)") }
+        QuitLog.begin()
+        // (Heard before the model's helper hears it, as the app's delegate is: it is there first.)
+        final class Hook: @unchecked Sendable { var quit: () -> Void = {} }
+        let hook = Hook()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in hook.quit() }
+        var services = AskShots.sessionServices
+        var runtime: LlamaRuntime?
+        if what == "model" || what == "answering" {
+            guard let made = LlamaRuntime.make(home: Surroundings.home), made.library.hasReadyModel else { throw Failure(description: "quit timing: no helper or no model (DUCKDB_APP_MODEL_PATH)") }
+            runtime = made
+            services = AskServices(assistant: made.assistant, library: made.library, knowledge: AskServices.documentation())
+            services.opensNewWindowsAsking = false
+        }
+        let coordinator = try coordinator(options, ask: services)
+        hook.quit = { MainActor.assumeIsolated {
+            QuitClock.begin()
+            QuitLog.quitting("a check of the quit (\(what.isEmpty ? "plain" : what)), \(coordinator.windows.count) database windows")
+            QuitClock.done("log")
+            coordinator.quit()
+            // Nothing here takes long: two small databases, a statement or an answer that is interrupted. (Before the
+            // engine's halt stopped waiting for a lock of its own, and the helper was waited for: more than three seconds.)
+            let took = QuitClock.elapsed
+            print("quit timing: the quit took \(took) ms")
+            if took > 1500 {
+                print("shots: FAILED: quit timing: the quit took \(took) ms; the quit log has the steps")
+                fflush(stdout)
+                exit(1)
+            }
+            fflush(stdout)
+        } }
+        for name in ["Session", "Tabs", "results", "scratch"] { try? FileManager.default.removeItem(at: options.home.appendingPathComponent(name)) }
+        let file = options.home.appendingPathComponent("quit-timing.duckdb")
+        guard coordinator.openFirstWindow(testInput: []) else { throw Failure(description: "no first window") }
+        try await settle(coordinator)
+        let scratch = coordinator.windows[0]
+        setText(scratch, "CREATE TABLE ducks AS SELECT range AS id FROM range(42);\nSELECT count(*) FROM ducks;\n")
+        try await runAndWait(scratch, all: true)
+        coordinator.open(file)
+        try await wait("the second window") { coordinator.windows.count == 2 }
+        try await settle(coordinator)
+        let second = coordinator.windows[1]
+        // Changes that are in the file's write-ahead log when the app quits: closing the database has them to put away.
+        setText(second, "CREATE TABLE IF NOT EXISTS visits AS SELECT range AS id, 'duck ' || range AS name FROM range(2000000);\nINSERT INTO visits SELECT range, 'goose ' || range FROM range(200000);\nSELECT count(*) AS n FROM visits;\n")
+        try await runAndWait(second, all: true)
+        try await waitForRows(second)
+        if let runtime {
+            guard scratch.model.ask.ask("How many ducks are there?") != nil else { throw Failure(description: "quit timing: the question could not be asked") }
+            let began = Date()
+            while !(await runtime.assistant.helper.isRunning) {
+                if Date().timeIntervalSince(began) > 180 { throw Failure(description: "quit timing: the model did not load: \(scratch.model.ask.turns.last?.answer ?? "")") }
+                await pause(0.05)
+            }
+            print("quit timing: the model is loaded (\(String(format: "%.1f", Date().timeIntervalSince(began))) s), helper \(runtime.assistant.helper.processIdentifier ?? 0)")
+            await pause(1.5)
+            if what == "model" {
+                scratch.model.ask.cancel()
+                await scratch.model.ask.waitUntilIdle()
+                await pause(0.5)
+                guard await runtime.assistant.helper.isRunning else { throw Failure(description: "quit timing: the helper ended with the turn") }
+            } else {
+                guard scratch.model.ask.isRunning else { throw Failure(description: "quit timing: the answer was over before the quit: \(scratch.model.ask.turns.last?.answer ?? "")") }
+            }
+        }
+        if what == "statement" {
+            second.model.selectedTab?.run([StatementSpan(index: 0, range: 0..<10, text: "SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3")])
+            await pause(1)
+            guard second.model.selectedTab?.isRunning == true else { throw Failure(description: "quit timing: the statement does not run") }
+        }
+        await pause(0.5)
+        print("quit timing: quitting (\(what.isEmpty ? "plain" : what))")
+        fflush(stdout)
+        // As a key press or a menu item gets there: from the run loop, not from a block of the main queue (which
+        // this code is in: the main queue runs nothing else while one of its blocks is waiting).
+        let timer = Timer(timeInterval: 0, repeats: false) { _ in MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        RunLoop.main.add(timer, forMode: .common)
+        await pause(30)
+        throw Failure(description: "quit timing: the app did not quit")
     }
 
     /// `--session-check open-build`, then `open-verify`: the one Open for files, folders and

@@ -207,7 +207,10 @@ final class ModelsViewController: NSViewController {
         done.isHidden = onDone == nil
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        let foot = AskTheme.stack([importButton, memory, spacer, done], vertical: false, spacing: 12, alignment: .centerY)
+        // (As a sheet; in the Settings window the pane has its own.)
+        let help = HelpButton(.models)
+        help.isHidden = onDone == nil
+        let foot = AskTheme.stack([importButton, memory, spacer, help, done], vertical: false, spacing: 12, alignment: .centerY)
         message.isHidden = true
         let stack = AskTheme.stack([title, about, list, message, foot], spacing: 12)
         let root = NSView()

@@ -539,6 +539,10 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
 
     /// For screenshots: the details of some operators open.
     func openExecutionDetails(ofRows indexes: [Int]) { execution.openDetails(ofRows: indexes) }
+    func zoomExecution(toFit: Bool) { if toFit { execution.zoomToFit() } else { execution.setMagnification(1) } }
+    func selectRankedOperator(_ place: Int) { execution.selectRanked(place) }
+    func setExecutionRun(_ place: Int, open: Bool) { execution.setRun(place, open: open) }
+    func selectRankedOperatorInsideRun() -> Bool { execution.selectRankedInsideRun() }
 
     /// For screenshots: the Execution side.
     func showExecution(_ shows: Bool) {

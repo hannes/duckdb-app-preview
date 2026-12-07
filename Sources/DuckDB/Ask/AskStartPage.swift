@@ -40,7 +40,12 @@ final class AskStartPageView: NSStackView {
         spacing = 12
         translatesAutoresizingMaskIntoConstraints = false
 
-        addArrangedSubview(WorkbenchTheme.label("Tell me about my data", size: 22, weight: .semibold))
+        let heading = WorkbenchTheme.label("Tell me about my data", size: 22, weight: .semibold)
+        addArrangedSubview(heading)
+        // Beside the heading, outside the stack's own arrangement: the page is as tall and as wide as without it.
+        let help = HelpButton(.askStart)
+        addSubview(help)
+        NSLayoutConstraint.activate([help.leadingAnchor.constraint(equalTo: heading.trailingAnchor, constant: 8), help.centerYAnchor.constraint(equalTo: heading.centerYAnchor, constant: 1)])
         let words = "Ask questions about your data, in plain language. Your data and questions never leave this computer. Or just ask how something works in DuckDB."
         let subtitle = AskTheme.label(AskTheme.attributed([.text(words)], color: .secondaryLabelColor), selectable: false)
         subtitle.alignment = .center

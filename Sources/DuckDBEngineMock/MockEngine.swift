@@ -593,7 +593,8 @@ final class MockSession: Session, @unchecked Sendable {
             case .select:
                 lock.withLock { profile = MockSession.cannedProfile }
                 let result = MockResult.make(for: words, engine: instance.engine, limit: nil).counted(by: instance.ledger, owner: instance)
-                result.profile = ResultProfile(operators: MockSession.cannedProfile, statistics: RunStatistics(seconds: 0.71, cpuSeconds: 7.4, blockedSeconds: 0.02, rowsReturned: result.rowCount),
+                // (The canned plan is one plan for every statement: its figures are those of the plan, not of the canned rows.)
+                result.profile = ResultProfile(operators: MockSession.cannedProfile, statistics: RunStatistics(seconds: 0.71, cpuSeconds: 7.4, blockedSeconds: 0.02, rowsReturned: MockSession.cannedProfile.rows),
                                                isPreview: false, rowLimit: nil)
                 // Kept, when the instance has a persistent store and the query was not inside a transaction.
                 if !isInTransaction { instance.keep(result, statement: statement.text, words: words, elapsed: Date().timeIntervalSinceReferenceDate - started) }
@@ -645,7 +646,8 @@ final class MockSession: Session, @unchecked Sendable {
                 OperatorProfile(name: node.name, seconds: node.seconds / 400, rows: min(node.rows, policy.rowLimit), rowsScanned: node.rowsScanned.map { min($0, policy.rowLimit * 3) },
                                 details: node.details, children: node.children.map(limited))
             }
-            result.profile = ResultProfile(operators: limited(MockSession.cannedProfile), statistics: RunStatistics(seconds: 0.004, cpuSeconds: 0.01, rowsReturned: result.rowCount),
+            let plan = limited(MockSession.cannedProfile)
+            result.profile = ResultProfile(operators: plan, statistics: RunStatistics(seconds: 0.004, cpuSeconds: 0.01, rowsReturned: plan.rows),
                                            isPreview: true, rowLimit: policy.rowLimit)
             return .result(result)
         }

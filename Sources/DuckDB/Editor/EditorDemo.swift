@@ -127,10 +127,8 @@ enum EditorDemo {
 
     /// Settings that are not the person's own: the demo and its pictures always look the same.
     static func settings(fontSize: Double = 13) -> AppSettings {
-        let name = "org.duckdb.DuckDB.editor-demo"
-        let store = UserDefaults(suiteName: name) ?? .standard
-        store.removePersistentDomain(forName: name)
-        let settings = AppSettings(store: store)
+        // (In memory: nothing is written to the account's preferences.)
+        let settings = AppSettings(store: ShotDefaults(file: nil))
         settings.fontSize = fontSize
         return settings
     }

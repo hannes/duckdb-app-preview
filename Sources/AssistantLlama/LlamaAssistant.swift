@@ -28,7 +28,9 @@ public final class LlamaAssistant: Assistant, @unchecked Sendable {
     private var reporter: (@Sendable (LlamaDraftReport) -> Void)?
     private var traceFolder: URL?
     private var agent = true
-    private var agentBudget = 180.0
+    /// How long one question may take as an agent, unless set otherwise (`agentSeconds`). The help quotes it.
+    public static let defaultAgentSeconds = 180.0
+    private var agentBudget = LlamaAssistant.defaultAgentSeconds
     private var traced = 0
 
     /// - Parameters:

@@ -53,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.mainMenu = makeMenu()
         // UI-MODE HOOK: the menus of the database windows, and what they ask of the app.
         if let menu = NSApp.mainMenu { workbench.installMenus(in: menu) }
+        // The help names the commands and their keys as the menu bar has them now, before any is renamed for a window.
+        HelpWindowController.menu = HelpMenuReader.read(NSApp.mainMenu)
         workbench.onWindowClosed = { [weak self] in self?.quitIfIdle() }
         workbench.openTerminalWindow = { [weak self] in self?.newWindow(nil) }
         applyAppearance()
@@ -91,6 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             Timeline.note("updater started")
             Timeline.watchTheMainThread()
             if Surroundings.testCheckNow { self.updaterController?.updater.checkForUpdatesInBackground() }
+            if let seconds = Surroundings.testQuitAfter {
+                // (A timer of the run loop, as a key press comes from the run loop: not a block of the main queue.)
+                let timer = Timer(timeInterval: max(0, seconds), repeats: false) { _ in MainActor.assumeIsolated { NSApp.terminate(nil) } }
+                RunLoop.main.add(timer, forMode: .common)
+            }
         }
     }
 
@@ -167,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Who asks, before anything else: the person (⌘Q, the menu, the Dock), the system (log out, restart), an update,
         // or the app itself (then the line before this one says why).
+        QuitClock.asked()
         let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value
         QuitLog.note("asked to quit: cause \(quitCause)\(sender.map { ", by pid \($0)" } ?? ""), event \(NSApp.currentEvent.map { "\($0.type.rawValue)" } ?? "none"); from: " + QuitLog.caller(skipping: 0))
         if workbench.isQuitting { return .terminateNow }      // UI-MODE HOOK: asked again while the clean-up of a quit runs: no second question
@@ -193,13 +201,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// What runs in the windows ends as it does when a terminal window is closed.
     func applicationWillTerminate(_ notification: Notification) {
+        QuitClock.begin()
         QuitLog.quitting("applicationWillTerminate, \(windows.count) terminal and \(workbench.windows.count) database windows")
         Timeline.write()
-        workbench.vanish(with: windows.map(\.window))      // UI-MODE HOOK: every window leaves the screen at once; nothing shows or moves while the clean-up runs
-        for window in windows { window.hangUp() }
-        AskServices.stopDownloadsForExit()      // UI-MODE HOOK: a model that is being downloaded stops where it is; nothing is waited for
-        workbench.shutDown()      // UI-MODE HOOK: texts written, instances closed
-        workbench.haltEngineForExit()      // UI-MODE HOOK: nothing of the engine is at work or starting when the process exits
+        QuitClock.done("log")
+        workbench.quit(with: windows)      // UI-MODE HOOK: every window leaves the screen at once, then the clean-up behind them (texts written, instances closed, the engine at rest)
     }
 
     private func quitIfIdle() {
@@ -374,6 +380,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func openClientDocumentation(_ sender: Any?) {
         NSWorkspace.shared.open(URL(string: "https://duckdb.org/docs/stable/clients/cli/overview")!)
+    }
+
+    @objc func showHelp(_ sender: Any?) {
+        HelpWindowController.show()
     }
 
     @objc func showAbout(_ sender: Any?) {
@@ -552,7 +562,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: menu
 
-    private func makeMenu() -> NSMenu {
+    /// (Not private: the tests of the help read the menu bar this builds.)
+    func makeMenu() -> NSMenu {
         let main = NSMenu()
         func submenu(_ title: String) -> NSMenu {
             let item = NSMenuItem()
@@ -631,6 +642,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.windowsMenu = window
 
         let help = submenu("Help")
+        // The built-in help (Sources/DuckDB/Help): in the app, nothing is fetched. The system puts its search field for menu commands above it.
+        add(help, "\(AppIdentity.name) Help", #selector(showHelp(_:)), "?")
+        help.addItem(.separator())
         add(help, "DuckDB Documentation", #selector(openDocumentation(_:)))
         add(help, "The Command Line Client", #selector(openClientDocumentation(_:)))
         NSApp.helpMenu = help

@@ -91,6 +91,17 @@ enum AskTheme {
                 code[.font] = NSFont.monospacedSystemFont(ofSize: size - 1, weight: .regular)
                 code[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.12)
                 out.append(NSAttributedString(string: text, attributes: code))
+            case .italic(let text):
+                var italic = base
+                italic[.font] = NSFontManager.shared.convert(NSFont.systemFont(ofSize: size, weight: weight), toHaveTrait: .italicFontMask)
+                out.append(NSAttributedString(string: text, attributes: italic))
+            case .link(let text, let destination):
+                var link = base
+                // (The destination as written; the view that shows it decides what a click does. A link's own colour,
+                // not the text view's default: that one is underlined.)
+                link[.link] = destination
+                link[.foregroundColor] = NSColor.linkColor
+                out.append(NSAttributedString(string: text, attributes: link))
             case .citation(_, let number):
                 var mark = base
                 mark[.font] = NSFont.systemFont(ofSize: size - 4, weight: .medium)
@@ -157,6 +168,7 @@ final class CodeBoxView: NSView {
     private let label = AskTheme.label(NSAttributedString())
     private var text = ""
     private var isSQL = false
+    private var asWritten = false
     private let syntax: SQLSyntax?
 
     init(syntax: SQLSyntax?) {
@@ -171,9 +183,11 @@ final class CodeBoxView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ text: String, isSQL: Bool) {
+    /// - Parameter asWritten: SQL keeps its lines as they are (a page of the help); else it is laid out as the editor would.
+    func show(_ text: String, isSQL: Bool, asWritten: Bool = false) {
         self.text = text
         self.isSQL = isSQL
+        self.asWritten = asWritten
         paint()
     }
 
@@ -182,7 +196,7 @@ final class CodeBoxView: NSView {
         layer?.backgroundColor = theme.background.cgColor
         if isSQL, let syntax {
             // Laid out as the SQL editor lays it out; `text` stays the statement as written (Copy, Open in SQL Editor).
-            label.attributedStringValue = AskTheme.sql(AskSQLDisplay.shared.text(text, syntax: syntax), syntax: syntax, appearance: effectiveAppearance)
+            label.attributedStringValue = AskTheme.sql(asWritten ? text : AskSQLDisplay.shared.text(text, syntax: syntax), syntax: syntax, appearance: effectiveAppearance)
         } else {
             label.attributedStringValue = NSAttributedString(string: text, attributes: [.font: AskTheme.codeFont, .foregroundColor: theme.foreground])
         }

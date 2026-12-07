@@ -10,6 +10,10 @@ public enum ProseInline: Equatable, Sendable {
     case bold(String)
     /// A reference to a passage of the documentation: its id and its number in the answer's list of sources.
     case citation(id: String, number: Int)
+    /// Only the pages of the built-in help have these two (Help/HelpDocument.swift); an answer's text is never read for them.
+    case italic(String)
+    /// Words that lead somewhere: a place in the help ("help:topic#anchor") or a web address.
+    case link(String, to: String)
 }
 
 public enum ProseBlock: Equatable, Sendable {
@@ -113,7 +117,7 @@ public enum AnswerText {
     public static func plainText(_ text: String) -> String {
         inlines(text, citations: []).map { inline -> String in
             switch inline {
-            case .text(let text), .code(let text), .bold(let text): return text
+            case .text(let text), .code(let text), .bold(let text), .italic(let text), .link(let text, _): return text
             case .citation: return ""
             }
         }.joined().trimmingCharacters(in: .whitespaces)

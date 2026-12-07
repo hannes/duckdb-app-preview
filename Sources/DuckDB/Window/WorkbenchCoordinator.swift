@@ -401,6 +401,21 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
 
     // MARK: quitting
 
+    /// The whole of a quit, in its order (applicationWillTerminate; the check of the quit goes through
+    /// it as well): every window leaves the screen at once, the terminals are hung up, then the
+    /// clean-up nobody sees. How long each step took is in the quit log (`QuitClock`).
+    func quit(with terminals: [TerminalWindowController] = []) {
+        vanish(with: terminals.map(\.window))      // nothing shows or moves while the clean-up runs
+        QuitClock.done("windows gone")
+        for terminal in terminals { terminal.hangUp() }
+        AskServices.stopDownloadsForExit()      // a model that is being downloaded stops where it is; nothing is waited for
+        QuitClock.done("hang-ups")
+        shutDown()      // texts written, instances closed
+        haltEngineForExit()      // nothing of the engine is at work or starting when the process exits
+        QuitClock.done("engine at rest")
+        QuitClock.report()
+    }
+
     /// The app is quitting: every text is written, every instance closed (so that no result
     /// store is left behind), within a few seconds at most.
     func shutDown() {
@@ -410,6 +425,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         // nothing shows or changes after that (`QuitGate`): quitting is silent to the eye.
         vanish()
         for window in windows { window.prepareToQuit() }
+        QuitClock.done("texts")
         let models = windows.map(\.model)
         let pending = closing
         let done = DispatchSemaphore(value: 0)
@@ -419,6 +435,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
                 for model in models { group.addTask { await model.close() } }
             }
             done.signal()
+            DispatchQueue.main.async {}      // the run loop below looks again now, not at the end of its 20 ms
         }
         // The closing runs on the engine's queues and the main actor: the run loop is kept
         // going while it is waited for.
@@ -426,6 +443,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         while done.wait(timeout: .now()) == .timedOut, Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
+        QuitClock.done("databases closed")
         environment?.sessionStore?.update(.now) { $0.endedCleanly = true }
         environment?.sessionStore?.flush()
         // A quit in good order is not a launch that died while restoring: the marker of a
@@ -433,6 +451,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         // two launches that were each quit at once made the third start with a new window
         // and the session set aside, as after two crashes.)
         environment?.sessionStore?.restoringSettled()
+        QuitClock.done("session written")
         // The state is on disk; now the engine as a whole ends in good order (every instance
         // closed, nothing of it at work when the process exits), for at most two seconds.
         if let engine = environment?.engine {
@@ -440,12 +459,14 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
             Task.detached {
                 await engine.shutdown()
                 ended.signal()
+                DispatchQueue.main.async {}
             }
             let limit = Date().addingTimeInterval(2)
             while ended.wait(timeout: .now()) == .timedOut, Date() < limit {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }
         }
+        QuitClock.done("engine closed")
     }
 
     /// The last thing before the process exits, after `shutDown()` (a quit; an update's

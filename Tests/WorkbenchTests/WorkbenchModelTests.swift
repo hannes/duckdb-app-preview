@@ -225,7 +225,7 @@ func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         #expect(tab.keepPreview(sql: tab.text))
         tab.run(spans(engine, "SELECT * FROM orders"))
         await tab.waitForRun()
-        #expect(tab.paneState().trace?.kind == .run && tab.paneState().trace?.statistics?.rowsReturned == 1_000_000)
+        #expect(tab.paneState().trace?.kind == .run && tab.paneState().trace?.statistics?.rowsReturned == tab.paneState().trace?.operators.rows)
         let kept = try #require(tab.history.entries.first { $0.origin == .preview })
         tab.history.view(kept)
         #expect(tab.paneState().trace?.kind == .preview(rowLimit: 1000))
