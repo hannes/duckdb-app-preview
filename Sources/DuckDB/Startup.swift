@@ -76,6 +76,8 @@ enum Surroundings {
     //                                         a line "!snapshot <file>" is not typed but
     //                                         draws the window into that PNG file, a line
     //                                         "!menu <title>" chooses that menu item
+    //   DUCKDB_APP_TEST_QUIT_AFTER=<seconds>  quit that long after the first window, as ⌘Q does; only
+    //                                         when the home directory is not the account's
     //   DUCKDB_APP_TEST_CHECK_NOW=1           look for an update right after launch
     // None of them can make the app write to the real Applications folders or to the real
     // startup files without the person at the screen being asked.
@@ -92,6 +94,12 @@ enum Surroundings {
     /// DUCKDB_APP_TEST_CHECK_NOW=1: look for an update right after launch, quietly, as the
     /// app's own schedule does when a look is due (release/test-update-local.sh).
     static var testCheckNow: Bool { environment["DUCKDB_APP_TEST_CHECK_NOW"] == "1" }
+    /// DUCKDB_APP_TEST_QUIT_AFTER=<seconds>: Quit is chosen that long after the first window is up, as the menu
+    /// item and ⌘Q choose it; only honoured when the home directory is not the account's. How long the quit
+    /// took is in the quit log of that home (`QuitClock`).
+    static var testQuitAfter: TimeInterval? {
+        homeIsIsolated ? environment["DUCKDB_APP_TEST_QUIT_AFTER"].flatMap(TimeInterval.init) : nil
+    }
     static var testInputDelay: TimeInterval {
         environment["DUCKDB_APP_TEST_INPUT_DELAY"].flatMap(TimeInterval.init).map { max(0.1, $0) } ?? 1
     }

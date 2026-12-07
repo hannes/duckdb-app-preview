@@ -118,6 +118,10 @@ final class SettingsPaneViewController: NSViewController {
             content.topAnchor.constraint(equalTo: root.topAnchor, constant: insets.top),
             content.centerXAnchor.constraint(equalTo: root.centerXAnchor),
         ])
+        // In the corner, as in the system's own settings: the help at this pane's part.
+        let help = HelpButton(HelpPlace(pane))
+        root.addSubview(help)
+        NSLayoutConstraint.activate([help.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12), help.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10)])
         view = root
     }
 

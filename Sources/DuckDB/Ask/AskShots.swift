@@ -82,9 +82,7 @@ enum AskShots {
 
     private static func window(_ base: WorkbenchEnvironment, assistant: MockAssistant, tables: Bool = true, surface: WorkSurface? = .ask, location: DatabaseLocation = .memory) async throws -> DatabaseWindowController {
         var environment = base
-        let name = "ask-shots-\(UUID().uuidString)"
-        let store = UserDefaults(suiteName: name) ?? .standard
-        store.removePersistentDomain(forName: name)
+        let store: UserDefaults = ShotDefaults(file: nil)
         environment.ask = AskServices.mock(assistant, settings: AskSettings(store: store))
         if let setup = environment.ask.setup { try await Shots.wait("the list of models") { setup.isLoaded } }
         let controller = DatabaseWindowController(environment: environment, location: location, readOnly: false, mode: .editor, neighbour: nil)

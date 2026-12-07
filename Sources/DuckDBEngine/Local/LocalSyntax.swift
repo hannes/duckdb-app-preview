@@ -386,13 +386,23 @@ final class LocalSyntax: SQLSyntax, @unchecked Sendable {
     private static var warmedUp = false
     /// At exit: waits for a call that is under way (tokens, a tree, formatting, on whatever
     /// thread) and keeps the locks, so that none begins while the process is taken apart.
+    ///
+    /// The helper's lock is one for the process: the first syntax object that comes by keeps
+    /// it, and the others do not ask for it again. (They did: a process with two engines, the
+    /// app's and the one the documentation is searched on, waited out the whole deadline for
+    /// a lock it held itself. Measured: three seconds of every quit.)
     func holdForExit(deadline: DispatchTime) {
-        for lock in [lock, helperLock] {
-            while !lock.try() {
-                if DispatchTime.now() >= deadline { break }
-                usleep(1_000)
-            }
+        LocalSyntax.hold(lock, until: deadline)
+        if !LocalSyntax.helperIsHeldForExit { LocalSyntax.helperIsHeldForExit = LocalSyntax.hold(helperLock, until: deadline) }
+    }
+    /// (Only the handler at exit touches it, which runs once.)
+    private static var helperIsHeldForExit = false
+    @discardableResult private static func hold(_ lock: NSLock, until deadline: DispatchTime) -> Bool {
+        while !lock.try() {
+            if DispatchTime.now() >= deadline { return false }
+            usleep(1_000)
         }
+        return true
     }
 
     /// The first cell of a statement on the helper; nil when it fails.

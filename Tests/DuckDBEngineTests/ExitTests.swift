@@ -34,6 +34,34 @@ import Testing
         #expect(statuses.allSatisfy { $0 == 0 }, "\(statuses)")
     }
 
+    /// The halt before exit() is over at once when nothing is at work, also with two engines
+    /// in the process, as the app has them (its own, and the one the documentation is
+    /// searched on). It was not: the syntax objects share one lock, the first kept it for the
+    /// exit and the second waited for it until the deadline, three seconds of every quit.
+    @Test(.enabled(if: KeptResults.helper != nil)) func theHaltBeforeAnExitDoesNotWaitWhenNothingIsAtWork() throws {
+        let scratch = try Scratch()
+        let helper = scratch.file("duckdb-engine-exit-check")
+        try FileManager.default.createSymbolicLink(at: helper, withDestinationURL: try #require(KeptResults.helper))
+        let directory = scratch.file("halt")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let process = Process(), output = Pipe()
+        process.executableURL = helper
+        process.arguments = ["--engine-check", "--halt-time", directory.path]
+        process.environment = ["HOME": scratch.directory.appendingPathComponent("home").path]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let deadline = Date().addingTimeInterval(60)
+        while process.isRunning, Date() < deadline { usleep(20_000) }
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        let said = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let milliseconds = said.split(separator: " ").compactMap { Int($0) }.first
+        #expect(process.terminationReason == .exit && process.terminationStatus == 0, "\(said)")
+        // (The deadline is three seconds; at rest it takes a few milliseconds. One second leaves room for a busy machine.)
+        #expect((milliseconds ?? .max) < 1000, "\(said)")
+    }
+
     /// The helper once: it opens a database file in `directory`, makes three sessions and
     /// works; its main thread exits after `milliseconds`. Its status, -1 when it had to be ended.
     private func exitStatus(of helper: URL, in directory: URL, home: URL, after milliseconds: Int, halt: Bool) throws -> Int32 {

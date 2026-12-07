@@ -251,6 +251,20 @@ final class NativeConnection: @unchecked Sendable {
         return values
     }
 
+    /// Adds one group of figures of a statement to its totals. DuckDB hands out several groups
+    /// (the query, the planner, the optimizer, memory, reading and writing) without their
+    /// names, and more than one has a "total_time": the statement's is the one of the group
+    /// that also holds its text or its processor time, and no other group's may stand for it
+    /// (a planner's 0.1 ms was shown as the time of a query that took 40).
+    static func add(group: [String: String], to totals: inout [String: String]) {
+        let isQuery = group["sql"] != nil || group["cpu_time"] != nil || group["rows_returned"] != nil
+        if isQuery {
+            totals.merge(group) { _, new in new }
+        } else {
+            totals.merge(group.filter { $0.key != "total_time" }) { old, _ in old }
+        }
+    }
+
     private static func profileNode(_ node: duckdb_profiling_info, totals: inout [String: String], isRoot: Bool = false) -> OperatorProfile {
         var info: [String: String] = [:]
         let values = metrics(of: node, info: &info)
@@ -261,7 +275,7 @@ final class NativeConnection: @unchecked Sendable {
             let childValues = metrics(of: child, info: &unused)
             if childValues["name"] == nil, childValues["type"] == nil, duckdb_profiling_info_get_child_count(child) == 0 {
                 // Not an operator: a group of figures of the statement as a whole (under the root).
-                if isRoot { totals.merge(childValues) { old, _ in old } }
+                if isRoot { NativeConnection.add(group: childValues, to: &totals) }
                 continue
             }
             children.append(profileNode(child, totals: &totals))

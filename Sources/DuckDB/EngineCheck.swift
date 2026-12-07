@@ -58,7 +58,15 @@ enum EngineCheck {
         // A crash is what this check is for: it ends the process with status 70, quietly,
         // instead of leaving a crash report among the user's. (The test also starts it under a
         // name of its own.)
-        for number in [SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP, SIGFPE] { signal(number) { _ in _exit(70) } }
+        // (Where it crashed goes to the standard error, for whoever looks into one: the frames of the thread that did.)
+        for number in [SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP, SIGFPE] {
+            signal(number) { _ in
+                withUnsafeTemporaryAllocation(of: UnsafeMutableRawPointer?.self, capacity: 48) { frames in
+                    backtrace_symbols_fd(frames.baseAddress, backtrace(frames.baseAddress, 48), 2)
+                }
+                _exit(70)
+            }
+        }
         Task.detached {
             do {
                 let root = URL(fileURLWithPath: directory)
@@ -89,7 +97,39 @@ enum EngineCheck {
         dispatchMain()
     }
 
+    /// `DuckDB --engine-check --halt-time <directory>`: how long `LocalEngine.haltForExit()` takes
+    /// in a process with two engines at rest (the app has two: its own, and the one the
+    /// documentation is searched on), each with a database open. Prints "halted in <n> ms".
+    static func haltTime(directory: String) -> Never {
+        Task.detached {
+            do {
+                let root = URL(fileURLWithPath: directory)
+                var options = InstanceOptions()
+                options.autoinstallExtensions = false
+                options.extensionDirectory = root.appendingPathComponent("extensions")
+                var kept: [Any] = []
+                for name in ["one", "two"] {
+                    let engine = try LocalEngine(configuration: .init(resultStoreDirectory: root.appendingPathComponent("results-\(name)")))
+                    let instance = try await engine.open(.file(root.appendingPathComponent("\(name).duckdb")), options: options)
+                    let session = try instance.newSession()
+                    _ = await session.run("CREATE OR REPLACE TABLE t AS SELECT 42 AS answer", onProgress: nil)
+                    _ = engine.syntax.format("select 1")
+                    kept += [engine, instance, session]
+                }
+                let began = DispatchTime.now().uptimeNanoseconds
+                LocalEngine.haltForExit()
+                print("halted in \((DispatchTime.now().uptimeNanoseconds - began) / 1_000_000) ms")
+                withExtendedLifetime(kept) { exit(0) }
+            } catch {
+                print("failed: \(error)")
+                exit(1)
+            }
+        }
+        dispatchMain()
+    }
+
     static func run(_ arguments: [String]) -> Never {
+        if arguments.count == 2, arguments[0] == "--halt-time" { haltTime(directory: arguments[1]) }
         if arguments.count == 3, arguments[0] == "--write-results" { writeResults(directory: arguments[1], name: arguments[2]) }
         if arguments.count == 3, arguments[0] == "--exit-while-busy" { exitWhileBusy(directory: arguments[1], milliseconds: Int(arguments[2]) ?? 300) }
         if arguments.count == 4, arguments[0] == "--exit-while-busy", arguments[3] == "halt" { exitWhileBusy(directory: arguments[1], milliseconds: Int(arguments[2]) ?? 300, halt: true) }

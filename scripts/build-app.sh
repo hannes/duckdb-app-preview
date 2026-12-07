@@ -96,6 +96,9 @@ fi
 ditto "$SPARKLE_SRC" "$APP/Contents/Frameworks/Sparkle.framework"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# The built-in help (Help > DuckDB Help): one Markdown file per topic, read from the bundle.
+mkdir -p "$APP/Contents/Resources/Help"
+cp Resources/Help/*.md "$APP/Contents/Resources/Help/"
 cp ThirdParty/duckdb/LICENSE.txt "$APP/Contents/Resources/Licenses/duckdb-LICENSE.txt"
 cp ThirdParty/sparkle/LICENSE "$APP/Contents/Resources/Licenses/sparkle-LICENSE.txt"
 # Charts: the renderer is ported from Vega, Vega-Lite and d3 (ThirdParty/vega/VERSIONS.txt); no JavaScript is in the app.

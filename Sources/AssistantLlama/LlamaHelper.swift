@@ -9,8 +9,9 @@
 //     interface and without llama.cpp's model download: it cannot fetch anything.
 //
 // Life: started on the first question (or when the model changes), stopped when nothing was
-// asked for `idleSeconds`, when the app quits, and when the app dies in any way (a small
-// watcher holds a pipe to the app; when it closes, the watcher ends the helper). A helper
+// asked for `idleSeconds`, when the app quits (killed outright then, and not waited for: the
+// quit does not take the time the helper needs to put a model away), and when the app dies in
+// any way (a small watcher holds a pipe to the app; when it closes, the watcher ends the helper). A helper
 // that died is started again by the next question. A helper left by an earlier launch that
 // was killed before its watcher ran is ended when found (a pid file in `stateDirectory`).
 import Assistant
@@ -128,6 +129,22 @@ private final class ProcessBox: @unchecked Sendable {
         while process.isRunning, Date() < deadline { usleep(20_000) }
         if process.isRunning { sendSignal(process.processIdentifier, SIGKILL) }
     }
+
+    /// The process is leaving: the helper is ended outright and not waited for. It keeps
+    /// nothing that an orderly end would save (the model is a file it only reads), a kill
+    /// cannot be refused or put off, and the system takes the remains of a child whose
+    /// parent has gone. (Asked and waited for, a quit took as long as the helper took to put
+    /// away a model of several gigabytes, or the whole wait when it was busy.)
+    func killForExit() {
+        let (process, watcher, pipe): (Process?, Process?, Pipe?) = lock.withLock {
+            defer { self.process = nil; self.watcher = nil; self.watcherPipe = nil }
+            return (self.process, self.watcher, self.watcherPipe)
+        }
+        // The watcher first, as above.
+        if let watcher, watcher.isRunning { sendSignal(watcher.processIdentifier, SIGKILL) }
+        try? pipe?.fileHandleForWriting.close()
+        if let process, process.isRunning { sendSignal(process.processIdentifier, SIGKILL) }
+    }
 }
 
 /// Every helper of this process, so that leaving the process ends them.
@@ -135,6 +152,8 @@ private enum LlamaHelpers {
     static let lock = NSLock()
     nonisolated(unsafe) static var boxes: [ProcessBox] = []
     nonisolated(unsafe) static var registered = false
+    /// The process is leaving: no helper is started any more.
+    nonisolated(unsafe) static var leaving = false
 
     static func add(_ box: ProcessBox) {
         lock.withLock {
@@ -147,8 +166,18 @@ private enum LlamaHelpers {
         }
     }
     static func killAll() {
-        let all = lock.withLock { boxes }
-        for box in all { box.kill(wait: 1) }
+        let all = lock.withLock { leaving = true; return boxes }
+        for box in all { box.killForExit() }
+    }
+    /// Starts a helper (`body` starts it and puts it into its box), unless the process is
+    /// leaving: false then. One that is started is in its box before `killAll` looks, so a
+    /// question that asks for the helper while the app quits leaves none behind.
+    static func start(_ body: () throws -> Void) rethrows -> Bool {
+        try lock.withLock {
+            if leaving { return false }
+            try body()
+            return true
+        }
     }
 }
 
@@ -173,6 +202,8 @@ public actor LlamaHelper {
 
     public var isRunning: Bool { box.isRunning && endpoint != nil }
     public nonisolated var processIdentifier: Int32? { box.pid }
+    /// What leaving the process does to this helper: ended outright, nothing waited for.
+    nonisolated func endForExit() { box.killForExit() }
     /// The end of what the helper printed (for an error's detail, and for tests).
     public nonisolated var logTail: String { box.logTail }
 
@@ -291,21 +322,27 @@ public actor LlamaHelper {
             if data.isEmpty { handle.readabilityHandler = nil } else { box.append(String(decoding: data, as: UTF8.self)) }
         }
         let began = Date()
-        do { try runUnmasked(process) } catch {
+        let started: Bool
+        do {
+            started = try LlamaHelpers.start {
+                try runUnmasked(process)
+                // The watcher: reads a pipe only this app writes to (it never does). When the app is
+                // gone, however it went, the pipe ends and the watcher ends the helper.
+                let watcher = Process(), pipe = Pipe()
+                watcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+                watcher.arguments = ["-c", "/bin/cat >/dev/null; kill \"$0\" 2>/dev/null", String(process.processIdentifier)]
+                watcher.standardInput = pipe
+                watcher.standardOutput = FileHandle.nullDevice
+                watcher.standardError = FileHandle.nullDevice
+                watcher.environment = ["PATH": "/usr/bin:/bin"]
+                let watching = (try? runUnmasked(watcher)) != nil
+                box.set(process, watcher: watching ? watcher : nil, pipe: watching ? pipe : nil)
+            }
+        } catch {
             throw StartFailure.failed(.runtime("The model's helper could not be started: \(error.localizedDescription)"))
         }
+        guard started else { throw StartFailure.failed(.runtime("The model's helper is not started any more: \(ProcessInfo.processInfo.processName) is quitting.")) }
         starts += 1
-        // The watcher: reads a pipe only this app writes to (it never does). When the app is
-        // gone, however it went, the pipe ends and the watcher ends the helper.
-        let watcher = Process(), pipe = Pipe()
-        watcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-        watcher.arguments = ["-c", "/bin/cat >/dev/null; kill \"$0\" 2>/dev/null", String(process.processIdentifier)]
-        watcher.standardInput = pipe
-        watcher.standardOutput = FileHandle.nullDevice
-        watcher.standardError = FileHandle.nullDevice
-        watcher.environment = ["PATH": "/usr/bin:/bin"]
-        let watching = (try? runUnmasked(watcher)) != nil
-        box.set(process, watcher: watching ? watcher : nil, pipe: watching ? pipe : nil)
         writePidFile(process.processIdentifier)
 
         let endpoint = LlamaEndpoint(port: port, key: key)

@@ -208,6 +208,53 @@ import Testing
         await rig.close()
     }
 
+    /// Leaving the process (a quit) does not wait for the helper, and leaves none: a helper that
+    /// does not end when asked to is gone all the same, with its watcher. (Asked and waited for,
+    /// as a helper is stopped while the app runs, this one costs the whole wait.)
+    @Test func leavingTheProcessEndsTheHelperWithoutWaitingForIt() async throws {
+        let rig = try Rig(mode: "deaf")
+        _ = await rig.events(request())
+        let pid = try #require(rig.helper.processIdentifier)
+        let watchers = { Self.children(of: getpid()).filter { $0.command.contains("kill \"$0\"") && $0.command.hasSuffix(" \(pid)") } }
+        #expect(isAlive(pid) && watchers().count == 1, "\(Self.children(of: getpid()))")
+        let began = Date()
+        rig.helper.endForExit()
+        let took = Date().timeIntervalSince(began)
+        // (Nothing is waited for: two signals and a pipe closed. Half a second is for a machine that is busy; the wait it replaces was a second, two while the app runs.)
+        #expect(took < 0.5, "leaving took \(took) s")
+        #expect(await waitUntil(3) { !isAlive(pid) || Self.isZombie(pid) }, "the helper is still there")
+        #expect(await waitUntil(3) { watchers().isEmpty }, "the watcher is still there: \(watchers())")
+        // (Its number is not handed out again while this process has not taken note of its end, which stopping does.)
+        await rig.close()
+    }
+
+    /// The processes this one started that are there: number and command line.
+    static func children(of parent: Int32) -> [(pid: Int32, command: String)] {
+        let ps = Process(), output = Pipe()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,ppid=,stat=,command="]
+        ps.standardOutput = output
+        guard (try? ps.run()) != nil else { return [] }
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        ps.waitUntilExit()
+        return text.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+            guard parts.count == 4, let pid = Int32(parts[0]), Int32(parts[1]) == parent, !parts[2].hasPrefix("Z") else { return nil }
+            return (pid, String(parts[3]))
+        }
+    }
+    /// Ended, and only its entry is left for the parent to read.
+    static func isZombie(_ pid: Int32) -> Bool {
+        let ps = Process(), output = Pipe()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-o", "stat=", "-p", "\(pid)"]
+        ps.standardOutput = output
+        guard (try? ps.run()) != nil else { return false }
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        ps.waitUntilExit()
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Z")
+    }
+
     @Test func aSlowLoadIsWaitedFor() async throws {
         let rig = try Rig(mode: "slow")
         #expect(await rig.events(request()).last == .statement("SELECT 42 AS answer"))

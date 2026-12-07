@@ -14,9 +14,10 @@
 //   --measure         prints timings of the grid and the statistics instead of drawing
 //
 // Scenes (each in light and dark): a main window, b a run in progress, c an error with the
-// install button, d the operator tree, e the Extensions window, f Terminal mode, g Settings
+// install button, d the execution of a statement (the operators as a tree of boxes), e the Extensions window, f Terminal mode, g Settings
 // (one picture per tab: General, Ask, SQL Editor, Data),
-// h the real engine, i the notice about an automatic install, j a preview that was refused,
+// h the real engine, p the execution of a statement as a picture (real engine: a small plan, a
+// join with an aggregate, a wide and deep plan), i the notice about an automatic install, j a preview that was refused,
 // k the stack of previous results, r session restoration (a window that came back with a kept
 // result, a database file that is gone, the question when a scratch window is closed), w the
 // sidebar that is not there while the catalog is empty (a new Scratch window, and the same
@@ -26,8 +27,13 @@
 // column, a view, an attached database's table, a part that is still being read, one that
 // was not previewed).
 //
-// Run it with HOME and CFFIXED_USER_HOME pointing at a scratch directory: preferences and the
-// tabs' texts then go there, and the terminal's client reads no startup file of the user's.
+// Run it with HOME and CFFIXED_USER_HOME pointing at a scratch directory: the tabs' texts
+// then go there, and the terminal's client reads no startup file of the user's. Preferences
+// do not follow those variables (macOS keeps them per account), so the run has its own: for
+// its length `UserDefaults.standard` is a store in the file `<home>/Preferences/shots.plist`
+// of `--home` (ShotDefaults.swift), which is also where AppKit remembers the frames of
+// windows and split views; the scenes' own settings are stores in memory. Nothing under the
+// account's ~/Library/Preferences is read or written by the app's code or by those frames.
 import AppKit
 import Assistant
 import DuckDBEngine
@@ -77,6 +83,8 @@ enum Shots {
             index += 1
         }
         let chosen = options
+        // Before anything asks for a preference: the run's own, in its scratch home.
+        ShotDefaults.install(ShotDefaults(file: chosen.home.appendingPathComponent("Preferences/shots.plist")))
         MainActor.assumeIsolated {
             let application = NSApplication.shared
             // No Dock icon, never in front.
@@ -482,9 +490,7 @@ enum Shots {
     /// called what the tab in front is called and is as tall as its pane; the tab in front
     /// is in front again in a window made later.
     private static func settingsScene(_ options: Options, _ environment: WorkbenchEnvironment, suffix: String) async throws {
-        let name = "settings-shots-\(UUID().uuidString)"
-        guard let store = UserDefaults(suiteName: name) else { throw Failure(description: "no preferences of the scene's own") }
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = ShotDefaults(file: nil)
         UserDefaults.standard.removeObject(forKey: "NSWindow Frame SettingsWindow")
         // Settings of the scene's own: the pictures show what a new copy of the app shows.
         let appSettings = AppSettings(store: store)
@@ -559,6 +565,7 @@ enum Shots {
         if wants("w") { try await emptySidebarScene(options, environment, suffix: suffix) }
         if wants("x") { try await resultsAreaScene(options, environment, suffix: suffix) }
         if wants("t") { try await summaryScene(options, environment, suffix: suffix) }
+        if wants("p") { try await profileScene(options, environment, suffix: suffix) }
         guard wants("h") else { return }
         let file = options.database ?? options.home.appendingPathComponent("trips.duckdb")
         let controller = DatabaseWindowController(environment: environment, location: .file(file), readOnly: false, mode: .editor, neighbour: nil)
@@ -605,6 +612,104 @@ enum Shots {
         await controller.model.selectedTab?.waitForEstimate()
         await pause(0.2)
         try capture(controller.window, "h-real-engine-execution-estimated" + suffix, in: options)
+        controller.window.close()
+        await controller.closing?.value
+    }
+
+    /// The execution of a statement as a picture, on DuckDB itself: a plan of two operators, a
+    /// join with an aggregate over three tables, and a wide and deep plan (at its own size with
+    /// an operator chosen in the list and details open, and fitted into the area).
+    private static func profileScene(_ options: Options, _ environment: WorkbenchEnvironment, suffix: String) async throws {
+        let controller = DatabaseWindowController(environment: environment, location: .file(options.home.appendingPathComponent("profile\(suffix).duckdb")), readOnly: false, mode: .editor, neighbour: nil)
+        place(controller.window, size: NSSize(width: 1280, height: 860))
+        try await controller.start()
+        let model = controller.model
+        if let first = model.selectedTab { model.rename(first, to: "Set-up") }
+        setText(controller, """
+            CREATE TABLE IF NOT EXISTS trips AS
+                SELECT i AS trip_id, i % 40000 AS rider_id, i % 12 AS city_id, i % 5 AS vehicle_id,
+                       (random() * 40)::DECIMAL(8,2) AS fare,
+                       TIMESTAMP '2024-01-01' + INTERVAL (i) SECOND AS started_at,
+                       CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 50) / 10.0 END AS rating
+                FROM range(3000000) t(i);
+            CREATE TABLE IF NOT EXISTS riders AS SELECT i AS rider_id, 'rider_' || i AS name, i % 3 = 0 AS member FROM range(40000) t(i);
+            CREATE TABLE IF NOT EXISTS cities AS SELECT i AS city_id, ['Amsterdam', 'Utrecht', 'Rotterdam', 'Leiden', 'Delft', 'Haarlem', 'Gouda', 'Breda', 'Zwolle', 'Arnhem', 'Assen', 'Venlo'][i + 1] AS city, i % 3 AS region_id FROM range(12) t(i);
+            CREATE TABLE IF NOT EXISTS vehicles AS SELECT i AS vehicle_id, ['bike', 'e-bike', 'scooter', 'car', 'van'][i + 1] AS vehicle FROM range(5) t(i);
+            CREATE TABLE IF NOT EXISTS refunds AS SELECT i * 37 AS trip_id, (random() * 10)::DECIMAL(8,2) AS amount FROM range(60000) t(i);
+            """)
+        try await runAndWait(controller, all: true)
+        if let run = model.selectedTab?.runs.last, case .failed(let error) = run.outcome { throw Failure(description: "the set-up failed: \(error)") }
+        await model.waitForCatalog()
+
+        func run(_ title: String, _ text: String) async throws {
+            model.newTab(text: text, title: title)
+            await pause(0.3)
+            try await runAndWait(controller)
+            if let run = model.selectedTab?.runs.last, case .failed(let error) = run.outcome { throw Failure(description: "\(title) failed: \(error)") }
+            try await waitForRows(controller)
+            controller.results.showExecution(true)
+            await pause(0.3)
+        }
+
+        try await run("Small", "SELECT count(*) AS trips, avg(fare) AS fare\nFROM trips;")
+        try capture(controller.window, "p-profile-small" + suffix, in: options)
+
+        try await run("Join", """
+            SELECT c.city, r.member, count(*) AS trips, avg(t.fare) AS fare
+            FROM trips t
+            JOIN riders r ON t.rider_id = r.rider_id
+            JOIN cities c ON t.city_id = c.city_id
+            WHERE t.rating > 3 AND t.started_at >= TIMESTAMP '2024-01-10'
+            GROUP BY ALL
+            ORDER BY trips DESC;
+            """)
+        try capture(controller.window, "p-profile-join" + suffix, in: options)
+        // The run of cheap operators under the root opened into its boxes, as a click on it does.
+        controller.results.setExecutionRun(0, open: true)
+        await pause(0.2)
+        try capture(controller.window, "p-profile-join-run-open" + suffix, in: options)
+        controller.results.setExecutionRun(0, open: false)
+        // Two boxes opened, as a click on each does: the aggregate and the join under it.
+        controller.results.openExecutionDetails(ofRows: [5, 7])
+        await pause(0.2)
+        try capture(controller.window, "p-profile-join-details" + suffix, in: options)
+
+        try await run("Wide", """
+            WITH paid AS (
+                SELECT t.trip_id, t.rider_id, t.city_id, t.vehicle_id, t.fare - coalesce(f.amount, 0) AS paid
+                FROM trips t LEFT JOIN refunds f ON t.trip_id = f.trip_id
+                WHERE t.rating IS NOT NULL
+            ), by_city AS (
+                SELECT c.city AS name, 'city' AS level, sum(p.paid) AS paid, count(*) AS trips
+                FROM paid p JOIN cities c ON p.city_id = c.city_id GROUP BY ALL
+            ), by_vehicle AS (
+                SELECT v.vehicle AS name, 'vehicle' AS level, sum(p.paid) AS paid, count(*) AS trips
+                FROM paid p JOIN vehicles v ON p.vehicle_id = v.vehicle_id GROUP BY ALL
+            ), by_member AS (
+                SELECT CASE WHEN r.member THEN 'member' ELSE 'guest' END AS name, 'rider' AS level, sum(p.paid) AS paid, count(*) AS trips
+                FROM paid p JOIN riders r ON p.rider_id = r.rider_id GROUP BY ALL
+            ), everything AS (
+                SELECT * FROM by_city UNION ALL SELECT * FROM by_vehicle UNION ALL SELECT * FROM by_member
+            )
+            SELECT level, name, paid, trips, rank() OVER (PARTITION BY level ORDER BY paid DESC) AS place
+            FROM everything
+            ORDER BY level, place;
+            """)
+        // As it opens: made smaller until its width fits, from the top, the root in the middle.
+        try capture(controller.window, "p-profile-wide" + suffix, in: options)
+        controller.results.zoomExecution(toFit: false)
+        await pause(0.3)
+        try capture(controller.window, "p-profile-wide-100" + suffix, in: options)
+        // The slowest operator chosen in the list: its box is brought into view and marked.
+        controller.results.selectRankedOperator(0)
+        await pause(0.3)
+        try capture(controller.window, "p-profile-wide-selected" + suffix, in: options)
+        // One that is inside a closed run, chosen in the list: the run opens and the box is marked.
+        controller.results.zoomExecution(toFit: true)
+        if !controller.results.selectRankedOperatorInsideRun() { throw Failure(description: "the wide plan has no run of cheap operators") }
+        await pause(0.3)
+        try capture(controller.window, "p-profile-wide-run-member" + suffix, in: options)
+
         controller.window.close()
         await controller.closing?.value
     }

@@ -266,6 +266,35 @@ build). A preview's trace is marked (`isPreview`, `rowLimit`): it is that of the
 with a row limit, which may stop early or plan differently. For what is not previewed,
 `Session.explain` gives the plan without running anything, within the limits of `check`.
 
+The Execution side of the results area shows it as a picture whose design is that of the
+pages DuckDB itself makes of a profile (`python -m duckdb.query_graph`, and the page of
+`EXPLAIN (ANALYZE, FORMAT HTML)`), drawn by the app with AppKit: there is no web view and
+nothing of those pages in the app. In front the figures of the statement (total and
+processor time, rows returned and scanned, peak memory, data read and written, as far as
+DuckDB reports them); then the operators as boxes in a tree, the one that produces the result
+on top and its inputs below, joined by lines as wide as the rows that flow through them. A
+box has a stripe in the colour of the operator's kind (scan, join, aggregate, ...), its
+rows, time, rows scanned and the planner's estimate, a bar for its share of the time, and its
+most telling details on a line each; it is tinted and outlined gold from 1% of the time,
+orange from 10%, red from 25% (the steps of DuckDB's page), and an operator under 1% is a
+small box of name and numbers. Two or more such operators in a row, each with one input,
+are one dashed node ("4 operators · 0.3 ms", a dot per kind) that a click opens into its
+boxes and closes again, as on DuckDB's page; the operator the result comes out of always
+has its own box, and choosing a member in the list opens the run. A click on a box opens everything DuckDB says about the operator
+(the tooltip has it uncut). Beside the tree, the operators by time with the slowest first,
+under one bar of the kinds' shares; a click on a row shows and marks its box, a click on a
+box marks its row. The tree scrolls both ways, a pinch or "Fit" makes it smaller. A plan
+opens at 100% when it is no wider than the view and else at Fit (the width, not under 40%),
+scrolled to the top with the root in the middle. A preview
+and a plan that was not run are marked as before, and a plan that was not run has no times,
+colours or list. `Workbench/ProfileGraph.swift` is the arithmetic in plain values (what
+stands in a box, its size and place, the lines, the colours' steps, the ranking, the
+figures; `ProfileGraphTests`), `Window/ExecutionViewController.swift` draws it;
+`--render-shots <dir> --only p` (real engine) and `--mock-engine --only d` make the pictures.
+Left out of DuckDB's pages: the search, folding a subtree away, the times of the planner's and the optimizer's phases (the C API hands the groups of
+figures out without their names), build and probe marks on a join, the statement's text
+(it is in the editor above).
+
 ⌘↵ runs the selection if there is one, else the statement under the cursor (`Session.run`,
 one statement per call); ⇧⌘↵ runs every statement of the text in order, stopping at the first
 failure.
@@ -1201,7 +1230,15 @@ closed or freed. Three things make that hold from the first millisecond of a pro
 
 What is left: an opening that takes longer than the three seconds (a large write-ahead
 log) is not waited for to its end; an exit() without `haltForExit()` within 2 ms of a
-global's first use.
+global's first use. That second one is not rare while the first engine of a process starts
+up: DuckDB and the libraries in it (OpenSSL, which httpfs starts) register destructors and
+handlers one after the other then, each later than the engine's last handler. Measured on 7
+December 2026 on a busy machine (`--engine-check --exit-while-busy <dir> <ms>`, 30 processes
+each): exit() alone 10 ms after the start crashed in 20, at 20 ms in 3, at 0, 5, 30, 50 and
+100 ms in none; with `haltForExit()` first, which is the app's way out, none of 210. So
+`anExitWhileTheEngineStartsUpIsSafe...` fails on such a machine in about every second run,
+always with "10 ms: 70", its exit without the halt. (The check now writes the frames of the
+thread that crashed to its standard error.)
 
 On disk after an exit during start-up (tested: `anExitWhileTheEngineStartsUpIsSafe...`): the
 database file, once begun, is a whole DuckDB file (the handler waits for the opening), with
@@ -1209,6 +1246,44 @@ a write-ahead log at most, and opens at the next launch; the ephemeral result st
 (`results-<pid>-...duckdb`, `.wal`) and the temporary directory (`tmp-<pid>-...`) of the
 process that is gone are removed by `Engine.removeResultStores(unusedForDays:)`, which the
 app calls at launch; a persistent result store is opened again like after a crash.
+
+### How long the way out takes
+
+A quit is over in about a tenth of a second: the windows leave the screen first, then the
+texts and the session are written and every database is closed in order (checkpointed: the
+one step whose time grows with what the person did), the engine is halted, the model's
+helper is ended, and the process exits. Every quit writes its times into the quit log, step
+by step (`QuitClock`: "quit took 85 ms (asked 16 ms before it began): windows gone 7, ...,
+databases closed 62, session written 5, engine closed 1, engine at rest 0", then "left 86 ms
+after the quit began" from the last handler of exit()).
+
+Measured on 7 December 2026 (debug build, a busy machine; `scripts/perf/quit-timing.sh`, and
+the app itself with `DUCKDB_APP_TEST_QUIT_AFTER`): every quit of the app used to take a
+little over three seconds, 3.06 to 3.07 s for a new window with nothing in it, 3.21 to 3.25 s
+with the model loaded or answering. Two things:
+
+- **The halt waited for a lock the process itself held.** The syntax objects share one lock
+  (the helper connection is one for the process). At exit each syntax object takes its locks
+  and keeps them; the second one asked for the shared lock the first had just kept, until
+  the deadline of three seconds. The app always has two engines, hence two syntax objects:
+  its own, and the one the documentation is searched on. The shared lock is now taken once
+  (`LocalSyntax.holdForExit`; `theHaltBeforeAnExitDoesNotWaitWhenNothingIsAtWork`).
+- **The model's helper was asked to end and waited for**, 60 to 90 ms with a model of 5.7 GB
+  at rest, a second at most. It holds nothing an orderly end would save, so at exit it is
+  killed outright and not waited for (`ProcessBox.killForExit`), its watcher first, and no
+  helper is started once the process is leaving (`LlamaHelpers.start`): a question whose
+  helper went away under it starts no new one that nobody would end.
+  (`leavingTheProcessEndsTheHelperWithoutWaitingForIt`, with a stand-in that ignores SIGTERM.)
+
+After: 55 to 112 ms in all four situations (nothing at work, a statement running, the model
+loaded, the model answering), of which closing the databases is 40 to 80 ms.
+
+The waits during the clean-up run the run loop, because closing needs the main actor. That
+only works when the quit comes from the run loop (a key, a menu item, an Apple event: every
+quit a person or an update makes). `NSApp.terminate` called from inside a block of the main
+queue or a task of the main actor cannot be served by that queue again, and the closing is
+then given up after its five seconds (the engine's own shutdown still closes every
+database). The session checks that call `shutDown()` from a task take those five seconds.
 
 ## Terminal and UI on one file
 

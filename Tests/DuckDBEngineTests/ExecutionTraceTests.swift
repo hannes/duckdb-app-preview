@@ -7,6 +7,23 @@ import DuckDBEngineMock
 @Suite struct ExecutionTraces {
     static func names(_ node: OperatorProfile) -> [String] { [node.name] + node.children.flatMap(names) }
 
+    @Test func theStatementsTimeIsTheOneOfTheGroupWithItsText() {
+        // The groups come without names and in no fixed order; three of them have a "total_time".
+        let planner = ["binding_time": "0.0001", "total_time": "0.00012"]
+        let optimizer = ["join_order": "0.00003", "total_time": "0.00009"]
+        let query = ["sql": "SELECT 1", "cpu_time": "0.2", "total_time": "0.041"]
+        let memory = ["peak_buffer_memory": "1024"]
+        for order in [[planner, optimizer, query, memory], [query, planner, memory, optimizer], [optimizer, memory, planner, query]] {
+            var totals: [String: String] = [:]
+            for group in order { NativeConnection.add(group: group, to: &totals) }
+            #expect(totals["total_time"] == "0.041" && totals["cpu_time"] == "0.2" && totals["binding_time"] == "0.0001" && totals["peak_buffer_memory"] == "1024")
+        }
+        // Without the query's group there is no time rather than another group's.
+        var totals: [String: String] = [:]
+        NativeConnection.add(group: planner, to: &totals)
+        #expect(totals["total_time"] == nil && totals["binding_time"] == "0.0001")
+    }
+
     @Test func everyResultHasItsOwnAlsoPreviewsAndParts() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()
@@ -20,6 +37,9 @@ import DuckDBEngineMock
         #expect(!full.isPreview && full.rowLimit == nil)
         #expect(full.operators == (await session.lastProfile()))
         #expect((full.statistics?.seconds ?? 0) > 0)
+        // The statement's time, not the planner's or the optimizer's: it holds at least the time of binding.
+        let binding = try #require(full.statistics?.metrics["binding_time"].flatMap { Double($0) })
+        #expect((full.statistics?.seconds ?? 0) >= binding, "\(String(describing: full.statistics?.seconds)) \(binding)")
 
         // A preview has its own, marked, without the engine's table and limit; the session's "last" stays the run's.
         guard case .result(let preview) = await session.preview("SELECT * FROM big WHERE id >= 1000", policy: PreviewPolicy(rowLimit: 50, timeBudget: TestTiming.patience)) else { Issue.record("no preview"); return }

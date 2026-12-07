@@ -71,7 +71,8 @@ enum QuitLog {
             sigaction(number, &action, nil)
         }
         atexit {
-            guard !quitLogSaidGoodbye else { return }
+            // (Registered first, so it runs last of all: after everything else that is done at exit.)
+            guard !quitLogSaidGoodbye else { QuitClock.left(); return }
             QuitLog.note("exit() without a quit, from: " + QuitLog.caller(skipping: 1))
         }
     }
@@ -102,5 +103,46 @@ enum QuitLog {
             let parts = symbol.split(separator: " ", omittingEmptySubsequences: true)
             return parts.count > 3 ? parts[1] + " " + parts[3...].joined(separator: " ") : symbol
         }.joined(separator: " < ")
+    }
+}
+
+/// How long a quit takes, step by step, in the quit log: "quit took 41 ms (asked 1 ms before it began): windows gone 3, texts 5, ...",
+/// and, from the last thing the process does, "left 48 ms after the quit began". The clock starts
+/// when the quit is decided (applicationWillTerminate), after any question to the person.
+enum QuitClock {
+    nonisolated(unsafe) private static var began: UInt64 = 0
+    nonisolated(unsafe) private static var last: UInt64 = 0
+    nonisolated(unsafe) private static var steps: [String] = []
+
+    private static func milliseconds(since start: UInt64) -> Int { Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) }
+
+    /// The app is asked whether it may quit (⌘Q, the menu, the Dock, the system, an update).
+    static func asked() { askedAt = DispatchTime.now().uptimeNanoseconds }
+    nonisolated(unsafe) private static var askedAt: UInt64 = 0
+
+    static func begin() {
+        began = DispatchTime.now().uptimeNanoseconds
+        last = began
+        steps = []
+    }
+    /// Milliseconds since the quit began.
+    static var elapsed: Int { began == 0 ? 0 : milliseconds(since: began) }
+    /// The step that has just ended, by its name.
+    static func done(_ step: String) {
+        guard began != 0 else { return }
+        steps.append("\(step) \(milliseconds(since: last))")
+        last = DispatchTime.now().uptimeNanoseconds
+    }
+    /// The app's own part of the quit is over.
+    static func report() {
+        guard began != 0 else { return }
+        // (Asked: with whatever the person was asked before the quit, and the time the answer took.)
+        let asked = askedAt != 0 && askedAt <= began ? " (asked \((began - askedAt) / 1_000_000) ms before it began)" : ""
+        QuitLog.note("quit took \(milliseconds(since: began)) ms\(asked): " + steps.joined(separator: ", "))
+    }
+    /// The process is leaving (the last handler of exit()).
+    static func left() {
+        guard began != 0 else { return }
+        QuitLog.note("left \(milliseconds(since: began)) ms after the quit began")
     }
 }

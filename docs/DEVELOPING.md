@@ -919,6 +919,7 @@ folder or a real startup file without the person at the screen being asked:
 | `DUCKDB_APP_TEST_INPUT=<lines>` | typed into the first window, line by line, once DuckDB has shown its prompt. Some lines are not typed: `!snapshot <file.png>` draws the window into that file (the app draws itself: no screen recording permission is involved), `!snapshot-sheet <file.png>` the sheet on it, `!snapshot-settings <file.png>` the Settings window if it is open, `!menu <title>` chooses the menu item of that title (`New Terminal Window`, `Close Window`, `Bigger`, `Clear`, `Settings…`, `Dark`, ...; the UI mode renamed `New Window` and `Close`, see ARCHITECTURE.md) |
 | `DUCKDB_APP_TEST_INPUT_DELAY=<seconds>` | the time between those lines (default 1) |
 | `DUCKDB_APP_TEST_CHECK_NOW=1` | look for an update right after launch, quietly, as the schedule does when a look is due |
+| `DUCKDB_APP_TEST_QUIT_AFTER=<seconds>` | quit that long after the first window is up, as ⌘Q does; only honoured when the home directory in effect is not the account's. How long the quit took, step by step, is in that home's `Library/Application Support/DuckDB/Logs/quit.log` ("quit took 85 ms: windows gone 7, ...", "left 86 ms after the quit began"), as it is after every quit |
 
 The home directory in effect is `CFFIXED_USER_HOME`, else `HOME`, else the account's. With
 both pointed at a scratch folder, the app treats `<scratch>/Applications` as the user's

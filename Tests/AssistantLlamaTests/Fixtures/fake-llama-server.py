@@ -5,7 +5,8 @@ key check, and the ways the real one fails. Standard library only; listens on 12
 
 Environment:
   LLAMA_API_KEY        the key every /v1 request must carry (as the real server)
-  FAKE_LLAMA_MODE      ok (default) | oom | badmodel | port-once | die-once | hang | context | slow
+  FAKE_LLAMA_MODE      ok (default) | oom | badmodel | port-once | die-once | hang | context | slow | deaf
+                       (deaf: does not end when asked to, SIGTERM, as a helper that is busy with a model may not for a while)
   FAKE_LLAMA_ANSWERS   a JSON file with a list of answers, given in order (the last one repeats)
   FAKE_LLAMA_STATE     a directory: requests.jsonl (every start and request), and counters
 """
@@ -46,6 +47,9 @@ if MODE == "badmodel":
 if MODE == "port-once" and count("port") == 0:
     print("srv  start: couldn't bind HTTP server socket, hostname: %s, port: %d" % (HOST, PORT), flush=True)
     sys.exit(1)
+if MODE == "deaf":
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 LOADED_AT = time.time() + (0.6 if MODE == "slow" else 0.0)
 answers = json.load(open(os.environ["FAKE_LLAMA_ANSWERS"])) if os.environ.get("FAKE_LLAMA_ANSWERS") else ["```sql\nSELECT 42 AS answer\n```"]
 served = 0

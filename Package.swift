@@ -180,6 +180,10 @@ let appTargets: [Target] = [
             // The app bundle: Contents/MacOS/DuckDB -> Contents/Frameworks/Sparkle.framework
             "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
         ])]),
+    // The app itself, imported by its tests: the built-in help held against the real menus,
+    // settings and constants (Tests/AppTests/HelpTests.swift).
+    .testTarget(name: "AppTests", dependencies: ["DuckDB", "Workbench", "LauncherCore", "AssistantLlama", "Assistant", "DuckDBEngine"], path: "Tests/AppTests",
+                swiftSettings: testSettings + engineSwift),
     // SwiftTerm is here for its terminal emulation without a view (what the window answers
     // to what a program prints: Tests/LauncherCoreTests/TerminalEmulationTests.swift).
     .testTarget(name: "LauncherCoreTests", dependencies: ["LauncherCore", .product(name: "SwiftTerm", package: "SwiftTerm")],
