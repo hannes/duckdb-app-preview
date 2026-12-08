@@ -3,10 +3,11 @@
 # check `quit-timing` of the debug build (swift build) in a home of its own under $TMPDIR, once
 # for each situation named, and prints what the quit log of that home says.
 #
-#   scripts/perf/quit-timing.sh [plain|model|answering|statement ...]      (default: plain statement)
+#   scripts/perf/quit-timing.sh [plain|model|answering|statement|last-window ...]      (default: plain statement)
 #
 # plain       two windows with their databases, nothing at work
 # statement   a statement is running in the editor
+# last-window the last window is closed while a statement runs, and the app quits by itself
 # model       the model is loaded and idle       (DUCKDB_APP_MODEL_PATH=<file.gguf>; read only)
 # answering   the model is writing an answer     (the same)
 #

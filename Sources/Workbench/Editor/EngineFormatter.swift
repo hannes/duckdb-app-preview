@@ -282,7 +282,9 @@ public final class EngineFormatter: @unchecked Sendable {
         /// A hidden piece as it goes back into the text: a comment as it was, a clause with its first word in the case of keywords.
         func text(of piece: (range: UTF16Range, isClause: Bool)) -> String {
             let typed = old.substring(with: NSRange(piece.range)).trimmingCharacters(in: .newlines)
-            guard piece.isClause, options.keywordCase != .keep, let word = typed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false).first else { return typed }
+            guard piece.isClause, options.keywordCase != .keep else { return typed }
+            // (The word ends where its letters end: at a space, a line break, a tab. What follows is a name and what the person wrote.)
+            let word = typed.prefix { $0.isLetter }
             return (options.keywordCase == .upper ? word.uppercased() : word.lowercased()) + typed.dropFirst(word.count)
         }
         let step = String(repeating: " ", count: options.indent)

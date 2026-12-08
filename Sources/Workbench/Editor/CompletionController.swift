@@ -462,7 +462,7 @@ public final class CompletionController {
     private func quoted(_ name: String) -> String {
         let plain = name.utf16.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x5F || ($0 >= 0x41 && $0 <= 0x5A) }
             && !(name.utf16.first.map { $0 >= 0x30 && $0 <= 0x39 } ?? true)
-        return plain ? name : "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        return plain ? name : "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
     /// The engine's suggestion with what the catalog adds: the type and table of a column.

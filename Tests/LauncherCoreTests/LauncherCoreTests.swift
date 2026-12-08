@@ -264,6 +264,16 @@ private func situation(_ bundle: String = "/Applications/DuckDB.app", translocat
     }
 }
 
+@Suite struct AQuoteWithAMarkOnIt {
+    /// A quote that carries a combining mark is one character with the mark; to a shell it is the quote, and it
+    /// is escaped like any other in the line that is written for the shell.
+    @Test func isEscapedInAWordForTheShell() {
+        #expect(ShellPath.singleQuoted("/Users/someone/it'\u{301}s", for: .zsh) == "'/Users/someone/it'\\''\u{301}s'")
+        #expect(ShellPath.singleQuoted("/Users/someone/it'\u{301}s", for: .fish) == "'/Users/someone/it\\'\u{301}s'")
+        #expect(ShellPath.singleQuoted("/Users/someone/it's", for: .bash) == "'/Users/someone/it'\\''s'")
+    }
+}
+
 @Suite struct WhenToAskAboutThePath {
     @Test func onlyFromWhereTheAppIsInstalled() {
         #expect(ShellPath.shouldLook(situation("/Applications/DuckDB.app")))
@@ -389,6 +399,66 @@ private func situation(_ bundle: String = "/Applications/DuckDB.app", translocat
 
     @Test func aDamagedBlockIsLeftAlone() {
         #expect(ShellPath.applying(block: block, to: "# >>> DuckDB.app >>> something\nexport PATH=x\n") == nil)
+    }
+
+    @Test func aBlockThatWasChangedByHandIsLeftAloneWithEverythingInIt() {
+        let old = ShellPath.block(directory: "/Users/someone/Applications/DuckDB.app/Contents/Helpers/bin", for: .zsh)
+        let lines = old.split(separator: "\n").map(String.init)
+        let changed = [
+            // A line of the person's own between the markers.
+            [lines[0], lines[1], "alias dd=duckdb", lines[2]],
+            // The line rewritten, to put the directory last.
+            [lines[0], "export PATH=\"$PATH\":'/Users/someone/Applications/DuckDB.app/Contents/Helpers/bin'", lines[2]],
+            // The closing line gone, and its words in a later comment: nothing between the two is the app's.
+            [lines[0], lines[1], "export EDITOR=vim", "alias ll='ls -l'", "# (the block used to end with \(ShellPath.blockEnd))"],
+            // Something after the closing marker on its line.
+            [lines[0], lines[1], lines[2] + " keep"],
+            // No line between the markers.
+            [lines[0], lines[2]],
+        ]
+        for content in changed.map({ "export EDITOR=vim\n\n" + $0.joined(separator: "\n") + "\nalias la='ls -a'\n" }) {
+            #expect(ShellPath.applying(block: block, to: content) == nil, "\(content)")
+            #expect(ShellPath.blockState(in: content, block: block) == .damaged, "\(content)")
+        }
+        // The app's own three lines for another place, with the line ends of another system, are still the block.
+        let foreign = "export EDITOR=vim\r\n" + old.replacingOccurrences(of: "\n", with: "\r\n") + "alias la='ls -a'\r\n"
+        #expect(ShellPath.blockState(in: foreign, block: block) == .elsewhere)
+        #expect(ShellPath.applying(block: block, to: foreign) == "export EDITOR=vim\r\n" + block + "alias la='ls -a'\r\n")
+        let fish = ShellPath.block(directory: "/elsewhere/bin", for: .fish)
+        #expect(ShellPath.blockState(in: fish, block: ShellPath.block(directory: helpers, for: .fish)) == .elsewhere)
+    }
+
+    @Test func aFileThatMayNotBeWrittenIsNotReplaced() throws {
+        let scratch = try Scratch()
+        let file = scratch.url.appendingPathComponent(".zshrc")
+        try Data("export EDITOR=vim\n".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        #expect(throws: (any Error).self) { try ShellPath.addBlock(block, toStartupFile: file) }
+        #expect(try String(contentsOf: file, encoding: .utf8) == "export EDITOR=vim\n")
+        #expect((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue == 0o444)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.url.path) == [".zshrc"])
+    }
+
+    @Test func aFileThatIsNotUTF8GetsTheBlockAndKeepsItsBytes() throws {
+        let scratch = try Scratch()
+        let file = scratch.url.appendingPathComponent(".zshrc")
+        // A line in another encoding: "café" with one byte for its last letter.
+        let before = Data("export PLACE='caf".utf8) + Data([0xE9]) + Data("'\n".utf8)
+        try before.write(to: file)
+        #expect(try ShellPath.addBlock(block, toStartupFile: file) == .written)
+        #expect(try Data(contentsOf: file) == before + Data(("\n" + block).utf8))
+        #expect(try ShellPath.addBlock(block, toStartupFile: file) == .alreadyThere)
+        // And the check sees it there.
+        let text = try #require(PathCheck.RealFiles().text(atPath: file.path))
+        #expect(ShellPath.blockState(in: text, block: block) == .here)
+    }
+
+    @Test func aBlockThatWasIndentedIsLeftAloneAndGetsNoSecondOne() {
+        let indented = "if true; then\n" + block.split(separator: "\n").map { "  " + $0 }.joined(separator: "\n") + "\nfi\n"
+        #expect(ShellPath.blockState(in: indented, block: block) == .damaged)
+        #expect(ShellPath.applying(block: block, to: indented) == nil)
+        // The marker inside a line of the person's own is still none.
+        #expect(ShellPath.blockState(in: "echo '\(ShellPath.blockBegin)'\n", block: block) == .none)
     }
 
     @Test func createsTheFileAndItsFolder() throws {

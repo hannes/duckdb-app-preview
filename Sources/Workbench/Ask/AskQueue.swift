@@ -71,6 +71,8 @@ public extension AskConversationModel {
         // (A moment later: the turn that ended is still putting its last things away.)
         queueTask = Task { @MainActor [weak self] in
             self?.queueTask = nil
+            // (Not for a conversation whose tab was closed meanwhile: it asks nothing any more.)
+            guard !Task.isCancelled else { return }
             self?.sendQueued()
         }
     }

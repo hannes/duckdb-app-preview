@@ -39,6 +39,8 @@ public enum OpenedItem: Equatable, Sendable {
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return .missing }
         if isDirectory.boolValue { return .folder }
         let named = OpenedFile.kind(of: url)
+        // (A named pipe, a device: never opened, which would wait for ever. It is no database and no script.)
+        guard AskFileFacts.isRegularFile(path) else { return .data }
         guard let handle = FileHandle(forReadingAtPath: path) else {
             // It cannot be read (permissions): its name decides, and opening it says why it fails.
             return named == .database ? .database : named == .sql ? .sql : .data
@@ -76,6 +78,20 @@ public struct OpenPlan: Equatable, Sendable {
 
     public var isEmpty: Bool { databases.isEmpty && queries.isEmpty && forAsk.isEmpty && missing.isEmpty }
 
+    /// Whether the window turns to its SQL editor for the files of SQL of a selection. Not
+    /// when the conversation has just taken the other files of the same selection: the tabs
+    /// are made, and the window goes on showing what it was given.
+    public static func queriesShowTheEditor(conversationTookFiles: Bool) -> Bool { !conversationTookFiles }
+
+    /// A database that is asked for and is open already comes forward as it is. Asked for
+    /// read-only (the box in the Open panel) while its window may write, that is not what was
+    /// asked for: the window says so. Nil when there is nothing to say (also when it is
+    /// read-only and was asked for plainly: a double click in the Finder asks for nothing).
+    public static func noteForOpenDatabase(name: String, askedReadOnly: Bool, isReadOnly: Bool) -> String? {
+        guard askedReadOnly, !isReadOnly else { return nil }
+        return "“\(name)” is already open in this window, and not read-only. To open it read-only, close the window and open the file again."
+    }
+
     /// Where what is for the conversation goes, by what the window in front shows.
     public enum AskRoute: Equatable, Sendable {
         /// The conversation of that window: as if dropped on it.
@@ -102,7 +118,7 @@ public struct OpenPlan: Equatable, Sendable {
         guard isFolder else { return OpenedFile.query(for: url) }
         // (No pattern characters of the path itself may count: the listing is of the folder as it is named.)
         let escaped = url.path.replacingOccurrences(of: "[", with: "[[]").replacingOccurrences(of: "*", with: "[*]").replacingOccurrences(of: "?", with: "[?]")
-        return "FROM glob('" + (escaped + "/*").replacingOccurrences(of: "'", with: "''") + "');"
+        return "FROM glob('" + (escaped + "/*").replacingOccurrences(of: "'", with: "''", options: .literal) + "');"
     }
 }
 
@@ -144,5 +160,43 @@ public extension RecentList {
             items.append(RecentItem(path: path, name: url.lastPathComponent, kind: kind, detail: "\(word) · \(folder)"))
         }
         return items
+    }
+}
+
+/// A file of SQL that is opened into a query tab: read whole, so only when it is text and of a
+/// size an editor is for. (A dump of gigabytes named .sql held the app for as long as it took
+/// to read, and a file that is no text at all came through as a tab of Latin 1 characters.)
+public enum QueryFile {
+    /// The largest file that becomes a query tab, in bytes.
+    public static let largest = 16 << 20
+
+    public enum Refusal: Error, Equatable, Sendable {
+        case unreadable
+        case tooLarge(bytes: Int)
+        case notText
+
+        public var text: String {
+            switch self {
+            case .unreadable: return "The file could not be read."
+            case .tooLarge(let bytes):
+                let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+                let most = ByteCountFormatter.string(fromByteCount: Int64(QueryFile.largest), countStyle: .file)
+                return "The file is \(size); a query tab takes up to \(most)."
+            case .notText: return "The file is not text."
+            }
+        }
+    }
+
+    /// UTF-8 first, then UTF-16 with its mark, then Latin 1 (every byte is a character there:
+    /// only for a file without a zero byte, which no text in a one-byte encoding has).
+    public static func read(_ file: URL, largest: Int = largest) -> Result<String, Refusal> {
+        guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return .failure(.unreadable) }
+        guard size <= largest else { return .failure(.tooLarge(bytes: size)) }
+        guard let data = try? Data(contentsOf: file) else { return .failure(.unreadable) }
+        guard data.count <= largest else { return .failure(.tooLarge(bytes: data.count)) }
+        if let text = String(data: data, encoding: .utf8) { return text.utf8.contains(0) ? .failure(.notText) : .success(text) }
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]), let text = String(data: data, encoding: .utf16) { return .success(text) }
+        guard !data.contains(0), let text = String(data: data, encoding: .isoLatin1) else { return .failure(.notText) }
+        return .success(text)
     }
 }

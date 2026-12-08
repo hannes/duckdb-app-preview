@@ -68,6 +68,35 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         #expect(AskSQL.scrubbed("SELECT 'secret' AS word") == "SELECT 'secret' AS word")
         #expect(AskSQL.namesSecret("create or replace secret x (type http)") && !AskSQL.namesSecret("SELECT secret FROM t"))
     }
+
+    @Test func credentialsAreMaskedUnderEveryNameAndInEveryWayOfWritingAText() {
+        // The names DuckDB's settings and options have: a credential's word with something before it.
+        #expect(AskSQL.scrubbed("SET s3_secret_access_key = 'wJalrXUtn'") == "SET s3_secret_access_key = '•••'")
+        #expect(AskSQL.scrubbed("SET s3_secret_access_key TO 'wJalrXUtn'; SET s3_session_token='tok'") == "SET s3_secret_access_key TO '•••'; SET s3_session_token='•••'")
+        #expect(AskSQL.scrubbed("SET http_proxy_password='pw'; SET motherduck_token = 'md1'") == "SET http_proxy_password='•••'; SET motherduck_token = '•••'")
+        #expect(AskSQL.scrubbed("SET azure_storage_connection_string = 'AccountKey=abc'") == "SET azure_storage_connection_string = '•••'")
+        // Texts written with dollars or with escapes.
+        #expect(AskSQL.scrubbed("CREATE SECRET s (TYPE s3, SECRET $$abc'def$$, KEY_ID $k$AKIA$k$)") == "CREATE SECRET s (TYPE s3, SECRET '•••', KEY_ID '•••')")
+        #expect(AskSQL.scrubbed("SET s3_secret_access_key = E'ab\\'cd'") == "SET s3_secret_access_key = '•••'")
+        // A password inside a location or a connection string.
+        #expect(AskSQL.scrubbed("ATTACH 'postgres://anna:hunter2@db.example.org/sales' AS pg") == "ATTACH 'postgres://anna:•••@db.example.org/sales' AS pg")
+        #expect(AskSQL.scrubbed("ATTACH 'host=db.example.org user=anna password=hunter2 dbname=sales' AS pg (TYPE postgres)") == "ATTACH 'host=db.example.org user=anna password=••• dbname=sales' AS pg (TYPE postgres)")
+        #expect(AskSQL.scrubbed("FROM 'https://example.org/data.csv?token=abc123&x=1'") == "FROM 'https://example.org/data.csv?token=•••&x=1'")
+        // What is no credential stays as it is.
+        #expect(AskSQL.scrubbed("SELECT * FROM t WHERE name = 'x' AND at > '12:30'") == "SELECT * FROM t WHERE name = 'x' AND at > '12:30'")
+        #expect(AskSQL.scrubbed("FROM 'https://example.org/a.csv' -- see http://example.org:8080/@home") == "FROM 'https://example.org/a.csv' -- see http://example.org:8080/@home")
+        // A statement that makes a secret is known as one however its words are kept apart.
+        #expect(AskSQL.namesSecret("CREATE/**/SECRET x (TYPE http)") && AskSQL.namesSecret("create -- now\n secret x (type http)") && AskSQL.namesSecret("SET s3_secret_access_key = 'a'"))
+    }
+
+    @Test func aCredentialInAQuestionOrAStatementIsNotInWhatIsKeptOfTheConversation() async throws {
+        let (_, window) = try await mockWindow()
+        let (ask, _) = conversation(on: window, MockScript([.call(ToolName.runQuery, ["sql": "SET s3_secret_access_key = 'wJalrXUtnFEMI'"]), .say("Set.")]))
+        ask.ask("please run SET s3_secret_access_key = 'wJalrXUtnFEMI' and ATTACH 'postgres://anna:hunter2@db.example.org/sales'")
+        await ask.waitUntilIdle()
+        let kept = String(decoding: try JSONEncoder().encode(ask.persisted), as: UTF8.self)
+        #expect(!kept.contains("wJalrXUtnFEMI") && !kept.contains("hunter2"), "\(kept)")
+    }
 }
 
 @Suite @MainActor struct TheToolSessionOnTheMockEngine {
@@ -160,6 +189,35 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         // Done is done: a second click does nothing.
         await ask.runProposal(proposal.id)
         #expect(ask.turns[0].proposals.last?.state == .done)
+    }
+
+    @Test func runThisRunsTheStatementItStandsUnderAlsoWhenAnEarlierTurnProposedOne() async throws {
+        let (_, window) = try await mockWindow()
+        let (ask, _) = conversation(on: window, MockScript([.call(ToolName.proposeStatement, ["sql": "CREATE TABLE first_wish AS FROM customers", "reason": "One."]), .say("See below.")]))
+        ask.ask("copy the customers")
+        await ask.waitUntilIdle()
+        (ask.assistant as? MockAssistant)?.setFallback(MockScript([.call(ToolName.proposeStatement, ["sql": "CREATE TABLE second_wish AS FROM customers", "reason": "Two."]), .say("See below.")]))
+        ask.ask("and once more")
+        await ask.waitUntilIdle()
+        let first = try #require(ask.turns[0].proposals.first), second = try #require(ask.turns[1].proposals.first)
+        #expect(first.sql == "CREATE TABLE first_wish AS FROM customers" && second.sql == "CREATE TABLE second_wish AS FROM customers")
+        #expect(first.id != second.id)
+        // The button under the second turn runs the second statement, and the first one goes on waiting.
+        await ask.runProposal(second.id)
+        await window.waitForCatalog()
+        let tables = window.catalog.databases[0].schemas.flatMap(\.tables).map(\.name)
+        #expect(tables.contains("second_wish") && !tables.contains("first_wish"), "\(tables)")
+        #expect(ask.turns[0].proposals.first?.state == .pending && ask.turns[1].proposals.first?.state == .done)
+        // Not now takes away the one it stands under.
+        ask.dismissProposal(first.id)
+        #expect(ask.turns[0].proposals.first?.state == .dismissed && ask.turns[1].proposals.first?.state == .done)
+        // A conversation that was kept while two turns could hold a proposal of one name comes back with two names.
+        var kept = ask.persisted
+        for index in kept.turns.indices {
+            kept.turns[index].blocks = kept.turns[index].blocks.map { if case .proposal(var proposal) = $0 { proposal.id = "c1"; return .proposal(proposal) } else { return $0 } }
+        }
+        ask.restore(kept)
+        #expect(ask.turns[0].proposals.first?.id == "c1" && ask.turns[1].proposals.first?.id != "c1")
     }
 
     @Test func aRunIsCancelledAndWhatHadArrivedStays() async throws {
@@ -326,12 +384,7 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
 }
 
 @Suite @MainActor struct ChoosingAModel {
-    private func defaults() -> UserDefaults {
-        let name = "ask-tests-\(UUID().uuidString)"
-        let store = UserDefaults(suiteName: name)!
-        store.removePersistentDomain(forName: name)
-        return store
-    }
+    private func defaults() -> UserDefaults { MemoryDefaults() }
 
     @Test func theFirstRunOffersTheModelForThisMacWithItsSizeAndLicence() async throws {
         let library = MockModelLibrary(physicalMemory: 16 << 30)

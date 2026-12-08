@@ -147,6 +147,28 @@ import Testing
         await again.close()
     }
 
+    @Test func closingAnInstanceWaitsForASessionThatIsStillAtWork() async throws {
+        let scratch = try Scratch()
+        let file = scratch.file("busy.duckdb")
+        let instance = try await scratch.open(.file(file))
+        let session = try #require(try instance.newSession() as? LocalSession)
+        #expect(await session.run("CREATE TABLE t AS SELECT 1 AS i", onProgress: nil).error == nil)
+        #expect(await session.run("INSERT INTO t VALUES (2)", onProgress: nil).error == nil)
+        #expect(FileManager.default.fileExists(atPath: file.path + ".wal"))
+        // Something of the session's that takes its time to end, as a statement that is slow to take an interrupt.
+        let entered = DispatchSemaphore(value: 0)
+        let work = Task { await session.enqueue("") { _ in entered.signal(); usleep(400_000) } }
+        await withCheckedContinuation { continuation in DispatchQueue.global().async { entered.wait(); continuation.resume() } }
+        await instance.close()
+        // Closed is closed: the session's connection is gone, the file is whole and has no log beside it, and it can be opened at once.
+        #expect(!session.worker.connection.isOpen)
+        #expect(!FileManager.default.fileExists(atPath: file.path + ".wal"))
+        await work.value
+        let again = try await scratch.open(.file(file))
+        #expect(try await scalar(try again.newSession(), "SELECT count(*) FROM t") == "2")
+        await again.close()
+    }
+
     @Test func shutdownClosesEveryInstanceAndWhatIsAskedAfterwardsSaysSo() async throws {
         let scratch = try Scratch()
         let first = try await scratch.open(), second = try await scratch.open(.file(scratch.file("a.duckdb")))

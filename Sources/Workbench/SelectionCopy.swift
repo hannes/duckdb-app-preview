@@ -61,8 +61,8 @@ public extension ResultExport {
                         for column in range {
                             guard let value = page.nested(row: row, column: column) else { found.append(nil); continue }
                             // A value that the page carries cut is asked for whole.
-                            if value.isTruncated {
-                                found.append(try await handle.cellSQLText(row: page.offset + row, column: column))
+                            if value.isCut(at: .page) {
+                                found.append(try await wholeSQLText(row: page.offset + row, column: column, of: handle))
                             } else {
                                 found.append(value.sqlText)
                             }

@@ -247,7 +247,8 @@ public struct OperatorProfile: Sendable, Equatable {
     public init(name: String, seconds: Double, rows: Int, rowsScanned: Int? = nil, details: [String: String] = [:], children: [OperatorProfile] = [],
                 estimatedRows: Int? = nil, bytes: Int? = nil) {
         self.name = name
-        self.seconds = seconds
+        // (What is no time counts as none: shares and totals are made of these.)
+        self.seconds = seconds.isFinite ? max(0, seconds) : 0
         self.rows = rows
         self.rowsScanned = rowsScanned
         self.details = details

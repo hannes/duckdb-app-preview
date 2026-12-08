@@ -295,8 +295,12 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
         wireModel()
         extensionWatcher.onChange = { [weak self] change in self?.results.announce(change) }
-        settingsObserver = NotificationCenter.default.addObserver(forName: WorkbenchSettings.didChange, object: environment.settings, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateChrome() }
+        // (From whichever object over the same store: the Settings window has its own.)
+        settingsObserver = NotificationCenter.default.addObserver(forName: WorkbenchSettings.didChange, object: nil, queue: .main) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self, self.environment.settings.isChanged(by: notification) else { return }
+                self.updateChrome()
+            }
         }
         updateChrome()
         // The sidebar keeps itself current: every two seconds the engine is asked for the
@@ -1253,6 +1257,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     /// The existing terminal controller, with its view in this window instead of its own: it
     /// is created as for a terminal window, never shown, and lends its content view.
     private func startTerminal() {
+        // (The app is quitting: a client started now would be started to be hung up, with the file in its hands meanwhile.)
+        guard !gate.isQuitting else { return }
         let controller = TerminalWindowController(settings: environment.appSettings, names: WindowNames(), neighbour: nil)
         controller.hostWindow = window
         controller.isEmbedded = true
@@ -1285,8 +1291,10 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window.makeFirstResponder(view.subviews.first)
         let executable = environment.clientURL.path, directory = environment.homeDirectory
         let arguments = ModeSwitch.clientArguments(for: model.location, readOnly: model.options.readOnly)
-        environment.whenEnvironmentReady { [weak controller] environment in
-            controller?.start(executable: executable, arguments: arguments, environment: environment, directory: directory)
+        environment.whenEnvironmentReady { [weak self, weak controller] environment in
+            // (The environment may arrive late: not for a window that has closed, a terminal that was left, or an app that quits.)
+            guard let self, let controller, self.terminal === controller, !self.closed, !self.gate.isQuitting else { return }
+            controller.start(executable: executable, arguments: arguments, environment: environment, directory: directory)
         }
     }
 

@@ -410,7 +410,7 @@ final class LocalSyntax: SQLSyntax, @unchecked Sendable {
     func helperRows(_ sql: String) -> NativeRows? {
         helperLock.lock(); defer { helperLock.unlock() }
         if LocalSyntax.sharedHelperConnection == nil {
-            LocalSyntax.helperDatabase = try? NativeDatabase(path: nil, settings: [("threads", "1"), ("autoinstall_known_extensions", "false"), ("autoload_known_extensions", "false")])
+            LocalSyntax.helperDatabase = try? NativeDatabase(path: nil, settings: [("threads", "1"), ("async_threads", "1"), ("autoinstall_known_extensions", "false"), ("autoload_known_extensions", "false")])
             LocalSyntax.sharedHelperConnection = try? LocalSyntax.helperDatabase?.connect()
         }
         return try? helperConnection?.execute(sql)
@@ -439,10 +439,11 @@ final class LocalSyntax: SQLSyntax, @unchecked Sendable {
         usesSQLFunctions = false
         var error: duckdb_v2_error_info_handle?
         // Errors as JSON, as on the engine's other connections: the parser's complaint then
-        // comes with its position. One thread: this instance only tokenizes and parses.
+        // comes with its position. One thread: this instance only tokenizes and parses. (And one
+        // for reading files, of which DuckDB otherwise starts four per core, that then sit idle.)
         var created = false
         if duckdb_v2_environment_create(&environment, &error) == DUCKDB_V2_ERROR_NONE {
-            let names = ["errors_as_json", "threads"], values = ["true", "1"]
+            let names = ["errors_as_json", "threads", "async_threads"], values = ["true", "1", "1"]
             let cNames = names.map { strdup($0) }, cValues = values.map { strdup($0) }
             defer { (cNames + cValues).forEach { free($0) } }
             var nameViews = zip(names, cNames).map { duckdb_v2_str(ptr: UnsafePointer($1), len: idx_t($0.utf8.count)) }

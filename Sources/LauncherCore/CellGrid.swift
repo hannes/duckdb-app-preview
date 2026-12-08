@@ -5,8 +5,8 @@
 // cell to cell by that width rounded to whole pixels. A font's width is rarely a whole
 // number of pixels: SF Mono at 14 points is 8.654 points wide, 17.31 pixels on a Retina
 // screen, and the lines came every 17. Lines and text parted by a third of a pixel per
-// column, two characters at column 120 ("spacing between text and lines is off", the
-// owner, of build 2.0.1.5; at 13 points, the default until build 2.0.1.3, it was 0.07
+// column, two characters at column 120: the spacing between text and lines was visibly
+// off in build 2.0.1.5 (at 13 points, the default until build 2.0.1.3, it was 0.07
 // pixels per column, half a character at column 120).
 //
 // So the window uses the font at the size nearest to the one in the settings at which a

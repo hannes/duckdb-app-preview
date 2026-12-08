@@ -127,8 +127,8 @@ public enum ShellPath {
     /// `text` as one single-quoted word for sh, bash, zsh and fish.
     static func singleQuoted(_ text: String, for shell: Shell) -> String {
         switch shell {
-        case .zsh, .bash: return "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        case .fish: return "'" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'") + "'"
+        case .zsh, .bash: return "'" + text.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
+        case .fish: return "'" + text.replacingOccurrences(of: "\\", with: "\\\\", options: .literal).replacingOccurrences(of: "'", with: "\\'", options: .literal) + "'"
         }
     }
 
@@ -167,14 +167,32 @@ public enum ShellPath {
         var from = 0
         while let found = find(blockBegin, from: from) {
             if found == 0 || bytes[found - 1] == lineFeed { begin = found; break }
+            // With nothing but spaces before it on its line: the block, moved in by hand (into an `if`, say). It is
+            // the person's now; taken for no block at all, a second one was added below it.
+            var before = found - 1
+            while before >= 0, bytes[before] == UInt8(ascii: " ") || bytes[before] == UInt8(ascii: "\t") { before -= 1 }
+            if before < 0 || bytes[before] == lineFeed { return .damaged }
             from = found + 1
         }
         guard let begin else { return .none }
         guard let end = find(blockEnd, from: begin + blockBegin.utf8.count) else { return .damaged }
         var after = end + blockEnd.utf8.count
         if after + 1 < bytes.count, bytes[after] == carriageReturn, bytes[after + 1] == lineFeed { after += 1 }
-        if after < bytes.count, bytes[after] == lineFeed { after += 1 }
+        // The app's block is three lines: the opening one, the one line the app writes, the closing marker and
+        // nothing else on its line. Whatever else stands between the markers is the person's (a line added, the
+        // line rewritten, a closing marker that is words in a later comment): not the app's to replace.
+        guard after == bytes.count || bytes[after] == lineFeed, end > begin, bytes[end - 1] == lineFeed else { return .damaged }
+        let lines = bytes[begin..<(end - 1)].split(separator: lineFeed, omittingEmptySubsequences: false).map { line in
+            String(decoding: line.last == carriageReturn ? line.dropLast() : line, as: UTF8.self)
+        }
+        guard lines.count == 2, isPathLine(lines[1]) else { return .damaged }
+        if after < bytes.count { after += 1 }
         return .at(begin..<after)
+    }
+
+    /// A line as `pathLine` writes it, for whatever directory.
+    private static func isPathLine(_ line: String) -> Bool {
+        (line.hasPrefix("export PATH='") && line.hasSuffix("':\"$PATH\"")) || (line.hasPrefix("fish_add_path --global --prepend '") && line.hasSuffix("'") && line.count > 35)
     }
 
     /// Whether the startup file with this content has the app's block, and whether it is
@@ -234,11 +252,19 @@ public enum ShellPath {
         let target = file.resolvingSymlinksInPath()
         let exists = fileManager.fileExists(atPath: target.path)
         let content: String
+        // (A file that is not UTF-8, a line in an older encoding, is read byte for byte and written back the same way:
+        // the block is plain ASCII, and the rest of the file stays as it is.)
+        var encoding = String.Encoding.utf8
         if exists {
-            guard let text = String(data: try Data(contentsOf: target), encoding: .utf8) else {
+            let data = try Data(contentsOf: target)
+            if let text = String(data: data, encoding: .utf8) {
+                content = text
+            } else if !data.contains(0), let text = String(data: data, encoding: .isoLatin1) {      // (a zero byte: no text of any kind)
+                content = text
+                encoding = .isoLatin1
+            } else {
                 throw CocoaError(.fileReadInapplicableStringEncoding, userInfo: [NSFilePathErrorKey: target.path])
             }
-            content = text
         } else {
             content = ""
             try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -253,7 +279,7 @@ public enum ShellPath {
             // then the block), then cut to its length.
             let handle = try FileHandle(forWritingTo: target)
             defer { try? handle.close() }
-            let data = Data(updated.utf8)
+            guard let data = updated.data(using: encoding) else { throw CocoaError(.fileWriteInapplicableStringEncoding, userInfo: [NSFilePathErrorKey: target.path]) }
             try handle.seek(toOffset: 0)
             try handle.write(contentsOf: data)
             try handle.truncate(atOffset: UInt64(data.count))
@@ -262,7 +288,8 @@ public enum ShellPath {
         let permissions = attributes[.posixPermissions] as? NSNumber
         let staging = target.deletingLastPathComponent().appendingPathComponent(".\(target.lastPathComponent).duckdb-app-\(UUID().uuidString)")
         do {
-            try Data(updated.utf8).write(to: staging)
+            guard let data = updated.data(using: encoding) else { throw CocoaError(.fileWriteInapplicableStringEncoding, userInfo: [NSFilePathErrorKey: target.path]) }
+            try data.write(to: staging)
             try fileManager.setAttributes([.posixPermissions: permissions ?? NSNumber(value: 0o644)], ofItemAtPath: staging.path)
             if exists {
                 _ = try fileManager.replaceItemAt(target, withItemAt: staging)

@@ -59,7 +59,10 @@ public enum D3Array {
 
     /// `d3.range(start, stop, step)`.
     public static func range(_ start: Double, _ stop: Double, _ step: Double) -> [Double] {
-        let n = max(0, Int(((stop - start) / step).rounded(.up)))
+        // (A count that is no number, or more values than any picture has places for: none.)
+        let count = ((stop - start) / step).rounded(.up)
+        guard count.isFinite, count < 1e7 else { return [] }
+        let n = max(0, Int(count))
         return (0..<n).map { start + Double($0) * step }
     }
 

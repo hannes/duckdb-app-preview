@@ -111,6 +111,18 @@ import Testing
         #expect(graph.box(atX: 1, y: 1) == nil)
     }
 
+    /// A time that is no time (not a number, endless, below zero) counts as none: the others keep their shares.
+    @Test func anOperatorsTimeThatIsNoTimeCountsAsNone() {
+        for odd in [Double.nan, .infinity, -0.5] {
+            let plan = OperatorProfile(name: "PROJECTION", seconds: odd, rows: 1, children: [OperatorProfile(name: "FILTER", seconds: 0.03, rows: 1, children: [OperatorProfile(name: "SEQ_SCAN", seconds: 0.01, rows: 9)])])
+            let rows = OperatorTree.rows(of: ExecutionTrace(kind: .run, operators: plan))
+            func near(_ a: [Double], _ b: [Double]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 1e-9 } }
+            #expect(near(rows.map(\.fraction), [0, 0.75, 0.25]) && near(rows.map(\.share), [0, 1, 1.0 / 3]), "\(odd): \(rows.map(\.fraction)) \(rows.map(\.share))")
+            let graph = ProfileGraph(ExecutionTrace(kind: .run, operators: plan))
+            #expect(graph.boxes.allSatisfy { $0.fraction.isFinite && (0...1).contains($0.fraction) }, "\(odd): \(graph.boxes.map(\.fraction))")
+        }
+    }
+
     @Test func aPlanOfOneOperatorIsOneBox() {
         let one = ExecutionTrace(kind: .run, operators: OperatorProfile(name: "DUMMY_SCAN", seconds: 0.00002, rows: 1), statistics: RunStatistics(seconds: 0.0001, rowsReturned: 1))
         let graph = ProfileGraph(one)
@@ -203,6 +215,13 @@ import Testing
         let graph = ProfileGraph(Self.trace)
         let widest = graph.edges.max { $0.width < $1.width }
         #expect(widest.map { graph.boxes[$0.to].title } == "big" && widest?.width == 6.5)
+    }
+
+    @Test func aFigureThatIsNoWholeNumberIsLeftOut() {
+        let odd = ExecutionTrace(kind: .run, operators: Self.plan, statistics: RunStatistics(seconds: 0.4,
+            metrics: ["total_rows_scanned": "inf", "peak_buffer_memory": "nan", "total_bytes_read": "1e30", "total_bytes_written": "18446744073709551615"]))
+        let labels = ProfileGraph(odd).figures.map(\.label)
+        #expect(labels.contains("Total time") && !labels.contains("Peak memory") && !labels.contains("Data written") && !labels.contains("Data read"), "\(labels)")
     }
 
     @Test func theFiguresAreTheOnesDuckDBsPagesShow() {

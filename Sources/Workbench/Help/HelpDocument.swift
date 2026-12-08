@@ -253,6 +253,15 @@ public struct HelpDocument: Equatable, Sendable {
     }
 
     /// `[words](destination)` and `*words*` in plain text; everything else stays text.
+    /// The parenthesis that ends a link's destination: the first one that closes none opened inside it.
+    private static func closing(_ text: Substring) -> Substring.Index? {
+        var depth = 0
+        for index in text.indices {
+            if text[index] == "(" { depth += 1 } else if text[index] == ")" { if depth == 0 { return index }; depth -= 1 }
+        }
+        return nil
+    }
+
     static func linksAndItalics(in text: String) -> [ProseInline] {
         var out: [ProseInline] = []
         var plain = ""
@@ -260,7 +269,7 @@ public struct HelpDocument: Equatable, Sendable {
         var rest = Substring(text)
         while let first = rest.first {
             if first == "[", let middle = rest.range(of: "]("), !rest[..<middle.lowerBound].dropFirst().contains("["),
-               let end = rest[middle.upperBound...].firstIndex(of: ")") {
+               let end = closing(rest[middle.upperBound...]) ?? rest[middle.upperBound...].firstIndex(of: ")") {
                 flush()
                 out.append(.link(String(rest[rest.index(after: rest.startIndex)..<middle.lowerBound]), to: String(rest[middle.upperBound..<end])))
                 rest = rest[rest.index(after: end)...]
@@ -368,8 +377,18 @@ public enum HelpSearch {
         public var score: Int
     }
 
-    /// Lower case, without accents.
-    public static func fold(_ text: String) -> String { text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+    /// Typographic quotation marks as the ones on a keyboard: one character for one, so that a place in the result
+    /// is the same place in the text.
+    static func plainQuotes(_ text: String) -> String {
+        var out = text
+        for (mark, plain) in [("\u{2019}", "'"), ("\u{2018}", "'"), ("\u{201C}", "\""), ("\u{201D}", "\"")] { out = out.replacingOccurrences(of: mark, with: plain) }
+        return out
+    }
+
+    /// Lower case, without accents, with the quotation marks and the three dots a keyboard has: what is typed finds what the pages write.
+    public static func fold(_ text: String) -> String {
+        plainQuotes(text).replacingOccurrences(of: "…", with: "...").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
 
     public static func words(_ query: String) -> [String] {
         fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
@@ -377,9 +396,10 @@ public enum HelpSearch {
 
     /// Where the words are in a text (UTF-16 ranges, in order, not overlapping).
     public static func ranges(of words: [String], in text: String) -> [NSRange] {
-        let whole = text as NSString
+        let whole = plainQuotes(text) as NSString
         var out: [NSRange] = []
-        for word in words where !word.isEmpty {
+        // (Three dots that were typed are one character on the page.)
+        for word in words.flatMap({ $0.contains("...") ? [$0, $0.replacingOccurrences(of: "...", with: "…")] : [$0] }) where !word.isEmpty {
             var from = 0
             while from < whole.length {
                 let found = whole.range(of: word, options: [.caseInsensitive, .diacriticInsensitive], range: NSRange(location: from, length: whole.length - from))

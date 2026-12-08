@@ -187,6 +187,9 @@ import Testing
         #expect(typed("| a | b | c | |---|---|---| | 1 | 2 | 3 | | | 4 | 5 | 6 | | 7 | 8 | | 9 | 10 | 11 |")?.rows == [["1", "2", "3"], ["4", "5", "6"], ["7", "8", ""], ["9", "10", "11"]])
         // Where there are line breaks they are the rows: cells of dashes in a row are cells, and a row is never taken apart.
         #expect(typed("| a | b | c |\n|---|---|---|\n| x | --- | --- |\n| 1 | 2 | 3 | | 4 | 5 | 6 |")?.rows == [["x", "---", "---"], ["1", "2", "3"]])
+        // Also at the beginning and at the end of a row: the values beside them stay in their columns.
+        #expect(typed("| a | b | c | d |\n|---|---|---|---|\n| --- | --- | 5 | 6 |\n| 1 | 2 | --- | --- |")?.rows == [["---", "---", "5", "6"], ["1", "2", "---", "---"]])
+        #expect(TypedTables.unjoined("| --- | --- | 5 | 6 |") == ["| --- | --- | 5 | 6 |"] && TypedTables.unjoined("| 1 | 2 | --- | --- |") == ["| 1 | 2 | --- | --- |"])
         // What does not come out by the count is left alone (and is no table with a header).
         #expect(TypedTables.unjoined("| a | b | |---|---| | 1 | 2 | 3 | 4 | 5 |") == ["| a | b | |---|---| | 1 | 2 | 3 | 4 | 5 |"])
         #expect(TypedTables.unjoined("Use --- or |---|---| as a rule.") == ["Use --- or |---|---| as a rule."])

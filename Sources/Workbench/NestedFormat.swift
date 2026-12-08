@@ -203,7 +203,7 @@ public struct NestedFormatter: Sendable, Equatable {
         let (head, isWhole) = CellText.head(text, limit: limit)
         var shown = Self.flat(String(head))
         let quoted = kind == .string && (stringQuotes == .always || stringQuotes == .whereNeeded && Self.couldMislead(shown))
-        if quoted { shown = "'" + shown.replacingOccurrences(of: "'", with: "''") }
+        if quoted { shown = "'" + shown.replacingOccurrences(of: "'", with: "''", options: .literal) }
         if !isWhole, !shown.hasSuffix("…") { shown += "…" } else if quoted { shown += "'" }
         return shown
     }

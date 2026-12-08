@@ -294,6 +294,13 @@ extension AskStartPageView {
             try holdsAll(first, "no recents, \(sizeName)")
             try Shots.capture(controller.window, "start-no-recents-\(sizeName)\(suffix)", in: options)
         }
+        // The list of what was opened changes while the page shows (a file opened in another window, Clear Menu): the page follows.
+        first.recentPaths = { [recents[0].path, recents[3].path] }
+        NotificationCenter.default.post(name: WorkbenchSettings.didChange, object: nil)
+        for _ in 0..<40 where first.startPage?.recentCountForShots != 2 { await Shots.pause(0.05) }
+        guard first.startPage?.recentCountForShots == 2 else {
+            throw Shots.Failure(description: "the page shows \(first.startPage?.recentCountForShots ?? -1) recent items after the list changed to two")
+        }
         // Without the sample in the bundle there is no line for it.
         first.sample = nil
         first.showRecentsForShots([])

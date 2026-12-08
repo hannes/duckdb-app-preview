@@ -14,7 +14,7 @@
 //   ModeSwitch            Editor and Terminal on one file
 //   Presentation          the words: counts, times, outcomes, errors, a value in full
 //   WorkbenchSettings, TabStore   preferences and the tabs' file
-//   Editor/, LiveQuery/   the SQL editor's side (another owner)
+//   Editor/, LiveQuery/   the SQL editor's side
 import DuckDBEngine
 import Foundation
 

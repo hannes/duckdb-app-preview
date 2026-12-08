@@ -79,7 +79,7 @@ public struct InMemoryTransformer: ChartTransformer {
     public init() {}
 
     static func valid(_ v: DataValue?) -> Double? {
-        guard let v, let n = v.number, !n.isNaN else { return nil }
+        guard let v, let n = v.number, n.isFinite else { return nil }
         return n
     }
 

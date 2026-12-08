@@ -71,6 +71,19 @@ final class LocalSession: Session, @unchecked Sendable {
         cancelPreviewsBelow = nextJob
         lock.unlock()
         if active { worker.connection.interrupt() }
+        releaseWaitingPipes()
+    }
+
+    /// The statement that is running may be waiting for a named pipe, where no interrupt reaches (WaitingPipes.swift).
+    private func releaseWaitingPipes() {
+        lock.lock()
+        let job = runningJob, statement = running ? currentStatement : nil
+        lock.unlock()
+        guard let statement else { return }
+        WaitingPipes.release(WaitingPipes.named(in: statement, syntax: instance.syntax)) { [weak self] in
+            guard let self else { return false }
+            return self.lock.withLock { self.running && self.runningJob == job }
+        }
     }
     /// Every call on the queue has a number, in the order of the calls.
     private var nextJob = 0
@@ -98,6 +111,7 @@ final class LocalSession: Session, @unchecked Sendable {
         if running { interruptRequested = true }
         lock.unlock()
         worker.connection.interrupt()
+        releaseWaitingPipes()
     }
 
     func close() {
@@ -107,9 +121,14 @@ final class LocalSession: Session, @unchecked Sendable {
         if running { interruptRequested = true }
         lock.unlock()
         worker.connection.interrupt()
+        releaseWaitingPipes()
         // Behind whatever is running or waiting on this session.
         // (Not once the process is leaving: nothing is closed then, see `ExitGuard`.)
+        // (The instance waits for it before it counts as closed: while a connection is open the database is, and its file.)
+        let closing = instance.sessionsClosing
+        closing.enter()
         worker.queue.async { [worker, store] in
+            defer { closing.leave() }
             guard ExitGuard.shared.begin() else { return }
             defer { ExitGuard.shared.end() }
             worker.connection.close(); store.close()
@@ -380,6 +399,8 @@ final class LocalSession: Session, @unchecked Sendable {
         // the names and types of the columns are the statement's own.
         let prepared: NativePrepared
         do { prepared = try worker.connection.prepare(statement.text) } catch let error as NativeError {
+            // (Interrupted while it was prepared, where a file it names is opened and looked into: no error of the statement's.)
+            if wasInterrupted || SQLErrorParser.isInterrupt(error.text) { return .interrupted }
             return .failed(sqlError(error.text, statement: statement))
         } catch { return .failed(LocalSession.closedError) }
         return toStore(statement, kind: .select, prepared: prepared, limit: limit, tick: tick, giveUp: giveUp)

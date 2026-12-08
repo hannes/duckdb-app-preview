@@ -88,12 +88,70 @@ import DuckDBEngineMock
         #expect(GridSelection(anchor: GridCell(row: 9, column: 9)).clamped(rowCount: 3, columnCount: 2)?.focus == GridCell(row: 2, column: 1))
     }
 
+    /// A comma, a quote or a bar with a combining mark on it is one character with the mark, and still the comma,
+    /// the quote, the bar to whoever reads what was copied.
+    @Test func aDelimiterWithACombiningMarkOnItIsStillADelimiter() {
+        let text = ResultColumn(name: "t", typeName: "VARCHAR", typeClass: .text)
+        #expect(ResultExport.csvField("a,\u{301}b") == "\"a,\u{301}b\"")
+        #expect(ResultExport.csvField("say \"\u{301}x") == "\"say \"\"\u{301}x\"")
+        #expect(ResultExport.markdownField("a|\u{301}b") == "a\\|\u{301}b")
+        #expect(ResultExport.literal("it'\u{301}s", text) == "'it''\u{301}s'")
+        #expect(NestedValue.scalar(text: "it'\u{301}s", kind: .string).sqlText == "'it''\u{301}s'")
+        // And as they were without one.
+        #expect(ResultExport.csvField("a,b") == "\"a,b\"" && ResultExport.csvField("plain") == "plain" && ResultExport.markdownField("a|b") == "a\\|b")
+        #expect(ResultExport.literal("it's", text) == "'it''s'")
+    }
+
+    @Test func aDragThatBeganOnARowNumberSelectsWholeRows() throws {
+        let clicked = try #require(GridSelection.rows(2...2, columnCount: 6))
+        // The pointer moves down the row numbers: rows 2 to 5, every column (it was the first column alone).
+        let down = clicked.dragged(toRow: 5, tableColumn: 0, columnCount: 6, gutterRow: 2)
+        #expect(down.rows == 2...5 && down.columns == 0...5)
+        // And up past where it began, and over the cells: whole rows still.
+        let up = down.dragged(toRow: 0, tableColumn: 3, columnCount: 6, gutterRow: 2)
+        #expect(up.rows == 0...2 && up.columns == 0...5)
+        // A drag that began in a cell is the cells from there to the pointer, as before.
+        let cell = GridSelection(anchor: GridCell(row: 1, column: 3))
+        #expect(cell.dragged(toRow: 4, tableColumn: 2, columnCount: 6) == GridSelection(anchor: GridCell(row: 1, column: 3), focus: GridCell(row: 4, column: 1)))
+        #expect(cell.dragged(toRow: 4, tableColumn: 0, columnCount: 6).columns == 0...3)
+        #expect(cell.dragged(toRow: 4, tableColumn: 9, columnCount: 6).columns == 3...3)
+    }
+
     @Test func aPageThatArrivesAfterScrollingAwaySharesNoRowsWithTheScreen() {
         // The crash of 26 November: rows 0..<500 arrived while rows 4,217... were on screen.
         #expect(RowRanges.shared(0..<500, 4_217..<4_250) == nil)
         #expect(RowRanges.shared(4_000..<4_500, 4_217..<4_250) == 4_217..<4_250)
         #expect(RowRanges.shared(4_000..<4_230, 4_217..<4_250) == 4_217..<4_230)
+        // What to load for what is on screen: with half a page around it, inside the result.
+        #expect(RowRanges.wanted(visible: 4_217..<4_250, rowCount: 10_000, margin: 250) == 3_967..<4_500)
+        #expect(RowRanges.wanted(visible: 0..<30, rowCount: 40, margin: 250) == 0..<40)
+        // The table still shows row 49,750 of the result before, and this one has three rows: its first rows, not a range from 49,500 to 3.
+        #expect(RowRanges.wanted(visible: 49_750..<49_800, rowCount: 3, margin: 250) == 0..<3)
+        #expect(RowRanges.wanted(visible: 0..<0, rowCount: 2_000, margin: 250) == 0..<500)
+        #expect(RowRanges.wanted(visible: 5..<9, rowCount: 0, margin: 250) == nil)
         #expect(RowRanges.shared(0..<0, 0..<10) == nil && RowRanges.shared(10..<20, 20..<30) == nil)
+    }
+
+    @Test func aBackslashBeforeABarStaysOneCellInMarkdown() {
+        // "a\|b" must not come out as an escaped backslash and a bar that ends the cell.
+        let text = ResultExport.markdown(columns: [columns[1]], rows: [["a\\|b"], ["c:\\dir"], ["x\\\\|"]])
+        #expect(text == "| the name |\n| --- |\n| a\\\\\\|b |\n| c:\\dir |\n| x\\\\\\\\\\| |")
+    }
+
+    @Test @MainActor func aColumnNamedByAReservedWordIsQuotedInTheCopiedINSERT() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let session = try #require(window.selectedTab?.session)
+        guard case .result(let handle) = await session.run("SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category = 'reserved' ORDER BY 1", onProgress: nil).status else { Issue.record("no result"); return }
+        defer { handle.dispose() }
+        let page = try await handle.page(offset: 0, count: 500)
+        let reserved = (0..<page.rowCount).compactMap { page.text(row: $0, column: 0) ?? nil }
+        #expect(reserved.count > 50 && reserved.contains("for"))
+        // Also without DuckDB's tokenizer at hand, as the copy of a selection writes the names.
+        let bare = reserved.filter { !SQLText.quoted($0).hasPrefix("\"") }
+        #expect(bare.isEmpty, "\(bare)")
+        #expect(ResultExport.sqlInsert(columns: [ResultColumn(name: "for", typeName: "INTEGER", typeClass: .number)], rows: [["1"]]) == "INSERT INTO table_name (\"for\") VALUES\n  (1);")
+        await window.close()
     }
 
     @Test func theSelectionAsTSVCSVMarkdownAndSQL() {
@@ -254,10 +312,14 @@ import DuckDBEngineMock
 
     @Test func countsTimesAndOutcomesInWords() {
         #expect(Words.count(1_234_567) == "1,234,567" && Words.count(-1_000) == "-1,000" && Words.count(999) == "999")
+        // A mean beyond what a whole number holds (a column of hashes) is still a number to show.
+        #expect(Words.number(1e20) == "1e+20" && Words.number(-9.3e18) == "-9.3e+18" && Words.number(123456.7) == "123,457" && Words.number(2.5) == "2.5")
         #expect(Words.compact(950) == "950" && Words.compact(12_340) == "12.3K" && Words.compact(60_000_000) == "60M" && Words.compact(1_200_000) == "1.2M")
         #expect(Words.rows(1) == "1 row" && Words.columns(30) == "30 columns")
         #expect(Words.elapsed(0.0004) == "0.4 ms" && Words.elapsed(0.012) == "12 ms" && Words.elapsed(2.345) == "2.35 s" && Words.elapsed(72) == "1 min 12 s")
         #expect(Words.percent(0) == "0%" && Words.percent(0.0004) == "<0.1%" && Words.percent(0.032) == "3.2%" && Words.percent(0.5) == "50%")
+        // Nearly all is not all: 100% is said of the whole only.
+        #expect(Words.percent(0.996) == "99.6%" && Words.percent(0.9951) == "99.5%" && Words.percent(0.9996) == ">99.9%" && Words.percent(1) == "100%" && Words.percent(0.994) == "99%")
         #expect(Words.outcome(kind: .insert, statement: "INSERT INTO t VALUES (1)", rowsChanged: 12) == "12 rows inserted")
         #expect(Words.outcome(kind: .delete, statement: "DELETE FROM t", rowsChanged: 1) == "1 row deleted")
         #expect(Words.outcome(kind: .create, statement: "CREATE OR REPLACE TEMP TABLE t (i INT)", rowsChanged: nil) == "Table created")
@@ -731,10 +793,25 @@ import DuckDBEngineMock
         await model.close()
     }
 
+    /// The Settings window and the database windows each have their object over the one store.
+    @Test func aChangeMadeThroughAnotherObjectOverTheSameStoreIsHeard() {
+        let store: UserDefaults = MemoryDefaults()
+        let ofTheWindows = WorkbenchSettings(store: store), ofSettings = WorkbenchSettings(store: store), elsewhere = WorkbenchSettings(store: MemoryDefaults())
+        var heard = 0, others = 0
+        let observer = NotificationCenter.default.addObserver(forName: WorkbenchSettings.didChange, object: nil, queue: nil) { notification in
+            if ofTheWindows.isChanged(by: notification) { heard += 1 } else { others += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        ofSettings.previewRowLimit = 50
+        #expect(heard == 1 && ofTheWindows.previewRowLimit == 50)
+        ofTheWindows.livePreview = false
+        #expect(heard == 2)
+        elsewhere.previewRowLimit = 7
+        #expect(heard == 2 && others >= 1)
+    }
+
     @Test func settingsHaveTheirDefaultsAndRecentFilesAreKeptInOrder() {
-        let name = "duckdb-workbench-tests-\(UUID().uuidString)"
-        let store = UserDefaults(suiteName: name)!
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = WorkbenchSettings(store: store)
         #expect(settings.defaultMode == .editor && settings.livePreview && settings.showColumnExplorer && settings.autoinstallExtensions)
         #expect(settings.previewPolicy == PreviewPolicy(rowLimit: 1_000, timeBudget: 0.4) && settings.remotePreviews == .on)
@@ -777,6 +854,9 @@ import DuckDBEngineMock
         #expect(RecentList.adding("/x", to: (0..<20).map { "/f\($0)" }).count == RecentList.limit)
         let titles = RecentList.menuTitles(for: ["/Users/me/a/sales.duckdb", "/Users/me/b/sales.duckdb", "/tmp/other.db"], homeDirectory: "/Users/me")
         #expect(titles.map(\.title) == ["sales.duckdb — ~/a", "sales.duckdb — ~/b", "other.db"])
+        // A folder whose path only begins like the home folder's is not in it.
+        let beside = RecentList.menuTitles(for: ["/Users/someoneelse/sales.duckdb", "/Users/someone/sales.duckdb"], homeDirectory: "/Users/someone")
+        #expect(beside.map(\.title) == ["sales.duckdb — /Users/someoneelse", "sales.duckdb — ~"])
     }
 }
 
@@ -787,7 +867,7 @@ import DuckDBEngineMock
         let directory = temporaryDirectory()
         let engine: LocalEngine
         init() throws {
-            engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results")))
+            engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), threads: TestTiming.threads))
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
         var options: InstanceOptions {
@@ -883,6 +963,50 @@ import DuckDBEngineMock
         // The instance is closed: its result store is gone from the directory.
         let left = (try? FileManager.default.contentsOfDirectory(atPath: sandbox.directory.appendingPathComponent("results").path)) ?? []
         #expect(left.isEmpty)
+    }
+
+    /// The session could not be read, or a newer version's was left alone: the window's tabs did not come back or
+    /// are others, and the kept results of the tabs that are not here are nobody's to remove. (In a launch that
+    /// read its session, results no tab claims do go: `resultsOfATabThatIsGoneDoNotStayInTheStoreForEver`.)
+    @Test func keptResultsOfTabsThatDidNotComeBackAreNotRemoved() async throws {
+        let sandbox = try Sandbox()
+        let file = sandbox.directory.appendingPathComponent("kept.duckdb")
+        func window(_ tabs: TabStore, purges: Bool = true) async throws -> DatabaseWindowModel {
+            let model = DatabaseWindowModel(engine: sandbox.engine, location: .file(file), options: sandbox.options, store: tabs)
+            model.setResultStoreKey(.database)
+            model.makeResultPersistence = { InstanceResultPersistence($0) }
+            model.purgesUnclaimedResults = purges
+            try await model.open()
+            return model
+        }
+        func kept(_ model: DatabaseWindowModel) async -> Int { ((try? await model.instance?.persistedResults()) ?? []).count }
+        let first = TabStore(directory: sandbox.directory.appendingPathComponent("tabs"))
+        var model = try await window(first)
+        guard model.instance?.resultStoreState == .persistent else { await model.close(); return }
+        let tab = try #require(model.selectedTab)
+        tab.text = "SELECT 42 AS answer"
+        tab.run(spans(sandbox.engine, "SELECT 42 AS answer"))
+        await tab.waitForRun()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        await model.close()
+        // No tabs to come back, in a launch that could not read the last session: a new tab, and the result stays in the store.
+        model = try await window(TabStore(directory: sandbox.directory.appendingPathComponent("tabs-lost")), purges: false)
+        #expect(await kept(model) == 1)
+        // Tabs of another session came back, in a launch that could not read the last one: the same.
+        let other = TabStore(directory: sandbox.directory.appendingPathComponent("tabs-other"))
+        model.selectedTab?.text = "SELECT 1"
+        model.saveNow()
+        await model.close()
+        let key = try #require(model.workspaceKey)
+        let lost = try #require(TabStore(directory: sandbox.directory.appendingPathComponent("tabs-lost")).load(key))
+        _ = other.save(lost, as: key)
+        model = try await window(other, purges: false)
+        #expect(await kept(model) == 1)
+        await model.close()
+        // The session it belongs to: the tab has its result again; and a tab that is gone from it takes its results along.
+        model = try await window(first)
+        #expect(model.selectedTab?.history.entries.count == 1 && model.tabs.count == 1)
+        await model.close()
     }
 
     @Test func resultsOfRunsAreKeptInTheEnginesStoreAcrossReopening() async throws {

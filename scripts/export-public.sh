@@ -9,7 +9,8 @@
 #
 # What is checked afterwards, in the copy: that none of the excluded paths is there, that
 # LICENSE and README.md are, and that no line of any text file contains one of the words
-# that must not be published. A line that fails is printed as file:line and the script ends
+# that must not be published, nor two lines that follow each other where a line break parts
+# such words. A line that fails is printed as file:line and the script ends
 # with status 1. A capital "Computer" in the middle of a sentence is printed as a warning,
 # for a person to judge; it does not fail the check.
 #
@@ -71,6 +72,7 @@ if ! (cd "$TARGET" && SELF="$SELF" perl -e '
     if ($name =~ /($words)/i) { print "FAIL: $name: the name of the file contains \"$1\"\n"; $failures++; }
     next unless -T $file;
     open(my $in, "<", $file) or die "$file: $!";
+    my $tail = "";
     while (my $line = <$in>) {
       chomp $line;
       my $rest = $line;
@@ -79,7 +81,16 @@ if ! (cd "$TARGET" && SELF="$SELF" perl -e '
       $rest =~ s{Amazon S3}{}g;
       if ($rest =~ /($words)/i) {
         print "FAIL: $name:$.: \"$1\": $line\n"; $failures++;
+      } else {
+        # Words that a line break parts (a wrapped comment or paragraph): the end of the line before and the
+        # beginning of this one, without what begins a comment or an item, as one piece of text.
+        (my $head = substr($rest, 0, 60)) =~ s{^[\s/#*>|-]+}{};
+        my $joined = $tail =~ /-$/ ? $tail . $head : $tail . " " . $head;
+        if ($tail ne "" && $joined =~ /($words)/i) {
+          print "FAIL: $name:$.: \"$1\" over the line break before: $line\n"; $failures++;
+        }
       }
+      ($tail = length($rest) > 60 ? substr($rest, -60) : $rest) =~ s{\s+$}{};
       while ($rest =~ /\bComputer\b/g) {
         my $before = substr($rest, 0, $-[0]);
         $before =~ s{^[\s/#*>|"\x27(\[`-]+}{};          # what begins a comment, a quotation or an item of a list

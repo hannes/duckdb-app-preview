@@ -59,6 +59,8 @@ public struct JSDate: Sendable {
     }
 
     static func fields(utc t: Double) -> Fields {
+        // (No moment at all, or one beyond the range of a date, ±8.64e15 ms: the fields of the beginning of the count, not a trap.)
+        let t = t.isFinite && abs(t) <= 8.64e15 ? t : 0
         let days = (t / msPerDay).rounded(.down)
         var rest = Int(t - days * msPerDay)
         let (y, m, d) = civilFromDays(Int(days))

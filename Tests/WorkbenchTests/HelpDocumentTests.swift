@@ -159,6 +159,21 @@ private let values = HelpValues(menu: menu, values: ["size": "5.7 GB"])
         ]
     }
 
+    @Test func whatIsTypedOnAKeyboardFindsWhatThePagesWriteWithTheirOwnMarks() {
+        let all: [HelpTopic: HelpDocument] = [.settings: HelpDocument.parse("# Settings\n\nShow a function’s signature. Choose Open… first, then “Keep”.")]
+        for query in ["function's", "open...", "\"keep\"", "function’s", "Open…"] {
+            #expect(HelpSearch.hits(for: query, in: all).count == 1, "\(query)")
+        }
+        // The places that are marked are the text's own.
+        #expect(HelpSearch.ranges(of: HelpSearch.words("function's"), in: "a function’s b") == [NSRange(location: 2, length: 10)])
+        #expect(HelpSearch.ranges(of: HelpSearch.words("open..."), in: "Choose Open… first") == [NSRange(location: 7, length: 5)])
+    }
+
+    @Test func aLinkMayHaveParenthesesInItsAddress() {
+        #expect(HelpDocument.linksAndItalics(in: "[Bin](https://example.org/wiki/Bin_(statistics)) end") == [.link("Bin", to: "https://example.org/wiki/Bin_(statistics)"), .text(" end")])
+        #expect(HelpDocument.linksAndItalics(in: "([here](help:files#kinds)) and [there](help:model)") == [.text("("), .link("here", to: "help:files#kinds"), .text(") and "), .link("there", to: "help:model")])
+    }
+
     @Test func thePartsThatHaveEveryWordAreFoundBestFirst() {
         let all = documents()
         func found(_ query: String) -> [String] { HelpSearch.hits(for: query, in: all).map { $0.topic.rawValue + ($0.heading.map { " › " + $0 } ?? "") } }

@@ -26,7 +26,7 @@ import Testing
 
     @Test func theTimeLeftIsSaidOnceThePaceIsKnownAndForgottenAtAPause() async {
         let library = MockModelLibrary()
-        let setup = ModelSetupModel(library: library, settings: AskSettings(store: UserDefaults(suiteName: "model-download-display-\(UUID().uuidString)")!))
+        let setup = ModelSetupModel(library: library, settings: AskSettings(store: MemoryDefaults()))
         let time = Clock()
         setup.clock = { time.now }
         // (The list is read first: what is told before would be answered by that reading.)

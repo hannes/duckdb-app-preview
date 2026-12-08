@@ -125,6 +125,13 @@ public enum CloseQuestion {
         runningSessions > 0 && confirmClose && cause == .user
     }
 
+    /// Asked to quit while a question about quitting is on screen (the Dock's Quit, the key again: the question's
+    /// own loop serves them). The person's second Quit is declined, the question that is up answers it; a
+    /// logout or an update's relaunch goes ahead as it always does.
+    public static func refusesQuit(whileAsking: Bool, cause: QuitCause) -> Bool {
+        whileAsking && cause == .user
+    }
+
     /// Whether the next quit is Sparkle's, for an update the person has just agreed to.
     /// From "Install and Relaunch" (Sparkle tells its delegate that it will install) until
     /// Sparkle says that its update session is over. If the app is still there then, the
@@ -137,6 +144,20 @@ public enum CloseQuestion {
         public init() {}
         public mutating func updateWillBeInstalled() { isExpected = true }
         public mutating func updateSessionIsOver() { isExpected = false }
+    }
+
+    /// Whether the updater has something on screen, or is about to: the app stays for it when
+    /// its last window is closed. From a check the person asked for (its "Checking…" window
+    /// is up at once) or from the moment an update is shown, until the updater says that its
+    /// session or its check is over. Without the first half, closing the last window while
+    /// the check ran took the app away under the updater's window.
+    public struct UpdateSession: Equatable, Sendable {
+        public private(set) var keepsTheApp = false
+        public init() {}
+        /// "Check for Updates…" was chosen. `canCheck`: the updater takes the request (it does not while a check runs).
+        public mutating func checkAskedFor(canCheck: Bool) { if canCheck { keepsTheApp = true } }
+        public mutating func updateIsShown() { keepsTheApp = true }
+        public mutating func isOver() { keepsTheApp = false }
     }
 
     /// What the setting "Confirm before closing a running session" is after the question was

@@ -13,7 +13,7 @@ final class Scratch {
     init(inMemoryRowLimit: Int = 100_000) throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-engine-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("home"), withIntermediateDirectories: true)
-        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit))
+        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit, threads: TestTiming.threads))
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
 
@@ -56,6 +56,9 @@ enum TestTiming {
     static func bound(_ seconds: Double) -> Double { isLoaded ? seconds * 20 : seconds }
     /// Seconds a test waits, at most, for something that takes milliseconds on a free machine.
     static let patience = 120.0
+    /// Threads of each database of a test's engine. (Tests run side by side, hundreds of instances at a time: with a
+    /// thread per core in each of their databases the process ran more than ten thousand threads, and every timing in it suffered.)
+    static let threads = 2
     /// A statement that never ends in any test's lifetime (hours on every core): what stops it was the engine, not its end.
     static let endless = "SELECT max(md5(i::VARCHAR)) FROM range(2000000000000) t(i)"
 }
@@ -424,6 +427,46 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         let downloaded = (try? FileManager.default.subpathsOfDirectory(atPath: scratch.extensionDirectory.path)) ?? []
         #expect(downloaded.filter { $0.hasSuffix(".duckdb_extension") }.isEmpty)
         await instance.close()
+    }
+
+    /// A named pipe nobody writes to: opening it waits for a writer, inside DuckDB, where its interrupt does not reach.
+    @Test(.timeLimit(.minutes(2))) func anInterruptEndsAStatementThatWaitsForANamedPipe() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let folder = scratch.directory.appendingPathComponent("pipes")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let pipe = folder.appendingPathComponent("feed.csv").path
+        #expect(mkfifo(pipe, 0o600) == 0)
+        try "a\n1\n".write(toFile: folder.appendingPathComponent("file.csv").path, atomically: true, encoding: .utf8)
+        // Should the interrupt not end it, the test does after a while, as a writer would: nothing is left waiting.
+        func poke() { let writer = Darwin.open(pipe, O_WRONLY | O_NONBLOCK); if writer >= 0 { Darwin.close(writer) } }
+        // A pattern does not get to the pipe: DuckDB lists files only.
+        #expect(try await scalar(session, "SELECT count(*) FROM '\(folder.path)/*.csv'") == "1")
+        for statement in ["SELECT * FROM read_csv('\(pipe)')", "CREATE TABLE fed AS FROM '\(pipe)'"] {
+            async let running = session.run(statement, onProgress: nil)
+            try await Task.sleep(nanoseconds: 500_000_000)
+            #expect(session.isBusy, "\(statement)")
+            let asked = Date()
+            session.interrupt()
+            let rescue = Task { try await Task.sleep(nanoseconds: 8_000_000_000); while !Task.isCancelled { poke(); try await Task.sleep(nanoseconds: 50_000_000) } }
+            let outcome = await running
+            rescue.cancel()
+            #expect(Date().timeIntervalSince(asked) < TestTiming.bound(3), "\(statement): ended \(Date().timeIntervalSince(asked)) s after the interrupt")
+            #expect(outcome.isInterrupted, "\(statement): \(outcome.status)")
+            #expect(!session.isBusy)
+        }
+        // The session is usable.
+        #expect(try await scalar(session, "SELECT 7") == "7")
+        // A window that is closed, or a quit, while a statement waits for the pipe: nothing waits behind it.
+        async let last = session.run("SELECT * FROM read_csv('\(pipe)')", onProgress: nil)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let closing = Date()
+        let rescue = Task { try await Task.sleep(nanoseconds: 8_000_000_000); while !Task.isCancelled { poke(); try await Task.sleep(nanoseconds: 50_000_000) } }
+        await instance.close()
+        rescue.cancel()
+        _ = await last
+        #expect(Date().timeIntervalSince(closing) < TestTiming.bound(3))
     }
 
     @Test func progressIsReportedAndAnInterruptEndsTheStatement() async throws {

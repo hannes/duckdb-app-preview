@@ -1,6 +1,6 @@
 // Archives (zip, tar, tar.gz/tgz, tar.bz2, tar.xz, 7z): unpacked by the app into a folder of
-// its own under its caches, so that what is inside can be looked at like a folder. (The
-// owner: "fine to unzip them into a temp folder or something".) The archive itself is never changed and nothing is written
+// its own under its caches, so that what is inside can be looked at like a folder: a
+// temporary place, swept when it has not been used. The archive itself is never changed and nothing is written
 // beside it. A single compressed file (.csv.gz, .csv.zst) is no archive: DuckDB reads it.
 //
 // An archive is input nobody vouches for, so:
@@ -58,6 +58,8 @@ public enum AskArchive {
         public var files = 0
         public var bytes: Int64 = 0
         public var links = 0
+        /// Everything the archive lists: files, folders, links and whatever else. What the limit on files counts.
+        public var entries = 0
         /// Entries that would be written outside the folder: an absolute path, or `..` in it.
         public var escaping: [String] = []
     }
@@ -76,6 +78,8 @@ public enum AskArchive {
         case escapes([String])
         case overLimit(files: Int, bytes: Int64, limits: Limits)
         case grewPastItsListing
+        /// The person stopped it, or the app is leaving.
+        case stopped
         case failed(String)
 
         /// For the person.
@@ -86,13 +90,42 @@ public enum AskArchive {
             case .escapes(let entries): return "\(name) is not unpacked: it has entries that would be written outside its folder (\(entries.prefix(3).joined(separator: ", ")))."
             case .overLimit(let files, let bytes, let limits):
                 return "\(name) holds \(files.formatted()) files, \(ByteCount.text(bytes)) unpacked. That is more than is unpacked without asking (\(limits.files.formatted()) files, \(ByteCount.text(limits.bytes)))."
+            case .stopped: return "Unpacking \(name) was stopped."
             case .grewPastItsListing: return "\(name) is not unpacked: it wrote more than it says it contains. What had been written was removed."
             case .failed(let why): return "\(name) could not be unpacked: \(why)"
             }
         }
     }
 
-    static let tool = "/usr/bin/bsdtar"
+    public static let tool = "/usr/bin/bsdtar"
+    /// How long an archive is looked through before it is unpacked. (To list a compressed tar, all of it is read:
+    /// a few hundred bytes of one can stand for gigabytes of zeros, and hours of reading.)
+    public static let listSeconds: TimeInterval = 30
+
+    /// The tool's processes that are at work, so that leaving the app ends them: one that goes on unpacking after
+    /// the app has gone is watched by nobody, and may write what it likes.
+    public final class Running: @unchecked Sendable {
+        public static let shared = Running()
+        private let lock = NSLock()
+        private var processes: [Process] = []
+        public init() {}
+        private var registered = false
+        func add(_ process: Process) {
+            lock.withLock {
+                processes.append(process)
+                guard self === Running.shared, !registered else { return }
+                registered = true
+                atexit { AskArchive.Running.shared.endAll() }
+                // The app says so before it leaves (the name is AppKit's; this target is Foundation only).
+                NotificationCenter.default.addObserver(forName: Notification.Name("NSApplicationWillTerminateNotification"), object: nil, queue: nil) { _ in AskArchive.Running.shared.endAll() }
+            }
+        }
+        func remove(_ process: Process) { lock.withLock { processes.removeAll { $0 === process } } }
+        var count: Int { lock.withLock { processes.count } }
+        public func endAll() {
+            for process in lock.withLock({ processes }) where process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+    }
     /// What is unpacked without asking (a setting later).
     nonisolated(unsafe) public static var limits = Limits()
 
@@ -119,7 +152,7 @@ public enum AskArchive {
         return root.appendingPathComponent("\(safe.isEmpty ? "archive" : safe)-\(hash)", isDirectory: true)
     }
 
-    private static func run(_ arguments: [String], until stop: (@Sendable () -> Bool)? = nil) -> (status: Int32, output: String, stopped: Bool) {
+    private static func run(_ arguments: [String], tool: String, running: Running, until stop: (@Sendable () -> Bool)? = nil) -> (status: Int32, output: String, stopped: Bool) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -135,6 +168,8 @@ public enum AskArchive {
             lock.withLock { if collected.count < 8 << 20 { collected.append(data) } }
         }
         do { try runUnmasked(process) } catch { return (-1, error.localizedDescription, false) }
+        running.add(process)
+        defer { running.remove(process) }
         var stopped = false
         while process.isRunning {
             if let stop, stop() { stopped = true; process.terminate(); break }
@@ -156,46 +191,63 @@ public enum AskArchive {
     }
 
     /// What the archive says it contains, without unpacking anything.
-    public static func list(_ path: String) throws -> Listing {
-        guard isArchive(path), FileManager.default.fileExists(atPath: path) else { throw Failure.notAnArchive }
+    public static func list(_ path: String, seconds: TimeInterval = AskArchive.listSeconds, isCancelled: @escaping @Sendable () -> Bool = { false },
+                            tool: String = AskArchive.tool, running: Running = .shared) throws -> Listing {
+        guard isArchive(path), AskFileFacts.isRegularFile(path) else { throw Failure.notAnArchive }
         if isEncryptedZip(path) { throw Failure.encrypted }
-        let listed = run(["-tvf", path])
+        let began = Date()
+        let listed = run(["-tvf", path], tool: tool, running: running) { isCancelled() || Date().timeIntervalSince(began) > seconds }
+        if listed.stopped { throw isCancelled() ? Failure.stopped : Failure.failed("it takes too long to look through") }
         guard listed.status == 0 else {
             let said = listed.output.lowercased()
             if said.contains("encrypt") || said.contains("passphrase") { throw Failure.encrypted }
             throw Failure.failed(listed.output.split(separator: "\n").last.map(String.init) ?? "bsdtar ended with \(listed.status)")
         }
         var listing = Listing()
+        // "-rw-r--r--  0 user group     1234 Jan  1 12:00 name" (a link: "name -> target"). The size is the number before
+        // the date, wherever that is: the names of an owner and a group may have spaces in them.
+        let sized = try? NSRegularExpression(pattern: " ([0-9]+) [A-Z][a-z]{2} +[0-9]{1,2} +(?:[0-9]{2}:[0-9]{2}|[0-9]{4}) ")
         for line in listed.output.split(separator: "\n") {
-            // "-rw-r--r--  0 user group     1234 Jan  1 12:00 name" (a link: "name -> target").
-            let fields = line.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: true)
-            guard fields.count == 9, let mode = fields.first, let size = Int64(fields[4]) else { continue }
-            var name = String(fields[8])
-            if mode.hasPrefix("l") || mode.hasPrefix("h") {
+            guard let mode = line.first, "-dlhbcps".contains(mode) else { continue }
+            // Every entry counts, whatever it is and whether or not its line can be read: a folder and a link are written as a file is.
+            listing.entries += 1
+            let text = String(line) as NSString
+            guard let match = sized?.firstMatch(in: text as String, range: NSRange(location: 0, length: text.length)) else { continue }
+            let size = Int64(text.substring(with: match.range(at: 1))) ?? 0
+            var name = text.substring(from: match.range.location + match.range.length)
+            if mode == "l" || mode == "h" {
                 listing.links += 1
                 if let arrow = name.range(of: " -> ") ?? name.range(of: " link to ") { name = String(name[..<arrow.lowerBound]) }
             }
             if name.hasPrefix("/") || name.split(separator: "/").contains("..") { listing.escaping.append(name) }
-            guard mode.hasPrefix("-") else { continue }
+            guard mode == "-" else { continue }
             listing.files += 1
             listing.bytes += size
         }
+        // (A listing longer than is kept of it: what it goes on to say is not known.)
+        if listed.output.utf8.count >= 8 << 20 { throw Failure.failed("it lists more than can be looked through") }
         return listing
     }
 
-    private static func written(in folder: URL) -> Int64 {
-        var total: Int64 = 0
-        guard let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: []) else { return 0 }
+    private static func written(in folder: URL) -> Int64 { everything(in: folder).bytes }
+
+    /// The bytes of the files below a folder, and how many entries of any kind there are.
+    private static func everything(in folder: URL) -> (bytes: Int64, entries: Int) {
+        var total: Int64 = 0, entries = 0
+        guard let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: []) else { return (0, 0) }
         for case let url as URL in walker {
+            entries += 1
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
             if values?.isRegularFile == true { total += Int64(values?.fileSize ?? 0) }
         }
-        return total
+        return (total, entries)
     }
 
     /// Unpacks an archive into its folder under `root` (or says that it is there already).
     /// Blocking: call it off the main thread. `anyway`: the person said to unpack what is over the limits.
-    public static func unpack(_ path: String, root: URL = defaultRoot, limits: Limits = AskArchive.limits, anyway: Bool = false) throws -> Unpacked {
+    /// `isCancelled`: the person stopped the turn; the tool is ended and what it had written removed.
+    public static func unpack(_ path: String, root: URL = defaultRoot, limits: Limits = AskArchive.limits, anyway: Bool = false,
+                              isCancelled: @escaping @Sendable () -> Bool = { false }, tool: String = AskArchive.tool, running: Running = .shared) throws -> Unpacked {
         let manager = FileManager.default
         guard let target = folder(for: path, in: root) else { throw Failure.notAnArchive }
         let marker = target.appendingPathComponent(".unpacked")
@@ -205,9 +257,9 @@ public enum AskArchive {
             let parts = note.split(separator: " ")
             return Unpacked(folder: target.path, files: Int(parts.first ?? "") ?? 0, bytes: Int64(parts.dropFirst().first ?? "") ?? 0, reused: true)
         }
-        let listing = try list(path)
+        let listing = try list(path, isCancelled: isCancelled, tool: tool, running: running)
         guard listing.escaping.isEmpty else { throw Failure.escapes(listing.escaping) }
-        if !anyway, listing.files > limits.files || listing.bytes > limits.bytes { throw Failure.overLimit(files: listing.files, bytes: listing.bytes, limits: limits) }
+        if !anyway, listing.entries > limits.files || listing.bytes > limits.bytes { throw Failure.overLimit(files: max(listing.files, listing.entries), bytes: listing.bytes, limits: limits) }
 
         try manager.createDirectory(at: root, withIntermediateDirectories: true)
         let staging = root.appendingPathComponent(".unpacking-\(UUID().uuidString)", isDirectory: true)
@@ -215,13 +267,18 @@ public enum AskArchive {
         // More than it declared (with a little room for how sizes are rounded), or more than the limit it was let in under.
         let most = max(listing.bytes + listing.bytes / 20 + (1 << 20), 0)
         let ceiling = anyway ? most : min(most, limits.bytes + (1 << 20))
-        let outcome = run(["-xf", path, "-C", staging.path, "--no-same-owner", "--no-same-permissions", "--no-acls", "--no-fflags", "--no-xattrs", "--no-mac-metadata"]) {
-            written(in: staging) > ceiling
+        // (And more entries than it listed, with a few to spare for folders that are made on the way: empty ones take no bytes.)
+        let mostEntries = listing.entries * 2 + 64
+        let outcome = run(["-xf", path, "-C", staging.path, "--no-same-owner", "--no-same-permissions", "--no-acls", "--no-fflags", "--no-xattrs", "--no-mac-metadata"], tool: tool, running: running) {
+            if isCancelled() { return true }
+            let there = everything(in: staging)
+            return there.bytes > ceiling || there.entries > mostEntries
         }
         func giveUp(_ failure: Failure) -> Failure {
             try? manager.removeItem(at: staging)
             return failure
         }
+        if outcome.stopped, isCancelled() { throw giveUp(.stopped) }
         if outcome.stopped || written(in: staging) > ceiling { throw giveUp(.grewPastItsListing) }
         guard outcome.status == 0 else {
             let said = outcome.output.lowercased()

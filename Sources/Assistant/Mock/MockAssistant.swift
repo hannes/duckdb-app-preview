@@ -411,7 +411,7 @@ public enum DemoSQL {
         MockAssistant.SQLRule(matches: { $0.lowercased().contains("only for") }, script: { request in
             guard let previous = request.previous else { return .answer("Only for what? Ask a question first.") }
             let place = request.question.components(separatedBy: "only for ").last?.trimmingCharacters(in: CharacterSet(charactersIn: " ?.")) ?? ""
-            return .statements(["FROM (\n\(previous.sql)\n)\nWHERE country = '\(place.replacingOccurrences(of: "'", with: "''"))'"])
+            return .statements(["FROM (\n\(previous.sql)\n)\nWHERE country = '\(place.replacingOccurrences(of: "'", with: "''", options: .literal))'"])
         }),
         .words("month", script: revenueByMonth),
         .words("revenue", script: revenueByCountry),

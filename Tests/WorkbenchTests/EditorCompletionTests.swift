@@ -48,6 +48,15 @@ import DuckDBEngineMock
         #expect(bold("🦆", "a🦆b") == "a<🦆>b")
     }
 
+    /// A letter that is longer in lower case (İ): what is marked is still what was typed, in the label as it is.
+    @Test func theMarkedPlacesAreInTheLabelAsItIs() {
+        #expect(FuzzyMatcher.match("bul", in: "İstanbul")?.ranges == [NSRange(location: 5, length: 3)])
+        #expect(FuzzyMatcher.match("stan", in: "İstanbul")?.ranges == [NSRange(location: 1, length: 4)])
+        #expect(FuzzyMatcher.match("İst", in: "İstanbul")?.ranges == [NSRange(location: 0, length: 3)])
+        #expect(FuzzyMatcher.match("il", in: "İstanbul_il")?.ranges == [NSRange(location: 9, length: 2)])
+        #expect(bold("STAN", "İSTANBUL") == "İ<STAN>BUL")
+    }
+
     @Test func aBetterMatchHasALowerPenaltyWithinItsTier() {
         let short = FuzzyMatcher.match("co", in: "count")!, long = FuzzyMatcher.match("co", in: "coalesce")!
         #expect(short.penalty < long.penalty)

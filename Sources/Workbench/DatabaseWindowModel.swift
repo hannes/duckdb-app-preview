@@ -224,13 +224,17 @@ public final class DatabaseWindowModel {
         openGeneration += 1
         let generation = openGeneration
         do {
-            let instance = try await engine.open(location, options: options)
+            opensInFlight += 1
+            let instance: Instance
+            do { instance = try await engine.open(location, options: options) } catch { openEnded(); throw error }
             // The window was closed, or handed to the terminal, while the database was being
             // opened: the instance that arrives now is closed at once, so that the file is free.
             guard generation == openGeneration else {
                 await instance.close()
+                openEnded()
                 return
             }
+            openEnded()
             self.instance = instance
             summary.attach(instance, syntax: engine.syntax)
             for tab in tabs { tab.attach(try instance.newSession()) }
@@ -247,7 +251,9 @@ public final class DatabaseWindowModel {
                 // claimed) would never be shown and never removed: it goes now.
                 let mine = Set(tabs.map(\.id))
                 let asked = conversations.reduce(into: Set<String>()) { $0.formUnion($1.restoreResults(records)) }
-                for record in records where !asked.contains(record.id) && (record.clientInfo.map({ !mine.contains($0.tabID) }) ?? true) {
+                // (Only in a launch whose session was read: after one that could not be read, or one of a newer
+                // version that was left alone, the results belong to tabs that are not here and may come back.)
+                for record in records where purgesUnclaimedResults && !asked.contains(record.id) && (record.clientInfo.map({ !mine.contains($0.tabID) }) ?? true) {
                     record.handle?.dispose()
                     resultPersistence?.discard(record.id)
                 }
@@ -283,6 +289,9 @@ public final class DatabaseWindowModel {
         guard handsOverToTerminal else { return }
         await captureFinalState()
         await closeInstance()
+        // An open that was under way still has the file, or is about to: the terminal's
+        // client would find it in use. It is waited for (its instance is closed as it arrives).
+        await waitForOpensInFlight()
         phase = .suspended
         onPhaseChange?()
     }
@@ -315,6 +324,22 @@ public final class DatabaseWindowModel {
     }
 
     private var openGeneration = 0
+    /// Calls of `Engine.open` that have not come back (or whose instance, come too late, is not closed yet).
+    private var opensInFlight = 0
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func openEnded() {
+        opensInFlight -= 1
+        guard opensInFlight == 0 else { return }
+        let waiting = openWaiters
+        openWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    private func waitForOpensInFlight() async {
+        guard opensInFlight > 0 else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
+    }
 
     /// Save Database As: `Instance.saveDatabase`, once the window's own reading is over. The
     /// engine refuses while any session is busy, and for some milliseconds after a statement
@@ -336,6 +361,9 @@ public final class DatabaseWindowModel {
         saveNow()
         await captureFinalState()
         await closeInstance()
+        // An open that was under way still has the file, or is about to: the terminal's
+        // client would find it in use. It is waited for (its instance is closed as it arrives).
+        await waitForOpensInFlight()
         phase = .suspended
     }
 
@@ -504,6 +532,10 @@ public final class DatabaseWindowModel {
         tab.history.use(resultPersistence, tabID: tab.id)
         if let instance, tab.session == nil, let session = try? instance.newSession() { tab.attach(session) }
     }
+
+    /// False in a launch whose session could not be read, was set aside or is a newer version's: kept results that
+    /// no tab here claims are left in their store.
+    public var purgesUnclaimedResults = true
 
     private func restoreTabs() {
         if let storeKey, let saved = store?.load(storeKey), !saved.tabs.isEmpty {

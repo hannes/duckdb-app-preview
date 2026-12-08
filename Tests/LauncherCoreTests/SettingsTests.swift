@@ -5,10 +5,7 @@ import Testing
 
 /// Preferences of their own, gone after the test.
 private final class ScratchDefaults {
-    let name = "org.duckdb.DuckDB.tests.\(UUID().uuidString)"
-    let store: UserDefaults
-    init() { store = UserDefaults(suiteName: name)! }
-    deinit { store.removePersistentDomain(forName: name) }
+    let store: UserDefaults = MemoryDefaults()
 }
 
 @Suite struct TheSettings {
@@ -114,6 +111,15 @@ private final class ScratchDefaults {
         #expect(!CloseQuestion.shouldAskBeforeQuitting(runningSessions: 2, confirmClose: false, cause: .user))
         #expect(!CloseQuestion.shouldAskBeforeQuitting(runningSessions: 2, confirmClose: true, cause: .update))     // Sparkle has asked
         #expect(!CloseQuestion.shouldAskBeforeQuitting(runningSessions: 2, confirmClose: true, cause: .system))     // logout is not held up
+    }
+
+    @Test func aQuitAskedForWhileItsQuestionIsUpIsNotAskedAboutTwice() {
+        // Quit again (the Dock, the keyboard) while the question is on screen: that question answers, not a second one over it.
+        #expect(CloseQuestion.refusesQuit(whileAsking: true, cause: .user))
+        #expect(!CloseQuestion.refusesQuit(whileAsking: false, cause: .user))
+        // A logout or an update's relaunch is never held up, by one question or by two.
+        #expect(!CloseQuestion.refusesQuit(whileAsking: true, cause: .system))
+        #expect(!CloseQuestion.refusesQuit(whileAsking: true, cause: .update))
     }
 
     @Test func doNotAskAgainCountsOnlyWhenGoingAhead() {
@@ -348,6 +354,22 @@ private let realDuckDB: String? = {
         #expect(CloseQuestion.shouldAskBeforeQuitting(runningSessions: 2, confirmClose: true, cause: cause(updateQuit)))
         updateQuit.updateWillBeInstalled()
         #expect(!CloseQuestion.shouldAskBeforeQuitting(runningSessions: 2, confirmClose: true, cause: cause(updateQuit)))
+    }
+
+    /// The last window is closed while the check the person asked for is still looking.
+    @Test func theAppStaysWhileACheckThePersonAskedForRuns() {
+        var session = CloseQuestion.UpdateSession()
+        #expect(!session.keepsTheApp)
+        session.checkAskedFor(canCheck: false)      // (a check was running already: its own end counts)
+        #expect(!session.keepsTheApp)
+        session.checkAskedFor(canCheck: true)
+        #expect(session.keepsTheApp)
+        session.isOver()
+        #expect(!session.keepsTheApp)
+        session.updateIsShown()
+        #expect(session.keepsTheApp)
+        session.isOver()
+        #expect(!session.keepsTheApp)
     }
 
     /// The installer failed or was given up on after "Install and Relaunch", the app is

@@ -153,6 +153,25 @@ extension Scratch {
         await instance.close()
     }
 
+    /// A database on a volume that is not there now (a disk that is not plugged in) has not been deleted.
+    @Test func theStoreOfADatabaseWhoseFolderIsNotThereIsKept() async throws {
+        let scratch = try Scratch()
+        let volume = scratch.file("volume")
+        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        let instance = try await scratch.open(.file(volume.appendingPathComponent("travels.duckdb")), store: .database)
+        _ = await (try instance.newSession()).run("SELECT 1", onProgress: nil)
+        await instance.close()
+        #expect(scratch.storeFiles.count == 1)
+        let away = scratch.file("volume-away")
+        try FileManager.default.moveItem(at: volume, to: away)
+        #expect(await scratch.engine.removeResultStores(unusedForDays: 30) == 0)
+        #expect(scratch.storeFiles.count == 1)
+        // The folder is there and the file is not: it was deleted, and its store goes.
+        try FileManager.default.moveItem(at: away, to: volume)
+        try FileManager.default.removeItem(at: volume.appendingPathComponent("travels.duckdb"))
+        #expect(await scratch.engine.removeResultStores(unusedForDays: 30) == 1)
+    }
+
     @Test func sizesAndCleaningUp() async throws {
         let scratch = try Scratch()
         let file = scratch.file("short-lived.duckdb")

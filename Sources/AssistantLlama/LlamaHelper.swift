@@ -117,9 +117,11 @@ private final class ProcessBox: @unchecked Sendable {
     /// Ends the helper now: asked first, killed after a moment. Safe from any thread, at exit too.
     func kill(wait: Double = 2) {
         let (process, watcher, pipe): (Process?, Process?, Pipe?) = lock.withLock {
-            defer { self.process = nil; self.watcher = nil; self.watcherPipe = nil }
+            // (The process stays in reach until it has gone: the app may leave during the wait below, and must find it.)
+            defer { self.watcher = nil; self.watcherPipe = nil }
             return (self.process, self.watcher, self.watcherPipe)
         }
+        defer { lock.withLock { if self.process === process { self.process = nil } } }
         // The watcher first: it must not end a process that later has the helper's number.
         if let watcher, watcher.isRunning { sendSignal(watcher.processIdentifier, SIGKILL) }
         try? pipe?.fileHandleForWriting.close()
@@ -211,7 +213,12 @@ public actor LlamaHelper {
     /// model, another context size, or it died) when it is not. `onLoading` is called once
     /// when a start is needed, before it begins. Throws `AssistantError`.
     public func ready(model: URL, context: Int, onLoading: (@Sendable () -> Void)? = nil) async throws -> LlamaEndpoint {
-        if let starting { _ = try? await starting.value }
+        // (Whoever comes while a start is under way waits for it, and finds what it started: the start itself notes the
+        // helper, not the one who asked for it, who may come to after those who waited.)
+        while let under = starting {
+            _ = try? await under.value
+            if starting == under { starting = nil }
+        }
         if let endpoint, let loaded, loaded.model == model, loaded.context == context, box.isRunning { return endpoint }
         guard FileManager.default.fileExists(atPath: model.path) else { throw AssistantError.noModel }
         guard FileManager.default.isExecutableFile(atPath: configuration.executable.path) else {
@@ -219,13 +226,15 @@ public actor LlamaHelper {
         }
         onLoading?()
         stopNow()
-        let task = Task { try await self.start(model: model, context: context) }
+        let task = Task { () throws -> LlamaEndpoint in
+            let endpoint = try await self.start(model: model, context: context)
+            self.endpoint = endpoint
+            self.loaded = (model, context)
+            return endpoint
+        }
         starting = task
-        defer { starting = nil }
-        let endpoint = try await task.value
-        self.endpoint = endpoint
-        loaded = (model, context)
-        return endpoint
+        defer { if starting == task { starting = nil } }
+        return try await task.value
     }
 
     /// A question begins and ends: the helper is not stopped for idleness in between.

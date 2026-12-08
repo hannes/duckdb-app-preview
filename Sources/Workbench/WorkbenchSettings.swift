@@ -262,6 +262,14 @@ public final class WorkbenchSettings {
     private func changed() {
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }
+
+    /// Whether a change that was posted is a change of these settings: posted by this object, or by another one
+    /// over the same store. (The Settings window has an object of its own: the windows heard nothing of what was
+    /// set there until something else made them look.)
+    public func isChanged(by notification: Notification) -> Bool {
+        guard let other = notification.object as? WorkbenchSettings else { return false }
+        return other === self || other.store === store
+    }
 }
 
 /// The list behind File > Open Recent: newest first, each file once, a fixed length.
@@ -281,7 +289,7 @@ public enum RecentList {
             let name = names[index]
             guard names.filter({ $0 == name }).count > 1 else { return (path, name) }
             var folder = (path as NSString).deletingLastPathComponent
-            if folder.hasPrefix(homeDirectory) { folder = "~" + folder.dropFirst(homeDirectory.count) }
+            if folder == homeDirectory || folder.hasPrefix(homeDirectory + "/") { folder = "~" + folder.dropFirst(homeDirectory.count) }
             return (path, "\(name) — \(folder)")
         }
     }

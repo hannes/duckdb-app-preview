@@ -367,10 +367,12 @@ final class HelpBrowserView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func follow(_ destination: String) {
         if let link = HelpLink(destination) {
             open(link)
-        } else if destination.hasPrefix("https://"), let url = URL(string: destination) {
+        } else if destination.hasPrefix("https://"), let url = URL(string: destination), url.user == nil, let host = url.host?.lowercased(), Self.webHosts.contains(host) {
             Self.openInBrowser(url)
         }
     }
+    /// The hosts the help's pages have links to. Nothing else is handed to the browser, whatever a page says.
+    static let webHosts: Set<String> = ["github.com"]
 
     // MARK: searching
 
@@ -388,7 +390,9 @@ final class HelpBrowserView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         list.reloadData()
         listens = true
         page.mark(HelpSearch.words(query))
-        select()
+        // (Of what was found nothing is chosen yet: Return opens the best place, the first, not the one that
+        // happens to be on the page that is open.)
+        if query.isEmpty { select() } else { listens = false; list.deselectAll(nil); listens = true }
     }
 
     /// What the list shows, for the tests and the pictures: a topic's name, or a place found.

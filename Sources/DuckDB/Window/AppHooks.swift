@@ -55,7 +55,7 @@ extension AppDelegate {
     /// Files or folders were opened with the app (a double click in the Finder, a drop on the
     /// Dock icon, `open -a`): each is taken for what it is, as with File > Open….
     func application(_ application: NSApplication, open urls: [URL]) {
-        workbench.open(urls.filter(\.isFileURL))
+        openFiles(urls.filter(\.isFileURL))
     }
 }
 

@@ -148,7 +148,7 @@ extension DatabaseWindowController {
         state.showsColumnExplorer = results.isExplorerWanted
         state.resultStore = resultStoreName
         state.lostTables = showsLostTables ? true : nil
-        state.hasTables = model.hasTables ? true : nil
+        state.hasTables = holdsTables ? true : nil
         return state
     }
 
@@ -303,11 +303,22 @@ extension DatabaseWindowController {
 
     // MARK: closing
 
+    /// Whether the window's database holds tables: as the catalog shows while it is open, and
+    /// as the stored state said while it could not be opened (its file is as it was).
+    var holdsTables: Bool {
+        let isOpen: Bool
+        switch model.phase {
+        case .open, .suspended: isOpen = true
+        case .closed, .opening, .failed: isOpen = false
+        }
+        return CloseDecision.holdsTables(catalogShows: model.hasTables, isOpen: isOpen, lastKnown: windowHadTables)
+    }
+
     /// The question when a scratch window is closed (never when the app quits): Keep for
     /// Later, Discard, Cancel. True when the window may close now, with `closeChoice` set.
     func askAboutScratch() -> Bool {
         guard reference.isScratch else { return true }
-        let question = CloseDecision.question(isScratch: true, hasTables: model.hasTables, hasText: model.hasText, inMemory: reference.kind == .memory,
+        let question = CloseDecision.question(isScratch: true, hasTables: holdsTables, hasText: model.hasText, inMemory: reference.kind == .memory,
                                               stored: environmentSettings.scratchCloseChoice)
         switch question {
         case .none:

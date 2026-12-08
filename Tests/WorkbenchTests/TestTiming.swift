@@ -15,6 +15,9 @@ import Foundation
 enum TestTiming {
     /// Seconds a test waits, at most, for something that takes milliseconds on a free machine.
     static let patience = 120.0
+    /// Threads of each database of a test's engine. (Tests run side by side, hundreds of instances at a time: with a
+    /// thread per core in each of their databases the process ran more than ten thousand threads, and every timing in it suffered.)
+    static let threads = 2
 }
 
 extension PreviewPolicy {

@@ -63,6 +63,19 @@ private let slow = MockScript([.wait(0.2), .say("Done.")])
         #expect(ask.turns.count == 4 && ask.turns[2].state == .failed && ask.turns[3].question == "after the failure" && ask.turns[3].state == .finished, "\(ask.turns.map { "\($0.question): \($0.state)" })")
     }
 
+    @Test func whatWaitsIsNotAskedOnceTheTabIsClosed() async throws {
+        let (_, window) = try await mockWindow()
+        let (ask, assistant) = conversation(on: window, MockScript([.say("Done.")]))
+        ask.ask("first")
+        await ask.waitUntilIdle()
+        // A turn has ended by itself with something waiting, and the tab is closed before the queue had its moment.
+        ask.enqueue(text: "after the tab was closed", dropped: nil)
+        ask.turnEnded()
+        ask.retire()
+        await ask.waitUntilIdle()
+        #expect(ask.turns.map(\.question) == ["first"] && assistant.requests.map(\.question) == ["first"])
+    }
+
     @Test func aQueuedMessageCanBeRemoved() async throws {
         let (_, window) = try await mockWindow()
         let (ask, assistant) = conversation(on: window, slow)

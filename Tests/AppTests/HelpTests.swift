@@ -262,6 +262,16 @@ private enum TheApp {
         view.page.onLink("file:///etc/passwd")
         view.page.onLink("http://plain.example/")
         #expect(opened.count == 1 && view.topic == .files)
+        // Only the addresses the help itself has reason to open: no other host, and none that only looks like one.
+        view.page.onLink("https://elsewhere.example/x")
+        view.page.onLink("https://github.com@elsewhere.example/")
+        view.page.onLink("https://github.com.elsewhere.example/")
+        #expect(opened.count == 1)
+        // Return in the search field opens the best place found, not the one on the page that happens to be open.
+        view.open(HelpLink(.settings))
+        view.search("live preview")
+        _ = view.control(view.searchField, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        #expect(view.topic == .editor)
         // Searching: the list becomes the places found, the words are marked on the page, and clearing brings the topics back.
         view.search("live preview")
         #expect(view.listedTitles.first == "The SQL editor › Live preview" && view.listedTitles.count >= 3)

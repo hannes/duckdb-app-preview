@@ -110,16 +110,27 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// should open its terminal window as before: the setting says Terminal and nothing came
     /// back, or a test types into the first window.
     func openFirstWindow(testInput: [String]) -> Bool {
+        // (What there is to say about the session is said in the first window there is: no window came back when it could not be read.)
+        defer { showPendingNotice() }
+        makeReady(restoring: testInput.isEmpty)
+        if !windows.isEmpty { return true }
+        guard testInput.isEmpty, settings.defaultMode == .editor else { return false }
+        return openScratchWindow() != nil
+    }
+
+    /// The database windows may open from here on: the windows of the last session come
+    /// back, and the files the app was asked for before this are opened. No window is made
+    /// when there is neither (a run that only looked for updates and is then asked for a
+    /// terminal window gets that window alone).
+    func makeReady(restoring: Bool = true) {
         isReady = true
         // Archives that were unpacked and not used for a week go now (like the result stores), off the main thread.
         Task.detached(priority: .utility) { AskArchive.sweep() }
         let files = waitingFiles
         waitingFiles = []
-        if testInput.isEmpty { restoreSession() }
+        defer { showPendingNotice() }
+        if restoring { restoreSession() }
         if !files.isEmpty { open(files) }
-        if !windows.isEmpty { return true }
-        guard testInput.isEmpty, settings.defaultMode == .editor else { return false }
-        return openScratchWindow() != nil
     }
 
     /// Files and folders the app is asked to open, wherever from: File > Open…, the Finder, a
@@ -127,11 +138,13 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// a database file is a database window, a file of SQL a query tab, and everything else
     /// goes, together, to the conversation of the window in front, as if dropped on it.
     func open(_ urls: [URL], readOnly: Bool = false) {
+        // (The clean-up of a quit keeps the run loop going: what arrives then, from the Finder or the Dock, opens nothing.)
+        guard !isQuitting else { return }
         guard isReady else { waitingFiles += urls; return }
         let plan = OpenPlan(urls)
         guard !plan.isEmpty else { return }
-        if !plan.forAsk.isEmpty { handOver(plan.forAsk) }
-        for file in plan.queries { openInTab(file, text: nil) }
+        let conversationTook = !plan.forAsk.isEmpty && handOver(plan.forAsk)
+        for file in plan.queries { openInTab(file, text: nil, showingEditor: OpenPlan.queriesShowTheEditor(conversationTookFiles: conversationTook)) }
         for file in plan.databases { open(file, readOnly: readOnly) }
         if !plan.missing.isEmpty {
             settings.recentDatabases = settings.recentDatabases.filter { path in !plan.missing.contains { $0.path == (path as NSString).standardizingPath } }
@@ -149,7 +162,9 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// drop on it. A window that shows its SQL editor gets a query tab per item instead, as
     /// it always did for a file opened with the app; with no database window, or with one in
     /// Terminal mode, a new window takes them.
-    private func handOver(_ urls: [URL]) {
+    /// True when the conversation took them.
+    @discardableResult
+    private func handOver(_ urls: [URL]) -> Bool {
         let front = frontDatabaseWindow ?? windows.last
         func canAsk(_ window: DatabaseWindowController) -> Bool {
             window.surfaces.hasAsk && window.surfaces.services.setup?.activeModel != nil
@@ -160,18 +175,18 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
                                       canAsk: front.map(canAsk) ?? false)
         var target = front
         if route == .newWindow {
-            guard let made = openScratchWindow(mode: .editor) else { return }
+            guard let made = openScratchWindow(mode: .editor) else { return false }
             target = made
             route = OpenPlan.askRoute(hasWindow: true, inTerminal: false, showsAsk: made.surfaces.surface == .ask, canAsk: canAsk(made))
         }
-        guard let target else { return }
+        guard let target else { return false }
         if route == .conversation, target.surfaces.ask?.dropped(urls) == true {
             if placeWindow == nil {
                 target.window.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
             }
             for url in urls { settings.noteOpened(url) }
-            return
+            return true
         }
         for url in urls {
             var isDirectory: ObjCBool = false
@@ -179,6 +194,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
             openInTab(url, text: OpenPlan.query(for: url, isFolder: isDirectory.boolValue), in: target)
             settings.noteOpened(url)
         }
+        return false
     }
 
     // MARK: windows
@@ -205,6 +221,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// with the setting in a scratch file of the engine's that is called `scratch_N`.
     @discardableResult
     private func openScratchWindow(asTabOf host: NSWindow? = nil, mode: WindowMode? = nil) -> DatabaseWindowController? {
+        guard !isQuitting else { return nil }      // (before a scratch file is made for it)
         guard let environment = sharedEnvironment() else {
             openTerminalWindow?()
             return nil
@@ -230,6 +247,8 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// up at once with its tabs and texts and opens its database behind them.
     @discardableResult
     private func openWindow(_ state: WindowState, asTabOf host: NSWindow? = nil, mode: WindowMode? = nil, restoring: Bool = false) -> DatabaseWindowController? {
+        // No window is made while the app quits: the session is written, the windows are gone and the engine is closing.
+        guard !isQuitting else { return nil }
         guard let environment = sharedEnvironment() else {
             openTerminalWindow?()
             return nil
@@ -238,6 +257,8 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         let controller = DatabaseWindowController(environment: environment, location: state.database.location, readOnly: state.database.readOnly ?? false,
                                                   mode: mode ?? state.mode.flatMap(WindowMode.init(rawValue:)) ?? settings.defaultMode, neighbour: neighbour, state: state, restoring: restoring)
         windows.append(controller)
+        // (A launch that did not read the last session: kept results that no tab here claims are not removed.)
+        if loadedSession?.notice != nil { controller.model.purgesUnclaimedResults = false }
         controller.onClose = { [weak self] closed in self?.windowClosed(closed) }
         controller.onNewWindowTab = { [weak self] controller in self?.newWindowForTab(of: controller.window) }
         controller.onShowExtensions = { [weak self] controller, name in self?.showExtensions(for: controller, install: name) }
@@ -346,19 +367,21 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// A file that is not a database, in a new query tab of the window in front (a new
     /// in-memory window when there is none): `text` when given (the statement that reads a
     /// data file), else the file's own text (a file of SQL).
-    private func openInTab(_ file: URL, text given: String?, in target: DatabaseWindowController? = nil) {
+    private func openInTab(_ file: URL, text given: String?, in target: DatabaseWindowController? = nil, showingEditor: Bool = true) {
+        guard !isQuitting else { return }
         let text: String
         if let given {
             text = given
         } else {
-            // UTF-8 first, then whatever the system makes of the bytes (UTF-16 with a mark, Latin 1, ...).
-            var used = String.Encoding.utf8
-            guard let contents = (try? String(contentsOf: file, encoding: .utf8)) ?? (try? String(contentsOf: file, usedEncoding: &used))
-                    ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else {
+            // (Read whole, here: only what is text and of a size a query tab is for. QueryFile.)
+            let contents: String
+            switch QueryFile.read(file) {
+            case .success(let read): contents = read
+            case .failure(let refusal):
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "“\(file.lastPathComponent)” could not be opened"
-                alert.informativeText = "The file could not be read as text."
+                alert.informativeText = refusal.text
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
                 return
@@ -371,16 +394,22 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         guard let window = [target, frontDatabaseWindow, windows.last(where: inEditor)].compactMap({ $0 }).first(where: inEditor) ?? openScratchWindow(mode: .editor) else { return }
         window.openQuery(text, title: file.deletingPathExtension().lastPathComponent)
         // The tab is in the SQL editor: that is what the window shows now.
-        if window.surfaces.surface != .sql { window.surfaces.show(.sql) }
+        if showingEditor, window.surfaces.surface != .sql { window.surfaces.show(.sql) }
     }
 
     /// Opens a database file in a window of its own, or brings its window forward. The file
     /// is taken for a database without a look at it (a file that does not exist yet is made
     /// by DuckDB): what the app is asked to open goes through `open(_:readOnly:)` above.
     func open(_ file: URL, readOnly: Bool = false, asTabOf host: NSWindow? = nil) {
+        guard !isQuitting else { return }
         if let existing = window(for: file) {
             existing.window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            // Opened once more: the first of the recent ones again. And asked for read-only, which it is not: said.
+            if !existing.reference.isScratch { settings.noteOpened(file) }
+            if let note = OpenPlan.noteForOpenDatabase(name: file.lastPathComponent, askedReadOnly: readOnly, isReadOnly: existing.model.options.readOnly) {
+                existing.showSessionNotice(note)
+            }
             return
         }
         // A window that was closed a moment ago may still be letting go of this very file
@@ -440,11 +469,14 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         // The closing runs on the engine's queues and the main actor: the run loop is kept
         // going while it is waited for.
         let deadline = Date().addingTimeInterval(5)
-        while done.wait(timeout: .now()) == .timedOut, Date() < deadline {
+        var closed = done.wait(timeout: .now()) == .success
+        while !closed, Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            closed = done.wait(timeout: .now()) == .success
         }
         QuitClock.done("databases closed")
-        environment?.sessionStore?.update(.now) { $0.endedCleanly = true }
+        // (In order only when the databases did close: given up on after the five seconds, their last states are not in it.)
+        environment?.sessionStore?.update(.now) { $0.endedCleanly = closed }
         environment?.sessionStore?.flush()
         // A quit in good order is not a launch that died while restoring: the marker of a
         // restore that had not yet been idle for its three seconds goes with it. (Left there,
@@ -691,7 +723,13 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     private func sweepScratchDatabases(_ loaded: SessionStore.Loaded, engine: Engine, store: SessionStore) {
         switch loaded.notice {
         case .none, .damaged(recovered: true): break
-        case .damaged(recovered: false), .newerVersion, .setAside: return
+        case .damaged(recovered: false), .newerVersion, .setAside:
+            // (Nor at any later launch: the session that is begun now does not name them, and would lose them at the next.)
+            Task.detached(priority: .utility) {
+                let files = await engine.scratchDatabases().map(\.file)
+                store.update(.now) { $0.spareScratchFiles(files) }
+            }
+            return
         }
         Task.detached(priority: .utility) {
             let files = await engine.scratchDatabases().filter { !$0.isOpen }.map(\.file)

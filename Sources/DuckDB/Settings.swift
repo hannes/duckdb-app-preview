@@ -186,6 +186,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var pathState: PathSetup.State?
     private var pathNoteRow: NSGridRow?
     private var observer: NSObjectProtocol?
+    /// Whether the updater takes a check changes while this window is open (a check runs, and ends): "Check Now" follows it.
+    private var canCheckObservation: NSKeyValueObservation?
     /// UI-MODE HOOK: the settings of the database windows (Sources/DuckDB/Window/WorkbenchSettingsRows.swift).
     private let workbenchRows: WorkbenchSettingsRows
     /// The list of models in the Ask pane (nil in a build without an assistant).
@@ -481,6 +483,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             automaticChecks.isEnabled = true
             automaticChecks.state = updater.automaticallyChecksForUpdates ? .on : .off
             checkNowButton.isEnabled = updater.canCheckForUpdates
+            if canCheckObservation == nil {
+                canCheckObservation = updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] updater, _ in
+                    // (Sparkle changes it on the main thread; anything else waits for it.)
+                    let follow: @MainActor () -> Void = { self?.checkNowButton.isEnabled = updater.canCheckForUpdates }
+                    if Thread.isMainThread { MainActor.assumeIsolated { follow() } } else { DispatchQueue.main.async { follow() } }
+                }
+            }
         } else {
             // A build without a feed (a development build) has no updater.
             automaticChecks.isEnabled = false

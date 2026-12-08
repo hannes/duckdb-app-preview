@@ -133,4 +133,35 @@ import DuckDBEngineMock
                 == .text("INSERT INTO table_name (tags, address) VALUES\n  (['tag_3', 'tag_3'], {'city': 'Amsterdam', 'zip': '1003'});"))
         await instance.close()
     }
+
+    /// A list longer than a cell is read at: SQL that holds a part of it and looks whole is not what was asked for.
+    @Test func aListTooLongToReadWholeIsNotCopiedAsAPartOfItself() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let session = try #require(window.selectedTab?.session)
+        let longer = NestedBounds.cell.elementsPerList + 50_000
+        guard case .result(let handle) = await session.run("SELECT range(\(longer)) AS l, range(3) AS s", onProgress: nil).status else { Issue.record("no result"); return }
+        defer { handle.dispose() }
+        let long = await ResultExport.copy(GridSelection(anchor: GridCell(row: 0, column: 0)), of: handle, as: .sqlInsert, includeHeader: false)
+        guard case .failed(let why) = long else { Issue.record("copied: \(String(describing: long).prefix(80))"); await window.close(); return }
+        #expect(why.contains("too large") && why.contains("“l”"))
+        #expect(await ResultExport.copy(GridSelection(anchor: GridCell(row: 0, column: 1)), of: handle, as: .sqlInsert, includeHeader: false) == .text("INSERT INTO table_name (s) VALUES\n  ([0, 1, 2]);"))
+        await window.close()
+    }
+
+    @Test func aLongTextInsideAListIsCopiedWholeAsSQL() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let session = try #require(window.selectedTab?.session)
+        guard case .result(let handle) = await session.run("SELECT [repeat('x', 10000)] AS v, {'a': repeat('y', 5000)} AS s", onProgress: nil).status else { Issue.record("no result"); return }
+        defer { handle.dispose() }
+        // The page carries the beginning of each text; what is copied is all of it, and no sign of a cut.
+        let page = try await handle.page(offset: 0, count: 1, structured: true)
+        #expect(page.nested(row: 0, column: 0)?.isCut(at: .page) == true && page.nested(row: 0, column: 0)?.isTruncated == false)
+        let whole = try #require(try await handle.cell(row: 0, column: 0))
+        #expect(!whole.isCut(at: .cell) && !NestedValue.scalar(text: "short", kind: .string).isCut(at: .page))
+        let copied = await ResultExport.copy(GridSelection(anchor: GridCell(row: 0, column: 0), focus: GridCell(row: 0, column: 1)), of: handle, as: .sqlInsert, includeHeader: false)
+        #expect(copied == .text("INSERT INTO table_name (v, s) VALUES\n  (['" + String(repeating: "x", count: 10000) + "'], {'a': '" + String(repeating: "y", count: 5000) + "'});"))
+        await window.close()
+    }
 }
