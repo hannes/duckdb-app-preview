@@ -11,10 +11,18 @@
 // database.
 //
 // The app makes them, not the model: on a session of its own, apart from the conversation's (whose statements stay
-// read-only), in the background of the turn that the drop begins. Nothing of it is said to the model: the tools'
-// catalog leaves this database out (`AskTools.snapshot`), and the model goes on reading the files by their paths.
-// A view that cannot be made (a file DuckDB does not read, one that takes longer than `seconds` to look into) is
-// left out and nothing is said.
+// read-only). A view that cannot be made (a file DuckDB does not read, one that takes longer than `seconds` to look
+// into) is left out and nothing is said.
+//
+// The model is told the views' names and writes them itself; no statement is rewritten for showing. A file that has
+// its view is a table to it. The views are in its list of tables like
+// any other, by the name a person types (`files.penguins`), with the path as the comment; the Files block gives the
+// statements that read the file with the view's name where it gave them with the path, and says once which view the
+// file is (`AskFileFacts.lines(views:)`). A file without a view is said by its path, as it always was. A file or folder
+// that a question names (`AskFileFacts.paths`) gets its views as a dropped one does. A conversation is told the views
+// of its own files only (`only(_:in:)`); the others stay in the database for the editor. So that the
+// model is never told of a view that is not there, a turn waits for the views that are being made before it reads
+// what there is (`AskConversationModel.waitForFileViews`); `budget` bounds that wait.
 //
 // Names: the file's, as an identifier that needs no quotes (lower case, everything but letters and digits is "_", no
 // digit first, no keyword), with _2, _3 when it is taken. A folder is grouped as the Files block groups it
@@ -31,6 +39,8 @@ public enum AskFileViews {
     static let mostViews = 40
     /// The most seconds the look into one file may take.
     public static let seconds: TimeInterval = 5
+    /// The most seconds one drop's views may take together (a turn waits for them): what is not made by then is read by its path.
+    public static let budget: TimeInterval = 20
 
     /// A view to make.
     public struct Plan: Equatable, Sendable {
@@ -166,9 +176,43 @@ public enum AskFileViews {
         return (unique(baseName, taken: taken), false)
     }
 
-    /// The catalog without the views' database: what the model is told about is what it was told about before there were views.
-    public static func withoutViews(_ snapshot: CatalogSnapshot) -> CatalogSnapshot {
-        CatalogSnapshot(databases: snapshot.databases.filter { !holdsViews($0) })
+    /// A view's name as a person types it in the SQL editor and as the model is told it: `files.penguins`.
+    public static func qualified(_ view: String, in database: String) -> String { AskSQL.identifier(database) + "." + AskSQL.identifier(view) }
+
+    /// The views there are, by what they read (a path, or a folder's pattern): their names as `qualified` gives them.
+    public static func names(in snapshot: CatalogSnapshot) -> [String: String] {
+        var names: [String: String] = [:]
+        for database in snapshot.databases where holdsViews(database) {
+            for table in database.schemas.flatMap(\.tables) { if let source = table.comment, table.kind == .view { names[source] = qualified(table.name, in: database.name) } }
+        }
+        return names
+    }
+
+    /// The catalog with only those views that read one of `files` (a file, or what is in a folder): the views of
+    /// files that belong to one conversation. The views of the others stay in the database, for the SQL editor.
+    public static func only(_ files: [String], in snapshot: CatalogSnapshot) -> CatalogSnapshot {
+        var all = snapshot
+        for index in all.databases.indices where holdsViews(all.databases[index]) {
+            for schema in all.databases[index].schemas.indices {
+                all.databases[index].schemas[schema].tables.removeAll { table in
+                    guard table.kind == .view, let source = table.comment else { return false }
+                    return !files.contains { source == $0 || source.hasPrefix($0 + "/") }
+                }
+            }
+        }
+        return all
+    }
+
+    /// Whether something that was dropped is there as views: the file's own, or those of a folder's files.
+    public static func covers(_ path: String, views: [String: String]) -> Bool {
+        views[path] != nil || views.keys.contains { $0.hasPrefix(path + "/") }
+    }
+
+    /// What the views a statement names read: for the words under an error that give the file's reader with options
+    /// (`AskAdvice`), which needs the path.
+    static func sources(namedIn sql: String, views: [String: String]) -> [String] {
+        let low = sql.lowercased()
+        return views.filter { low.contains($0.value.lowercased()) }.map(\.key).sorted()
     }
 
     // MARK: making them
@@ -221,12 +265,14 @@ public enum AskFileViews {
     /// Makes the views for what was dropped in the instance's database of views, attaching it first when it is not
     /// there. A file that has its view keeps it. Never throws and says nothing: what could not be made is in `failed`.
     @discardableResult
-    public static func make(for paths: [String], in instance: Instance, home: String = NSHomeDirectory(), seconds: TimeInterval = AskFileViews.seconds) async -> Outcome {
-        await line.next { await makeNow(for: paths, in: instance, home: home, seconds: seconds) }
+    public static func make(for paths: [String], in instance: Instance, home: String = NSHomeDirectory(), seconds: TimeInterval = AskFileViews.seconds,
+                            budget: TimeInterval = AskFileViews.budget) async -> Outcome {
+        await line.next { await makeNow(for: paths, in: instance, home: home, seconds: seconds, budget: budget) }
     }
 
-    private static func makeNow(for paths: [String], in instance: Instance, home: String, seconds: TimeInterval) async -> Outcome {
+    private static func makeNow(for paths: [String], in instance: Instance, home: String, seconds: TimeInterval, budget: TimeInterval) async -> Outcome {
         var outcome = Outcome()
+        let started = Date()
         var excel = false
         if paths.contains(where: { AskFileFacts.kind(ofName: ($0 as NSString).lastPathComponent).kind == .excel }) {
             excel = ((try? await instance.extensions.list()) ?? []).contains { $0.name == "excel" && ($0.state == .loaded || $0.state == .builtIn) }
@@ -247,6 +293,7 @@ public enum AskFileViews {
         for table in there { if let comment = table.comment { bySource[comment] = table.name } }
         for plan in plans {
             if let name = bySource[plan.source] { outcome.kept.append(name); continue }
+            guard Date().timeIntervalSince(started) < budget else { outcome.failed.append(plan.source); continue }
             let name = unique(plan.name, taken: taken)
             var failure = await run(create(name, in: database.name, from: plan.from), on: session, seconds: seconds)
             if failure != nil, failure != "interrupted", let byKind = plan.byKind { failure = await run(create(name, in: database.name, from: byKind), on: session, seconds: seconds) }

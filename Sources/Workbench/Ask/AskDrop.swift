@@ -125,7 +125,7 @@ public extension AskConversationModel {
     internal func investigateNow(_ paths: [String], question: String?, unpackingAnyway anyway: Bool = false, showsQuestion: Bool = false) -> UUID? {
         guard !paths.isEmpty, !isRunning else { return nil }
         setSubjects(paths.map { AskSubject(path: $0) })
-        // The SQL editor gets them as views (AskFileViews.swift); beside the turn, which neither waits for them nor hears of them.
+        // They become views (AskFileViews.swift): the SQL editor lists them, and the model reads them by their names. The turn waits for them.
         makeFileViews(for: paths)
         let heading = AskDrop.heading(paths)
         let typed = question.map { AskSQL.scrubbed($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.flatMap { $0.isEmpty ? nil : $0 }
@@ -153,9 +153,10 @@ public extension AskConversationModel {
             self.onChange?(.subjects)
             // (What an archive held is there now: its files' views.)
             if paths.contains(where: AskArchive.isArchive) { self.makeFileViews(for: paths) }
+            await self.waitForFileViews()
             let facts = paths.map { AskFileFacts.facts(of: $0, home: home) }
             // The app's own first step: what it sees without reading, in the turn's log as well.
-            let block = AskFileFacts.block(for: paths, home: home)
+            let block = AskFileFacts.block(for: paths, home: home, views: await self.fileViewNames())
             self.noteFirstLook(block, in: id)
             for database in facts where database.kind == .database {
                 switch await self.attachDropped(database.path) {

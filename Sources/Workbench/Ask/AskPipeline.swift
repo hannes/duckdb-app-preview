@@ -212,7 +212,9 @@ extension AskTools: StatementBinder {
                 }
             }
         }
-        for subject in fileSubjects {
+        // (A file that is there as a view stands among the tables above.)
+        let views = AskFileViews.names(in: all)
+        for subject in fileSubjects where !AskFileViews.covers(subject.path, views: views) {
             var lines = ["\(subject.isFolder ? "folder" : "file") \(subject.name): query it with FROM \(subject.source)"]
             if let session, case .result(let handle) = await session.preview("DESCRIBE FROM \(subject.source)", policy: policy) {
                 if let page = try? await handle.page(offset: 0, count: 60) {

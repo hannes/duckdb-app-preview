@@ -70,7 +70,8 @@ public enum AskAdvice {
     ///   - error: DuckDB's message as the model gets it (its first line is what counts).
     ///   - sql: the model's statement.
     ///   - columns: the columns of the files and tables the statement reads, when the app looked them up.
-    public static func words(error: String, sql: String, columns: [Column] = []) -> String? {
+    ///   - files: the files behind the views the statement names (`AskFileViews`): their paths, for the reader with options.
+    public static func words(error: String, sql: String, columns: [Column] = [], files: [String] = []) -> String? {
         var advice: [String] = []
         let lines = error.split(separator: "\n").map(String.init)
         let first = lines.first ?? error
@@ -109,7 +110,7 @@ public enum AskAdvice {
                 let thousands = value.contains(".")
                 var text = "'\(value)' is a number written with a decimal comma\(thousands ? " and points between the thousands" : ""). As a number: "
                     + (thousands ? "replace(replace(\(column), '.', ''), ',', '.')::DOUBLE" : "replace(\(column), ',', '.')::DOUBLE") + "."
-                if let path = AskListingHint.paths(in: sql).first(where: { $0.lowercased().contains(".csv") }) {
+                if let path = (AskListingHint.paths(in: sql) + files).first(where: { $0.lowercased().contains(".csv") }) {
                     text += " Or read the file so that the column comes as a number: read_csv('\(path)', decimal_separator = ','\(thousands ? ", thousands = '.'" : ""))."
                 }
                 advice.append(text)
@@ -137,7 +138,7 @@ public enum AskAdvice {
         // (SELECT title, TRY_CAST(runtime AS DOUBLE) AS m FROM 'f.tsv' ORDER BY m), where it is a plain cast and fails on the
         // first value that is no number; its message then speaks of auto-detection. The reader's nullstr is what helps.
         if let found = captures("Could not convert string \"([^\"]*)\" to '([A-Za-z0-9_]+)'", in: lines.prefix(4).joined(separator: " ")), error.contains("CSV Error on Line") {
-            let path = AskListingHint.paths(in: sql).first ?? "<file>"
+            let path = (AskListingHint.paths(in: sql) + files).first ?? "<file>"
             advice.append("The file has \"\(found[0])\" where a value is missing, which is why the column is text. Read it so that this is NULL and the column is a number, with no cast at all: "
                 + "read_csv('\(path)', nullstr = '\(found[0])').")
         }

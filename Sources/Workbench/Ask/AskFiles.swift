@@ -102,11 +102,18 @@ public struct AskFileFacts: Equatable, Sendable {
     }
 
     /// What stands after FROM (or the statement) that looks at it cheaply; `nil` when DuckDB does not read it.
-    public var reader: String? {
+    public var reader: String? { reader(views: [:]) }
+
+    /// - Parameter views: the views of dropped files there are, by what they read (`AskFileViews.names`): such a file
+    ///   or series is read by its view's name.
+    public func reader(views: [String: String]) -> String? {
+        func from(_ source: String) -> String { views[source] ?? AskSQL.literal(source) }
         let literal = AskSQL.literal(path)
         switch kind {
-        case .csv, .parquet, .json: return "FROM \(literal) LIMIT 5  (columns: DESCRIBE FROM \(literal))\n  " + AskFileFacts.summaryLine(source: literal, isText: kind != .parquet, bytes: bytes, compressed: compression != nil)
-        case .excel: return "FROM read_xlsx(\(literal)) LIMIT 5"
+        case .csv, .parquet, .json:
+            if let view = views[path] { return "FROM \(view) LIMIT 5  (columns: DESCRIBE FROM \(view))\n  " + AskFileFacts.summaryLine(source: view, isText: kind != .parquet, bytes: bytes, compressed: compression != nil) }
+            return "FROM \(literal) LIMIT 5  (columns: DESCRIBE FROM \(literal))\n  " + AskFileFacts.summaryLine(source: literal, isText: kind != .parquet, bytes: bytes, compressed: compression != nil)
+        case .excel: return views[path].map { "FROM \($0) LIMIT 5" } ?? "FROM read_xlsx(\(literal)) LIMIT 5"
         case .folder:
             // The main kind is a kind of DATA file when there is one: a README beside two Parquet files is not what the folder is
             // read with (evaluation: the first look at such a folder was "SUMMARIZE FROM '.../README.txt'").
@@ -114,7 +121,7 @@ public struct AskFileFacts: Equatable, Sendable {
             // Several files that are each a table of their own (no series of one kind): none of them is "the" file of the folder.
             let tables = dataGroups
             if tables.count >= 2, tables[0].count == 1 {
-                var text = "\(tables.count) different data files, each a table of its own (their columns follow). One of them: FROM \(AskSQL.literal(path + "/" + tables[0].first)) LIMIT 5."
+                var text = "\(tables.count) different data files, each a table of its own (their columns follow). One of them: FROM \(from(path + "/" + tables[0].first)) LIMIT 5."
                 let endings = Set(tables.map { group in group.first.firstIndex(of: ".").map { String(group.first[$0...]).lowercased() } ?? "" })
                 let kinds = Set(tables.map { AskFileFacts.kind(ofName: $0.first).kind })
                 if endings.count == 1, let ending = endings.first, tables.reduce(0, { $0 + $1.bytes }) <= AskFileFacts.summaryBytes {
@@ -129,8 +136,8 @@ public struct AskFileFacts: Equatable, Sendable {
             }
             let star = main.pattern.replacingOccurrences(of: "#", with: "*")
             let one = AskFileFacts.kind(ofName: main.first)
-            let all = AskSQL.literal(path + "/" + (main.count == 1 ? main.first : star))
-            return (main.count == 1 ? "FROM \(AskSQL.literal(path + "/" + main.first)) LIMIT 5" : "one file: FROM \(AskSQL.literal(path + "/" + main.first)) LIMIT 5; all of that kind: FROM \(all)")
+            let all = from(path + "/" + (main.count == 1 ? main.first : star))
+            return (main.count == 1 ? "FROM \(all) LIMIT 5" : "one file: FROM \(AskSQL.literal(path + "/" + main.first)) LIMIT 5; all of that kind: FROM \(all)")
                 + "\n  " + AskFileFacts.summaryLine(source: all, isText: one.kind != .parquet, bytes: main.bytes, compressed: one.compression != nil)
         case .text, .sql: return bytes <= AskPeek.maxBytes ? "SELECT content FROM read_text(\(literal))  (it is small)" : nil
         case .database, .archive, .unknown: return nil
@@ -290,13 +297,20 @@ public struct AskFileFacts: Equatable, Sendable {
     }
 
     /// A few lines for the model.
-    public var lines: String {
+    public var lines: String { lines(views: [:]) }
+
+    /// - Parameter views: as for `reader(views:)`; a file, or a folder's file or series, that has one is said to be it.
+    public func lines(views: [String: String]) -> String {
+        let reader = reader(views: views)
+        func view(of group: Group, in folder: String) -> String {
+            views[folder + "/" + (group.count == 1 ? group.first : group.pattern.replacingOccurrences(of: "#", with: "*"))].map { ": the view \($0)" } ?? ""
+        }
         guard exists else { return "\(path): there is no such file or folder." }
         let changed = modified.map { ", changed \(ISO8601DateFormatter().string(from: $0).prefix(10))" } ?? ""
         if kind == .folder {
             var text = ["Folder \(path): \(fileCount) \(fileCount == 1 ? "file" : "files")\(folderCount > 0 ? " and \(folderCount) \(folderCount == 1 ? "folder" : "folders")" : ""), \(ByteCount.text(bytes)) together\(changed)."]
             for group in groups.prefix(12) {
-                text.append(group.count == 1 ? "  \(group.first) (\(ByteCount.text(group.bytes)))" : "  \(group.count) files \(group.pattern) (\(group.first) … \(group.last), \(ByteCount.text(group.bytes)) together)")
+                text.append((group.count == 1 ? "  \(group.first) (\(ByteCount.text(group.bytes)))" : "  \(group.count) files \(group.pattern) (\(group.first) … \(group.last), \(ByteCount.text(group.bytes)) together)") + view(of: group, in: path))
             }
             if groups.count > 12 { text.append("  … and \(groups.count - 12) more kinds of name") }
             if let reader { text.append("  Read with: \(reader)") }
@@ -305,7 +319,7 @@ public struct AskFileFacts: Equatable, Sendable {
             }
             if let below {
                 // (A folder of folders: said with the pattern that reads it, so that nobody has to ask "shall I list them?".)
-                let all = AskSQL.literal(path + "/**/*." + below.kind)
+                let all = views[path + "/**/*." + below.kind] ?? AskSQL.literal(path + "/**/*." + below.kind)
                 text.append("  The data is in the folders below (\(below.folders.joined(separator: ", "))\(folderCount > below.folders.count ? ", …" : "")): "
                             + "\(below.isComplete ? "" : "more than ")\(below.count) .\(below.kind) files, \(ByteCount.text(below.bytes)) together, e.g. \(below.example).")
                 text.append("  Read with: all of them: FROM \(all) (folder names like name=value come as columns); a look: FROM \(all) LIMIT 5; the list: FROM glob(\(AskSQL.literal(path + "/**")))")
@@ -315,16 +329,16 @@ public struct AskFileFacts: Equatable, Sendable {
         if kind == .archive, let unpacked {
             var text = ["Archive \(path) (\(ByteCount.text(bytes))): the app has unpacked it. Its \(fileCount) \(fileCount == 1 ? "file is" : "files are") in the folder \(unpacked) (say the files' own names to the person, not this folder):"]
             for group in groups.prefix(12) {
-                text.append(group.count == 1 ? "  \(group.first) (\(ByteCount.text(group.bytes)))" : "  \(group.count) files \(group.pattern) (\(group.first) … \(group.last), \(ByteCount.text(group.bytes)) together)")
+                text.append((group.count == 1 ? "  \(group.first) (\(ByteCount.text(group.bytes)))" : "  \(group.count) files \(group.pattern) (\(group.first) … \(group.last), \(ByteCount.text(group.bytes)) together)") + view(of: group, in: unpacked))
             }
             if folderCount > 0 { text.append("  and \(folderCount) \(folderCount == 1 ? "folder" : "folders"): list with FROM glob('\(unpacked)/**')") }
             var inside = self
             inside.path = unpacked
             inside.kind = .folder
-            if let reader = inside.reader { text.append("  Read with: \(reader)") }
+            if let reader = inside.reader(views: views) { text.append("  Read with: \(reader)") }
             return text.joined(separator: "\n")
         }
-        var text = "File \(path): \(kindWords), \(ByteCount.text(bytes)) (\(bytes) bytes)\(changed)."
+        var text = "File \(path): \(kindWords), \(ByteCount.text(bytes)) (\(bytes) bytes)\(changed)." + (views[path].map { " It is the view \($0)." } ?? "")
         if let reader { text += "\n  Look at it with: \(reader)" } else if kind == .database { text += "\n  It is not read with FROM. When it is attached, its tables are in the list of tables; when it is not, propose_statement: ATTACH \(AskSQL.literal(path)) AS <name> (READ_ONLY)." } else if kind == .archive { text += "\n  It is an archive: unpack_archive(path) unpacks it into a folder of the app's and says what is inside." } else { text += "\n  DuckDB does not read this as data." }
         return text
     }
@@ -337,8 +351,9 @@ public struct AskFileFacts: Equatable, Sendable {
     }
 
     /// The "Files" block for some paths; empty when there are none.
-    public static func block(for paths: [String], home: String = NSHomeDirectory()) -> String {
-        let all = paths.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(8).map { facts(of: $0, home: home).lines }
+    /// - Parameter views: the views of dropped files there are (`AskFileViews.names`); none: every file by its path.
+    public static func block(for paths: [String], home: String = NSHomeDirectory(), views: [String: String] = [:]) -> String {
+        let all = paths.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(8).map { facts(of: $0, home: home).lines(views: views) }
         return all.isEmpty ? "" : fromHome("Files (looked at by the app: no need to list or open them to see what KIND of file they are; look at a few rows before you filter on values):\n" + all.joined(separator: "\n"), home: home)
     }
 
