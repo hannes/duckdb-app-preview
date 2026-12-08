@@ -213,14 +213,10 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
 
     private func wantVisibleRows() {
         guard let cache else { return }
-        let visible = visibleRows
-        guard !visible.isEmpty else {
-            if cache.rowCount > 0 { cache.want(rows: 0..<min(cache.rowCount, cache.pageSize)) }
-            return
-        }
-        // Half a page above and below, so that slow scrolling never shows a placeholder.
-        let margin = cache.pageSize / 2
-        cache.want(rows: max(0, visible.lowerBound - margin)..<min(cache.rowCount, visible.upperBound + margin))
+        // Half a page above and below, so that slow scrolling never shows a placeholder. (RowRanges.wanted: the rows
+        // on screen may still be those of the result that was shown before.)
+        guard let rows = RowRanges.wanted(visible: visibleRows, rowCount: cache.rowCount, margin: cache.pageSize / 2) else { return }
+        cache.want(rows: rows)
         if widthsFitted { growWidthsToVisibleRows() }
     }
 
@@ -383,9 +379,11 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
 
     fileprivate func mouseDown(row: Int, tableColumn: Int, extending: Bool, clicks: Int) {
         guard row >= 0, tableColumn >= 0, tableColumn <= columns.count else { selection = nil; return }
+        gutterRow = nil
         if tableColumn == 0 {
             let anchorRow = extending ? (selection?.anchor.row ?? row) : row
             selection = GridSelection.rows(min(anchorRow, row)...max(anchorRow, row), columnCount: columnCount)
+            gutterRow = anchorRow
             return
         }
         let cell = GridCell(row: row, column: tableColumn - 1)
@@ -398,9 +396,10 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
 
     fileprivate func mouseDragged(row: Int, tableColumn: Int) {
         guard let selection, row >= 0 else { return }
-        let column = max(0, (tableColumn < 0 || tableColumn > columns.count ? selection.focus.column + 1 : tableColumn) - 1)
-        self.selection = GridSelection(anchor: selection.anchor, focus: GridCell(row: row, column: min(column, columnCount - 1)))
+        self.selection = selection.dragged(toRow: row, tableColumn: tableColumn, columnCount: columnCount, gutterRow: gutterRow)
     }
+    /// The row on whose number the click was that began the selection (whole rows), for the drag that follows.
+    private var gutterRow: Int?
 
     fileprivate func move(rows: Int, columns: Int, extending: Bool) {
         guard rowCount > 0, columnCount > 0 else { return }
@@ -573,7 +572,7 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         let value: NestedValue, isPartial: Bool
         if let nested = cache.nested(row: cell.row, column: cell.column) {
             value = nested
-            isPartial = nested.isTruncated
+            isPartial = nested.isCut(at: .page)
         } else if let text {
             value = .scalar(text: text, kind: Self.scalarKind(of: column))
             // The page says when it carries only the beginning of the text.

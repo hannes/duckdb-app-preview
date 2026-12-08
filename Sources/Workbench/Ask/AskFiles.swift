@@ -213,6 +213,13 @@ public struct AskFileFacts: Equatable, Sendable {
     /// Where unpacked archives are (tests have their own).
     nonisolated(unsafe) public static var archiveRoot = AskArchive.defaultRoot
 
+    /// A plain file (also behind a link): the only thing whose bytes are ever opened. Opening a named pipe waits
+    /// for whoever writes to it, for ever; a device or a socket is no data either.
+    public static func isRegularFile(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
     public static func facts(of path: String, home: String = NSHomeDirectory()) -> AskFileFacts {
         let full = path.hasPrefix("~") ? home + path.dropFirst() : path
         var facts = AskFileFacts(path: full)
@@ -226,6 +233,8 @@ public struct AskFileFacts: Equatable, Sendable {
             if facts.fileCount == 0, facts.folderCount > 0 { facts.lookBelow() }
             return facts
         }
+        // (Whatever its name: what is no file is of no kind, and nothing reads it.)
+        guard isRegularFile(full) else { return facts }
         facts.bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
         (facts.kind, facts.compression) = kind(ofName: facts.name)
         if AskArchive.isArchive(full), let folder = AskArchive.unpackedFolder(of: full, root: archiveRoot) {
@@ -263,6 +272,7 @@ public struct AskFileFacts: Equatable, Sendable {
         for entry in entries.prefix(limit) {
             let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             if values?.isDirectory == true { folderCount += 1; continue }
+            guard AskFileFacts.isRegularFile(entry.path) else { continue }      // (a link to a file is one; a pipe is not)
             fileCount += 1
             let name = entry.lastPathComponent
             let pattern = name.replacingOccurrences(of: "[0-9]+", with: "#", options: .regularExpression)
@@ -357,20 +367,34 @@ public struct AskFileFacts: Equatable, Sendable {
         return all.isEmpty ? "" : fromHome("Files (looked at by the app: no need to list or open them to see what KIND of file they are; look at a few rows before you filter on values):\n" + all.joined(separator: "\n"), home: home)
     }
 
-    /// Paths a question names: words that begin with / or ~/ and are there on disk.
+    /// Paths a question names: words that begin with / or ~/ and are there on disk. A slash inside a word begins
+    /// none ("mean/var" is not /var), `~name` is another person's home and not this one's, and the folders of the
+    /// system are not taken for the person's data because a question mentions them (`isSystemPlace`).
     public static func paths(in question: String, home: String = NSHomeDirectory()) -> [String] {
         var found: [String] = []
-        let pattern = try? NSRegularExpression(pattern: "(?:'([~/][^']+)'|\"([~/][^\"]+)\"|((?:~|/)[^\\s,;:\"'()]+))")
+        let pattern = try? NSRegularExpression(pattern: "(?:'([~/][^']+)'|\"([~/][^\"]+)\"|(?<![^\\s(\\[=])((?:~|/)[^\\s,;:\"'()]+))")
         let text = question as NSString
         for match in pattern?.matches(in: question, range: NSRange(location: 0, length: text.length)) ?? [] {
             for group in 1...3 where match.range(at: group).location != NSNotFound {
                 var path = text.substring(with: match.range(at: group))
                 while let last = path.last, ".?!".contains(last) { path.removeLast() }
-                let full = path.hasPrefix("~") ? home + path.dropFirst() : path
-                if full.count > 1, FileManager.default.fileExists(atPath: full), !found.contains(full) { found.append(full) }
+                if path.hasPrefix("~"), path != "~", !path.hasPrefix("~/") { continue }
+                // (One spelling for one file, the one a drop has: "dir/", "dir/./x" and "dir//x" would each be a file of their own, with a view of their own.)
+                let full = URL(fileURLWithPath: path.hasPrefix("~") ? home + path.dropFirst() : path).standardizedFileURL.path
+                if full.count > 1, !isSystemPlace(full), FileManager.default.fileExists(atPath: full), !found.contains(full) { found.append(full) }
             }
         }
         return found
+    }
+
+    /// The root, a folder directly in it (/var, /dev, /Users, /tmp, /Volumes: none of them is one person's data, and
+    /// looking into them walks what the system keeps there), and everything below /dev.
+    static func isSystemPlace(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).filter { $0 != "." }
+        if parts.first == "dev" { return true }
+        guard parts.count <= 1 else { return false }
+        var directory: ObjCBool = false
+        return parts.isEmpty || (FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue)
     }
 
     /// A statement that would read a data file whole, as one value, to look at it: `content`

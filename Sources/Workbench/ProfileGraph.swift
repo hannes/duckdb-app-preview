@@ -629,7 +629,8 @@ public struct ProfileGraph: Equatable, Sendable {
             return [ProfileFigure(label: "Operators", value: Words.count(nodes.count), detail: "The plan has \(nodes.count == 1 ? "1 operator" : Words.count(nodes.count) + " operators")")]
         }
         let statistics = trace.statistics
-        func number(_ name: String) -> Int? { statistics?.metrics[name].flatMap { Double($0) }.map { Int($0) } }
+        // (A figure that is no whole number, "inf", "nan", a count beyond the largest, is one that is not known.)
+        func number(_ name: String) -> Int? { statistics?.metrics[name].flatMap { Double($0) }.flatMap { Int(exactly: $0.rounded()) } }
         var figures: [ProfileFigure] = []
         if let seconds = statistics?.seconds { figures.append(.init(label: "Total time", value: Words.elapsed(seconds), detail: "\(Words.elapsed(seconds)) from start to end, as DuckDB measured it")) }
         let operatorTime = nodes.reduce(0) { $0 + $1.seconds }

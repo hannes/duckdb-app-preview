@@ -74,7 +74,7 @@ extension AskTools: StatementBinder {
         /// (It gives the names of all the file's columns back; `nil` when they were not read, or not all of them.)
         @discardableResult func look(at path: String, source: String, others: String = "") async -> [String]? {
             let kind = AskFileFacts.kind(ofName: (path as NSString).lastPathComponent).kind
-            guard kind == .csv || kind == .parquet || kind == .json else { return nil }
+            guard kind == .csv || kind == .parquet || kind == .json, AskFileFacts.isRegularFile(path) else { return nil }
             let one = AskSubject(path: path).source
             guard case .result(let handle) = await session.preview("DESCRIBE FROM \(one)", policy: small) else { return nil }
             defer { handle.dispose() }

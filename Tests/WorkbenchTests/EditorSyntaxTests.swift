@@ -253,6 +253,8 @@ func marking(_ text: String, _ selection: NSRange) -> String {
         #expect(drop("FROM t JOIN |USING (k)", ["/a.csv"]) == "FROM t JOIN '/a.csv' |USING (k)")
         // Into a string: the path as it is.
         #expect(drop("FROM read_csv('|')", ["/it's/a.csv"]) == "FROM read_csv('/it''s/a.csv|')")
+        // Several into a string: each a string of its own, none left out.
+        #expect(drop("FROM list_value('|')", ["/a.csv", "/it's/b.csv"]) == "FROM list_value('/a.csv', '/it''s/b.csv|')")
         // Several files of one kind are read together, of several kinds each by itself.
         #expect(drop("|", ["/a.parquet", "/b.parquet"]) == "FROM read_parquet(['/a.parquet', '/b.parquet'])|")
         #expect(drop("|", ["/a.csv", "/b.TSV"]) == "FROM read_csv(['/a.csv', '/b.TSV'])|")

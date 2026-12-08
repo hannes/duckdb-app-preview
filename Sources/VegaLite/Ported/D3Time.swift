@@ -142,6 +142,8 @@ public struct D3Time: Sendable {
     }
 
     func years(every k: Double) -> TimeInterval? {
+        // (No ticks asked for gives a step that is no number.)
+        guard k.isFinite, abs(k) < 1e9 else { return nil }
         let k = Int(k.rounded(.down))
         guard k > 0 else { return nil }
         if k == 1 { return year }
@@ -159,6 +161,7 @@ public struct D3Time: Sendable {
             (day, 1, D3Time.durationDay), (day, 2, 2 * D3Time.durationDay), (week, 1, D3Time.durationWeek),
             (month, 1, D3Time.durationMonth), (month, 3, 3 * D3Time.durationMonth), (year, 1, D3Time.durationYear),
         ]
+        guard count > 0 else { return nil }
         let target = abs(stop - start) / count
         // bisector(step).right
         var i = 0

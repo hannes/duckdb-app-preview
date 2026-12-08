@@ -141,9 +141,15 @@ public extension AskConversationModel {
                 let name = (archive as NSString).lastPathComponent
                 self.progressForDrop("Unpacking \(name)…")
                 let root = AskFileFacts.archiveRoot
-                let outcome: Result<AskArchive.Unpacked, Error> = await Task.detached { Result { try AskArchive.unpack(archive, root: root, anyway: anyway) } }.value
+                // (Stop reaches the tool that unpacks: the turn that is stopped does not go on unpacking.)
+                let stop = Flag()
+                let outcome: Result<AskArchive.Unpacked, Error> = await withTaskCancellationHandler {
+                    await Task.detached { Result { try AskArchive.unpack(archive, root: root, anyway: anyway, isCancelled: { stop.isSet }) } }.value
+                } onCancel: { stop.set() }
                 if case .failure(let error) = outcome {
                     let failure = error as? AskArchive.Failure
+                    // (Stopped by the person: the turn ends as a stopped one, where what was prepared is taken.)
+                    if case .stopped = failure, Task.isCancelled { return .ask("") }
                     let words = failure?.words(name: name) ?? error.localizedDescription
                     if case .overLimit = failure { self.offerUnpacking(of: name, in: id) }
                     if paths.count == 1 { return .done(answer: words, failed: false) }
@@ -195,4 +201,32 @@ public extension AskConversationModel {
 /// (The app's name is the Assistant contract's to say; Workbench has it from there.)
 enum AppNameForAsk {
     static var name: String { "DuckDB" }
+}
+
+/// What the chips of a conversation's files say, for a while: the chips are made again with every key that is
+/// typed, and a look at a folder walks all of it (measured: 9 ms for a thousand files, 140 ms for twenty thousand).
+@MainActor
+public final class AskChipDetails {
+    private var known: [String: (detail: String, at: Date)] = [:]
+    private let keeps: TimeInterval
+    private let look: (AskSubject) -> String
+
+    /// - Parameter keeps: the seconds a detail is good for before the disk is looked at again.
+    public init(keeps: TimeInterval = 5, look: @escaping (AskSubject) -> String = { $0.chipDetail }) {
+        self.keeps = keeps
+        self.look = look
+    }
+
+    public func detail(of subject: AskSubject, now: Date = Date()) -> String {
+        if let there = known[subject.path], now.timeIntervalSince(there.at) < keeps, now >= there.at { return there.detail }
+        let detail = look(subject)
+        known[subject.path] = (detail, now)
+        return detail
+    }
+
+    /// The subjects there are now: what the others said is let go of.
+    public func keep(only subjects: [AskSubject]) {
+        let paths = Set(subjects.map(\.path))
+        known = known.filter { paths.contains($0.key) }
+    }
 }

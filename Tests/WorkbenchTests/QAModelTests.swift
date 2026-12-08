@@ -14,7 +14,7 @@ final class QAScratch {
     init() throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-qa-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("home"), withIntermediateDirectories: true)
-        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results")))
+        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), threads: TestTiming.threads))
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
     var options: InstanceOptions {
@@ -402,6 +402,59 @@ func qaRun(_ model: DatabaseWindowModel, _ sql: String, tab: QueryTabModel? = ni
         await qaRun(model, "SELECT count(*) FROM kept")
         // The uncommitted row went with the transaction.
         #expect(try await tab.visibleSlot?.current.page(offset: 0, count: 1).text(row: 0, column: 0) == "1")
+        await model.close()
+    }
+}
+
+/// An engine whose `open` takes as long as the test says (a large write-ahead log is replayed).
+private final class SlowToOpenEngine: Engine, @unchecked Sendable {
+    private let engine: LocalEngine
+    private let lock = NSLock()
+    private var isEntered = false, isReleased = false
+    init(_ engine: LocalEngine) { self.engine = engine }
+    var entered: Bool { lock.withLock { isEntered } }
+    func release() { lock.withLock { isReleased = true } }
+    var libraryVersion: String { engine.libraryVersion }
+    var syntax: SQLSyntax { engine.syntax }
+    func open(_ location: DatabaseLocation, options: InstanceOptions) async throws -> Instance {
+        lock.withLock { isEntered = true }
+        while !lock.withLock({ isReleased }) { try await Task.sleep(nanoseconds: 2_000_000) }
+        return try await engine.open(location, options: options)
+    }
+    func openInstance(at file: URL) -> Instance? { engine.openInstance(at: file) }
+    func resultStoresByteSize() async -> Int { await engine.resultStoresByteSize() }
+    func removeResultStores(unusedForDays: Int?) async -> Int { await engine.removeResultStores(unusedForDays: unusedForDays) }
+    func shutdown() async { await engine.shutdown() }
+    func newScratchDatabase() throws -> URL { try engine.newScratchDatabase() }
+    func newScratchDatabase(named name: String) throws -> URL { try engine.newScratchDatabase(named: name) }
+    func saveScratchDatabase(_ file: URL, to destination: URL, keepingScratch: Bool) async throws -> URL {
+        try await engine.saveScratchDatabase(file, to: destination, keepingScratch: keepingScratch)
+    }
+}
+
+@Suite(.serialized) @MainActor struct QAModeSwitchWhileOpening {
+    /// The window turns to its terminal while its file is still being opened: the terminal's client starts when
+    /// `suspend` is back, and the file must be free then.
+    @Test func theHandOverWaitsForAnOpenThatIsUnderWay() async throws {
+        let scratch = try QAScratch()
+        let file = scratch.file("opening.duckdb")
+        let slow = SlowToOpenEngine(scratch.engine)
+        let model = DatabaseWindowModel(engine: slow, location: .file(file), options: scratch.options, store: scratch.tabStore)
+        let opening = Task { try? await model.open() }
+        for _ in 0..<2_000 where !slow.entered { try await Task.sleep(nanoseconds: 2_000_000) }
+        #expect(slow.entered && model.phase == .opening)
+        var handedOver = false
+        let handOver = Task { await model.suspend(); handedOver = true }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!handedOver, "the file was handed to the terminal while the engine was still opening it")
+        slow.release()
+        await handOver.value
+        await opening.value
+        #expect(model.phase == .suspended && model.instance == nil)
+        #expect(scratch.engine.openInstance(at: file) == nil, "the instance that arrived late still has the file")
+        // And back in the editor the database opens as ever.
+        try await model.resume()
+        #expect(model.phase == .open)
         await model.close()
     }
 }

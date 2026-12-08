@@ -172,3 +172,49 @@ func texts(_ scene: Scene, role: String) -> [String] {
     #expect(scene.width == 500)
     #expect(scene.summary == "line, x = day, y = revenue, color = region, 3 lines through 4 points")
 }
+
+// What a spec or a result can hold that is no number to count with: none of it may end the process.
+
+@Test func aLineOverDatesDrawsAlsoWhenOneOfThemIsNoDate() throws {
+    let table = DataTable(columns: [.init(name: "month", kind: .text), .init(name: "n", kind: .number)],
+                          rows: [["month": .string("Jan 2024"), "n": .number(1)], ["month": .string("2024-02-01"), "n": .number(2)], ["month": .string("2024-03-01"), "n": .number(3)]])
+    let scene = try Chart.compile(json: #"{"mark":"line","encoding":{"x":{"field":"month","type":"temporal"},"y":{"field":"n","type":"quantitative"}}}"#, data: table)
+    #expect(scene.width > 0)
+}
+
+@Test func anAxisOfDatesWithNoTicksAskedForHasNone() throws {
+    let table = DataTable(columns: [.init(name: "d", kind: .text), .init(name: "n", kind: .number)],
+                          rows: [["d": .string("2024-01-01"), "n": .number(1)], ["d": .string("2024-06-01"), "n": .number(2)]])
+    let scene = try Chart.compile(json: #"{"mark":"line","encoding":{"x":{"field":"d","type":"temporal","axis":{"tickCount":0}},"y":{"field":"n","type":"quantitative"}}}"#, data: table)
+    #expect(scene.width > 0)
+}
+
+@Test func aBinStepFarTooSmallForTheValuesIsNotTaken() throws {
+    let table = DataTable(columns: [.init(name: "v", kind: .number)], rows: rows([["v": 0], ["v": 1000]]))
+    for step in ["1e-300", "0.0001"] {
+        let scene = try Chart.compile(json: #"{"mark":"bar","encoding":{"x":{"field":"v","bin":{"step":\#(step)}},"y":{"aggregate":"count"}}}"#, data: table)
+        #expect(marks(scene).count <= 1000, "step \(step)")
+    }
+    // A step that fits is the step.
+    #expect(BinParameters(extent: 0, 1000, step: 100).step == 100 && BinParameters(extent: 0, 1000, step: 0.0001).step != 0.0001)
+}
+
+@Test func valuesThatAreInfiniteAreLeftOutLikeMissingOnes() throws {
+    let histogram = #"{"mark":"bar","encoding":{"x":{"field":"v","bin":true},"y":{"aggregate":"count"}}}"#
+    let only = DataTable(columns: [.init(name: "v", kind: .number)], rows: [["v": .number(.infinity)], ["v": .number(.infinity)], ["v": .null]])
+    _ = try? Chart.compile(json: histogram, data: only)
+    let mixed = DataTable(columns: [.init(name: "v", kind: .number)], rows: [["v": .number(1)], ["v": .number(2)], ["v": .number(9)], ["v": .number(-.infinity)]])
+    let scene = try Chart.compile(json: histogram, data: mixed)
+    #expect(!marks(scene).isEmpty)
+    #expect(InMemoryTransformer.valid(.number(.infinity)) == nil && InMemoryTransformer.valid(.number(-.infinity)) == nil && InMemoryTransformer.valid(.number(2)) == 2)
+}
+
+@Test(.timeLimit(.minutes(1))) func valuesTheSmallestNumbersApartAreBinnedAndTheBinningEnds() throws {
+    for (lo, hi) in [(0.0, 5e-324), (1e-323, 1e-323), (-5e-324, 5e-324)] {
+        let bins = BinParameters(extent: lo, hi, maxbins: 10)
+        #expect(bins.step > 0 && bins.step.isFinite && bins.boundaries.count <= 12, "\(lo) to \(hi): \(bins.step)")
+    }
+    let table = DataTable(columns: [.init(name: "v", kind: .number)], rows: rows([["v": 0], ["v": 5e-324]]))
+    let scene = try Chart.compile(json: #"{"mark":"bar","encoding":{"x":{"field":"v","bin":true},"y":{"aggregate":"count"}}}"#, data: table)
+    #expect(scene.width > 0)
+}

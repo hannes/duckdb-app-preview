@@ -242,6 +242,9 @@ private func standIn(_ statement: String, _ options: SQLFormatOptions) -> String
         #expect(format("select sum(a) over w from t where x window w as (order by b);") == "SELECT sum(a) OVER w\nFROM t\nWHERE x\nWINDOW w as (order by b);")
         // While it is typed it stays where the cursor is; the rest of the statement keeps its shape.
         #expect(type("select sum(a) over w from t window w as (order by b) ").hasPrefix("SELECT sum(a) OVER w\nFROM t window w as (order by b)"))
+        // Only its first word is a keyword, whatever follows it: a line break, a tab. The name and the text in it stay as typed.
+        #expect(format("select sum(a) over w from t window\nmyWin as (order by b)")?.hasSuffix("WINDOW\nmyWin as (order by b)") == true)
+        #expect(format("select sum(a) over w from t window\tw\tas\t(partition\tby\tb='x')")?.hasSuffix("WINDOW\tw\tas\t(partition\tby\tb='x')") == true)
         // A column called window is not one.
         #expect(format("select t.window from t") == "SELECT t.window\nFROM t")
         let once = format("select sum(a) over w from t window w as (order by b) order by 1")!

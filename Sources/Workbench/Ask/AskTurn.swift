@@ -9,7 +9,11 @@ import Foundation
 
 /// One thing that was done for the model while it worked on a question.
 public struct AskStep: Codable, Equatable, Sendable, Identifiable {
-    public enum Kind: String, Codable, Sendable { case tables, describe, sample, profile, query, propose, search, read, thought, other }
+    public enum Kind: String, Codable, Sendable {
+        case tables, describe, sample, profile, query, propose, search, read, thought, other
+        /// (A kind that a later build wrote is a step of no particular kind here, not a session that cannot be read.)
+        public init(from decoder: Decoder) throws { self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other }
+    }
     public var id: String
     public var kind: Kind
     /// "Looked at the tables", "Ran a query", "Looked up: Reading CSV Files › Options".
@@ -142,6 +146,8 @@ public struct AskTurn: Codable, Equatable, Sendable, Identifiable {
     public var logShown: Bool?
     /// What was dropped on the window to begin this turn (paths); the turn's `question` is its name then.
     public var dropped: [String]?
+    /// The files (paths, or patterns of files) that statements of this turn read and that became views by it.
+    public var read: [String]?
     /// What the model was asked when that is not `question` (a turn that began with a drop).
     public var instruction: String?
     /// Questions to go on with, offered under the answer; a click asks one.
@@ -303,6 +309,25 @@ public struct PersistedConversation: Codable, Equatable, Sendable {
     public init(id: UUID = UUID(), turns: [AskTurn] = []) {
         self.id = id
         self.turns = turns
+    }
+
+    /// A turn that cannot be read (a value in it that a later build wrote) is left out: the conversation, its
+    /// window and the session it is in are read without it.
+    public init(from decoder: Decoder) throws {
+        struct Readable: Decodable {
+            var turn: AskTurn?
+            init(from decoder: Decoder) throws { turn = try? AskTurn(from: decoder) }
+        }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        id = try values.decode(UUID.self, forKey: .id)
+        turns = try values.decode([Readable].self, forKey: .turns).compactMap(\.turn)
+        subjects = try values.decodeIfPresent([AskSubject].self, forKey: .subjects)
+        draft = try values.decodeIfPresent(String.self, forKey: .draft)
+        queued = try values.decodeIfPresent([AskQueued].self, forKey: .queued)
+        nextResult = try values.decodeIfPresent(Int.self, forKey: .nextResult)
+        title = try values.decodeIfPresent(String.self, forKey: .title)
+        unseen = try values.decodeIfPresent(Bool.self, forKey: .unseen)
     }
 
     /// As it is kept when its tab is closed, to be brought back: under a new id and without

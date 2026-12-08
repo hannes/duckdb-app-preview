@@ -156,7 +156,10 @@ extension LocalEngine {
                             let sidecar = ResultStoreFiles.readSidecar(of: store)
                             let last = sidecar?.lastOpened ?? ((try? FileManager.default.attributesOfItem(atPath: store.path))?[.modificationDate] as? Date) ?? now
                             if now.timeIntervalSince(last) > Double(days) * 86_400 { remove = true }
-                            if let path = sidecar?.databasePath, !FileManager.default.fileExists(atPath: path) { remove = true }
+                            // Its database was deleted. (Not when the folder it was in is not there either: a volume
+                            // that is not mounted now. Such a store goes when it has not been used for that long.)
+                            if let path = sidecar?.databasePath, !FileManager.default.fileExists(atPath: path),
+                               FileManager.default.fileExists(atPath: (path as NSString).deletingLastPathComponent) { remove = true }
                         } else {
                             remove = true
                         }

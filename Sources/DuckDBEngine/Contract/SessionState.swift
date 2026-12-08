@@ -58,6 +58,9 @@ public struct SessionState: Codable, Sendable, Equatable {
             case memoryDatabase, encryptedDatabase, memoryDatabaseContents
             case temporaryTable, temporaryView, temporaryMacro
             case openTransaction, temporarySecret, variable, setting
+            /// (A kind that a later build wrote: its name and reason are still told; it counts as a setting here.
+            /// A state that cannot be read would take the whole session with it.)
+            public init(from decoder: Decoder) throws { self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .setting }
         }
         public var kind: Kind
         public var name: String
@@ -134,8 +137,8 @@ public struct SessionStateScript: Sendable, Equatable {
 }
 
 public extension SessionState {
-    private static func literal(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''") + "'" }
-    private static func identifier(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+    private static func literal(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''", options: .literal) + "'" }
+    private static func identifier(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\"" }
 
     /// The ATTACH statement of one attachment.
     static func attachSQL(_ attachment: Attachment) -> String {

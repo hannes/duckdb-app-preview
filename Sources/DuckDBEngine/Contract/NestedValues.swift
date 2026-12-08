@@ -48,6 +48,21 @@ public indirect enum NestedValue: Sendable, Equatable {
     /// its bound on elements: ask for the cell on its own (`ResultHandle.cell(row:column:)`).
     case truncated
 
+    /// Whether the value is not all there when it was read with these bounds: something was left out
+    /// (`isTruncated`), or a text in it is longer than the bound on texts, which is how a text that was cut
+    /// looks (its beginning and "…"; one that fits is never longer).
+    public func isCut(at bounds: NestedBounds) -> Bool {
+        switch self {
+        case .null: return false
+        case .scalar(let text, _): return text.utf16.count > bounds.textLength
+        case .truncated: return true
+        case .list(let elements, let count): return elements.count < count || elements.contains { $0.isCut(at: bounds) }
+        case .structure(let fields): return fields.contains { $0.value.isCut(at: bounds) }
+        case .map(let entries, let count): return entries.count < count || entries.contains { $0.key.isCut(at: bounds) || $0.value.isCut(at: bounds) }
+        case .union(_, let value): return value.isCut(at: bounds)
+        }
+    }
+
     /// Whether anything of the value was left out at a bound.
     public var isTruncated: Bool {
         switch self {
@@ -74,13 +89,14 @@ public indirect enum NestedValue: Sendable, Equatable {
             case .boolean: return text
             // (nan, inf and -inf are not numbers one can write: as text, converted.)
             case .number: return text.first.map { $0.isNumber || $0 == "-" && text.dropFirst().first?.isNumber == true } == true ? text : "'\(text)'::DOUBLE"
-            default: return "'" + text.replacingOccurrences(of: "'", with: "''") + "'"
+            default: return "'" + text.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
             }
         case .list(let elements, _): return "[" + elements.map(\.sqlText).joined(separator: ", ") + "]"
         case .structure(let fields):
-            return "{" + fields.map { "'" + $0.name.replacingOccurrences(of: "'", with: "''") + "': " + $0.value.sqlText }.joined(separator: ", ") + "}"
+            return "{" + fields.map { "'" + $0.name.replacingOccurrences(of: "'", with: "''", options: .literal) + "': " + $0.value.sqlText }.joined(separator: ", ") + "}"
         case .map(let entries, _): return "MAP {" + entries.map { $0.key.sqlText + ": " + $0.value.sqlText }.joined(separator: ", ") + "}"
-        case .union(let tag, let value): return "union_value(" + tag + " := " + value.sqlText + ")"
+        // (The tag is a name: quoted, whatever it is, a space or a reserved word in it would end the statement.)
+        case .union(let tag, let value): return "union_value(\"" + tag.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\" := " + value.sqlText + ")"
         }
     }
 }
@@ -163,7 +179,7 @@ indirect enum TypeShape: Equatable {
         case .union(let members): return "UNION(" + members.map { TypeShape.quote($0.name) + " " + $0.type.castType }.joined(separator: ", ") + ")"
         }
     }
-    private static func quote(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+    private static func quote(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\"" }
 
     var short: String {
         func names(_ fields: [(name: String, type: TypeShape)], _ word: String) -> String {

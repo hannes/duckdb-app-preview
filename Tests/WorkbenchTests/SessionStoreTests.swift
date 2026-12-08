@@ -106,6 +106,33 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         #expect(snapshot.workspaces["w"]?.tabs.first?.text == "SELECT 1" && snapshot.closedWindows == nil && snapshot.windows[0].frame == nil)
     }
 
+    /// A value this version does not know, in a turn of a conversation or in what a session did not carry (a later
+    /// build wrote the file without a new version): that turn is lost at most, nothing else.
+    @Test func aValueThisVersionDoesNotKnowLosesItsTurnAndNotTheSession() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var conversation = PersistedConversation(turns: [AskTurn(question: "one"), AskTurn(question: "two"), AskTurn(question: "three")])
+        conversation.turns[0].state = .finished
+        conversation.turns[1].state = .finished
+        conversation.turns[1].steps = [AskStep(id: "s1", kind: .query, title: "Ran a query")]
+        conversation.turns[2].state = .cancelled
+        var tabs = PersistedTabs(tabs: [PersistedTab(number: 1, text: "SELECT 1")], selected: 0, nextNumber: 2)
+        tabs.ask = conversation
+        tabs.instanceState = SessionState(notCarried: [SessionState.Omission(kind: .variable, name: "v", reason: "r")])
+        let snapshot = SessionSnapshot(windows: [WindowState(database: DatabaseReference(kind: .memory, scratchNumber: 1), workspace: "w")], workspaces: ["w": tabs])
+        var json = String(decoding: try JSONEncoder.session.encode(snapshot), as: UTF8.self)
+        for (known, later) in [("\"query\"", "\"consulted\""), ("\"variable\"", "\"sequence\""), ("\"cancelled\"", "\"paused\"")] {
+            #expect(json.contains(known))
+            json = json.replacingOccurrences(of: known, with: later)
+        }
+        try Data(json.utf8).write(to: file(SessionStore.fileName))
+        let loaded = store().load()
+        #expect(loaded.notice == nil && loaded.snapshot?.windows.count == 1)
+        let back = try #require(loaded.snapshot?.workspaces["w"])
+        // A step of a kind that is not known is a step of no particular kind; the turn whose state is not known is gone.
+        #expect(back.tabs.first?.text == "SELECT 1" && back.conversations.first?.turns.map(\.question) == ["one", "two"])
+        #expect(back.conversations.first?.turns[1].steps.map(\.kind) == [.other] && back.instanceState?.notCarried.map(\.name) == ["v"])
+    }
+
     @Test func aFileOfANewerVersionIsLeftUntouchedAndThisRunKeepsItsOwn() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let newer = Data(#"{"version": 99, "windows": "something else entirely"}"#.utf8)
@@ -144,8 +171,15 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         // Both gone wrong: nothing to restore, said once, and the app goes on.
         try Data("{".utf8).write(to: file(SessionStore.fileName))
         try Data().write(to: file(SessionStore.backupName))
-        let third = store().load()
+        let unread = store()
+        let third = unread.load()
         #expect(third.snapshot == nil && third.notice == .damaged(recovered: false) && third.message != nil)
+        // What could not be read is not written over by the first thing this run saves: it is kept beside, and the message says where.
+        unread.update(.now) { $0.workspaces["b"] = PersistedTabs(tabs: [PersistedTab(number: 1, text: "new")], selected: 0, nextNumber: 2) }
+        let kept = try FileManager.default.contentsOfDirectory(atPath: file(SessionStore.fileName).deletingLastPathComponent().path).filter { $0.hasPrefix("session.damaged-") }
+        #expect(kept.count == 2 && kept.contains { (try? Data(contentsOf: file($0))) == Data("{".utf8) }, "\(kept)")
+        #expect(kept.contains { third.message?.contains($0) == true }, "\(third.message ?? "")")
+        for name in kept { try FileManager.default.removeItem(at: file(name)) }
         // A temporary file that a crash left is not mistaken for the state.
         try Data("garbage".utf8).write(to: file(SessionStore.fileName + ".writing"))
         try FileManager.default.removeItem(at: file(SessionStore.fileName))
@@ -274,7 +308,17 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         #expect(CloseDecision.text(hasTables: true, tablesInMemory: true).contains("Save Database As"))
     }
 
-    @Test func scratchFilesAreSweptOnlyWhenNoWindowStateNamesThem() {
+    @Test func aScratchDatabaseThatDidNotOpenAgainIsStillAskedAbout() {
+        // The catalog of a database that failed to open is empty: its file still holds the tables.
+        let held = CloseDecision.holdsTables(catalogShows: false, isOpen: false, lastKnown: true)
+        #expect(held)
+        #expect(CloseDecision.question(isScratch: true, hasTables: held, hasText: false, inMemory: false, stored: nil) == .ask(tablesInMemory: false))
+        #expect(!CloseDecision.holdsTables(catalogShows: false, isOpen: true, lastKnown: true))
+        #expect(CloseDecision.holdsTables(catalogShows: true, isOpen: true, lastKnown: false))
+        #expect(!CloseDecision.holdsTables(catalogShows: false, isOpen: false, lastKnown: false))
+    }
+
+    @Test func scratchFilesAreSweptOnlyWhenNoWindowStateNamesThem() throws {
         var snapshot = Self.full()
         let open = URL(fileURLWithPath: "/tmp/scratch/x/scratch_2.duckdb"), orphan = URL(fileURLWithPath: "/tmp/scratch/y/scratch_9.duckdb")
         let kept = URL(fileURLWithPath: "/tmp/scratch/z/scratch_4.duckdb")
@@ -302,6 +346,14 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         #expect(aside.windows.isEmpty && aside.lastSessionWindows?.count == 3 && aside.nextScratchNumber == 5)
         #expect(aside.orphanedScratchFiles(among: [open, orphan, kept]) == [orphan])
         #expect(aside.takeLastSessionWindows().count == 3 && aside.lastSessionWindows == nil)
+        // A session that could not be read, or was set aside after two crashes: the scratch files there are then may be
+        // all that is left of its tables. The session that is begun in its place keeps them, at this launch and at every later one.
+        var fresh = SessionSnapshot()
+        fresh.spareScratchFiles([orphan, kept])
+        let later = try JSONDecoder.session.decode(SessionSnapshot.self, from: JSONEncoder.session.encode(fresh))
+        let new = URL(fileURLWithPath: "/tmp/scratch/scratch_9.duckdb")
+        #expect(later.orphanedScratchFiles(among: [orphan, kept, new]) == [new])
+        #expect(try JSONDecoder.session.decode(SessionSnapshot.self, from: JSONEncoder.session.encode(SessionSnapshot())).sparedScratchFiles == nil)
     }
 
     @Test func aWindowOnADisplayThatIsGoneComesBackOnScreen() {

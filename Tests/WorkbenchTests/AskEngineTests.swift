@@ -285,6 +285,22 @@ private func call(_ name: String, _ arguments: [String: String] = [:]) -> ToolCa
         await window.close()
     }
 
+    /// The chips over the input are made again with every key that is typed: the disk is looked at once in a while, not each time.
+    @Test func aSubjectsChipIsNotReadFromTheDiskWithEveryKey() {
+        var looks = 0
+        let chips = AskChipDetails(keeps: 5) { _ in looks += 1; return "folder · \(looks) files" }
+        let subject = AskSubject(path: "/data/pond"), other = AskSubject(path: "/data/lake.csv")
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        for key in 0..<40 { #expect(chips.detail(of: subject, now: start.addingTimeInterval(Double(key) * 0.1)) == "folder · 1 files") }
+        #expect(looks == 1)
+        // Another subject is looked at itself; and after a while the first is looked at again (it may be gone, or have grown).
+        #expect(chips.detail(of: other, now: start) == "folder · 2 files")
+        #expect(chips.detail(of: subject, now: start.addingTimeInterval(6)) == "folder · 3 files" && looks == 3)
+        // What is no subject any more is forgotten.
+        chips.keep(only: [other])
+        #expect(chips.detail(of: subject, now: start.addingTimeInterval(6.1)) == "folder · 4 files")
+    }
+
     @Test func theNamesAndWordsOfADrop() {
         #expect(AskDrop.attachName(for: "/a/My Data-2026.duckdb", taken: []) == "My_Data_2026" && AskDrop.attachName(for: "/a/2026.db", taken: []) == "db_2026")
         #expect(AskDrop.attachName(for: "/a/memory.duckdb", taken: ["memory", "memory_2"]) == "memory_3")

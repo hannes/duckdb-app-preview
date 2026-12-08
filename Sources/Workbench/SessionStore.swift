@@ -145,6 +145,10 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
     public var workspaces: [String: PersistedTabs]
     /// The last app was quit in order (not killed): what was running had been closed.
     public var endedCleanly: Bool?
+    /// Scratch files that were there when a session could not be read, was of a newer version or was set aside
+    /// after two crashes: no window of this session names them, and they are never removed as left behind
+    /// (they may be all that is left of that session's tables).
+    public var sparedScratchFiles: [String]?
 
     public init(version: Int = SessionSnapshot.currentVersion, windows: [WindowState] = [], workspaces: [String: PersistedTabs] = [:]) {
         self.version = version
@@ -184,8 +188,14 @@ public struct SessionSnapshot: Codable, Equatable, Sendable {
     /// resolved path. Never a file that a window (open or kept) refers to.
     public func orphanedScratchFiles(among files: [URL]) -> [URL] {
         func resolved(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path }
-        let named = Set(allWindows.compactMap { $0.database.kind == .scratchFile ? $0.database.path.map(resolved) : nil })
+        let named = Set(allWindows.compactMap { $0.database.kind == .scratchFile ? $0.database.path.map(resolved) : nil } + (sparedScratchFiles ?? []).map(resolved))
         return files.filter { !named.contains(resolved($0.path)) }
+    }
+
+    /// These scratch files are kept from now on (`sparedScratchFiles`).
+    public mutating func spareScratchFiles(_ files: [URL]) {
+        let all = (sparedScratchFiles ?? []) + files.map(\.path).filter { !(sparedScratchFiles ?? []).contains($0) }
+        sparedScratchFiles = all.isEmpty ? nil : all
     }
 
     // MARK: closing and reopening
@@ -305,6 +315,13 @@ public enum CloseDecision {
         return .ask(tablesInMemory: false)
     }
 
+    /// Whether a window's database holds tables, for the question and for the stored state. A
+    /// database that is not open shows an empty catalog, which says nothing about its file:
+    /// what was known when it was last open stands.
+    public static func holdsTables(catalogShows: Bool, isOpen: Bool, lastKnown: Bool) -> Bool {
+        isOpen ? catalogShows : lastKnown
+    }
+
     public static func title(name: String) -> String { "Keep “\(name)” for later?" }
 
     public static func text(hasTables: Bool, tablesInMemory: Bool) -> String {
@@ -364,13 +381,16 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
         public var snapshot: SessionSnapshot?
         public var source: Source
         public var notice: Notice?
+        /// Where the file that could not be read was put, so that the first write of this run does not replace it.
+        public var damagedFile: String? = nil
 
         /// One sentence for the user, when there is something to say.
         public var message: String? {
             switch notice {
             case .none: return nil
             case .damaged(true): return "The saved session could not be read; the copy from just before it was used."
-            case .damaged(false): return "The saved session could not be read. Windows and tabs from last time could not be restored."
+            case .damaged(false):
+                return "The saved session could not be read. Windows and tabs from last time could not be restored." + (damagedFile.map { " The file is kept as \($0)." } ?? "")
             case .newerVersion: return "The saved session is from a newer version of DuckDB and was left untouched. This version starts with a new window."
             case .setAside(let file): return "Restoring the last session did not work twice in a row, so DuckDB started with a new window. The old session is kept in \(file)."
             }
@@ -459,6 +479,13 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
             case .damaged, .missing, .newer:
                 let wasDamaged: Bool
                 if case .damaged = Self.read(url(writeName)) { wasDamaged = true } else { wasDamaged = false }
+                if wasDamaged {
+                    // Out of the way of this run's writes: what of it is still text (the queries of every tab) is the person's.
+                    let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+                    var aside = "session.damaged-\(stamp).json", number = 2
+                    while FileManager.default.fileExists(atPath: url(aside).path) { aside = "session.damaged-\(stamp)-\(number).json"; number += 1 }
+                    if (try? FileManager.default.moveItem(at: url(writeName), to: url(aside))) != nil { loaded.damagedFile = url(aside).path }
+                }
                 // (The backup belongs to the usual file only.)
                 if writeName == Self.fileName, case .good(let found) = Self.read(url(Self.backupName)) {
                     loaded.snapshot = found

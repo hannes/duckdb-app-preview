@@ -228,6 +228,26 @@ import Testing
         await rig.close()
     }
 
+    /// A quit while a helper is being stopped (it was idle long enough, another model was chosen): the helper is asked
+    /// to end and waited for, for two seconds, and one that does not listen must not outlive the app in that time.
+    @Test func leavingWhileTheHelperIsBeingStoppedStillEndsIt() async throws {
+        let rig = try Rig(mode: "deaf")
+        _ = await rig.events(request())
+        let pid = try #require(rig.helper.processIdentifier)
+        let watchers = { Self.children(of: getpid()).filter { $0.command.contains("kill \"$0\"") && $0.command.hasSuffix(" \(pid)") } }
+        let stopping = Task.detached { await rig.helper.stop() }
+        // (The stop has taken the watcher and is in its wait.)
+        #expect(await waitUntil(1.5) { watchers().isEmpty })
+        #expect(isAlive(pid) && !Self.isZombie(pid))
+        let began = Date()
+        rig.helper.endForExit()
+        #expect(await waitUntil(1) { !isAlive(pid) || Self.isZombie(pid) }, "the helper is still there")
+        // (Before the helper was kept in reach of the exit, it lived until the stop's own two seconds were over.)
+        #expect(Date().timeIntervalSince(began) < 1)
+        await stopping.value
+        await rig.close()
+    }
+
     /// The processes this one started that are there: number and command line.
     static func children(of parent: Int32) -> [(pid: Int32, command: String)] {
         let ps = Process(), output = Pipe()
@@ -253,6 +273,22 @@ import Testing
         let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         ps.waitUntilExit()
         return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Z")
+    }
+
+    @Test func twoThatAskWhileTheModelLoadsGetTheSameHelper() async throws {
+        let rig = try Rig(mode: "slow")
+        let helper = rig.helper, model = rig.modelFile
+        async let first = helper.ready(model: model, context: 16_384)
+        async let second = helper.ready(model: model, context: 16_384)
+        async let third = helper.ready(model: model, context: 16_384)
+        let endpoints = try await [first, second, third]
+        // One start, one process, and it is the one all three were given.
+        #expect(await helper.starts == 1 && rig.launches.count == 1)
+        #expect(Set(endpoints.map(\.port)).count == 1)
+        #expect(await helper.isRunning)
+        let pid = try #require(helper.processIdentifier)
+        #expect(isAlive(pid))
+        await rig.close()
     }
 
     @Test func aSlowLoadIsWaitedFor() async throws {

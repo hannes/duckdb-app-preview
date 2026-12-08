@@ -21,6 +21,22 @@ enum StateSettings {
         "extension_repository_directory", "standard_vector_size", "allow_unsigned_extensions", "lock_configuration",
     ]
     static let extensionSwitches: Set<String> = ["autoinstall_known_extensions", "autoload_known_extensions"]
+    /// A setting that holds a credential (`s3_secret_access_key`, `http_proxy_password`, `motherduck_token`): its value
+    /// is never part of a state, which is written to a file and replayed.
+    static func holdsCredential(_ name: String) -> Bool {
+        let name = name.lowercased()
+        // (Not everything with "secret" in its name is one: `secret_directory` is a place.)
+        return name.hasSuffix("_secret") || ["password", "passwd", "token", "access_key", "secret_key", "account_key", "api_key", "encryption_key", "credential", "connection_string"].contains { name.contains($0) }
+    }
+
+    /// The location of an attached database on a server that has a credential written into it: a password after the
+    /// name (`postgres://name:password@host`), or a word of a connection string or an address that holds one
+    /// (`password=…`, `…token=…`, a signature). Such a location is never part of a state.
+    static func locationHoldsCredential(_ location: String) -> Bool {
+        guard !location.hasPrefix("/") else { return false }
+        return location.range(of: "://[^/\\s:@]*:[^@/\\s]+@", options: .regularExpression) != nil
+            || location.range(of: "(password|passwd|pwd|token|secret|access_?key|account_?key|api_?key|signature|credential)\\s*=", options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
     static func isName(_ text: String) -> Bool {
         !text.isEmpty && text.unicodeScalars.allSatisfy { ($0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains(Character($0)))) || $0 == "_" || $0 == "." }
@@ -107,6 +123,12 @@ extension LocalSession {
                 }
                 continue
             }
+            if StateSettings.holdsCredential(name) {
+                if changedForAll || session != global {
+                    state.notCarried.append(.init(kind: .setting, name: name, reason: "The setting \(name) holds a credential, which is not kept: set it again, or make a secret of it."))
+                }
+                continue
+            }
             if changedForAll { state.globalSettings.append(.init(name: name, value: global)) }
             if session != global { state.settings.append(.init(name: name, value: session)) }
         }
@@ -135,6 +157,10 @@ extension LocalSession {
                 continue
             }
             let remote = isRemotePath(path, type: type)
+            if remote, StateSettings.locationHoldsCredential(path) {
+                state.notCarried.append(.init(kind: .encryptedDatabase, name: name, reason: "The database \(name) was attached with a password in its location, which is not kept: attach it again, or make a secret for it."))
+                continue
+            }
             // DuckDB keeps a path as it was written; one that is relative to the working directory would not be found from elsewhere.
             if !remote { path = URL(fileURLWithPath: path).standardizedFileURL.path }
             var attachment = SessionState.Attachment(name: name, path: path, type: type, readOnly: row[3] == "true", isRemote: remote)
@@ -355,6 +381,8 @@ extension LocalInstance {
         if let cached = lock.withLock({ defaultSettingsCache }), cached.extensions == extensions { return cached.values }
         var settings: [(String, String)] = [("autoinstall_known_extensions", "false")]
         if let directory = options.extensionDirectory { settings.append(("extension_directory", directory.path)) }
+        // (The engine's own number of threads is no setting a person made.)
+        settings += configuration.threadSettings
         // (A database of its own, opened and closed here: the exit handler waits for it.)
         guard ExitGuard.shared.begin() else { return [:] }
         defer { ExitGuard.shared.end() }

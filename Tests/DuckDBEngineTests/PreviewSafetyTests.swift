@@ -32,6 +32,49 @@ import Testing
         }
     }
 
+    @Test func whatIsNoFileIsNotRead() throws {
+        let syntax = try LocalSyntax(), policy = PreviewPolicy.standard
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-pipe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pipe = folder.appendingPathComponent("pipe.csv").path, file = folder.appendingPathComponent("file.csv").path
+        #expect(mkfifo(pipe, 0o600) == 0)
+        try "a\n1\n".write(toFile: file, atomically: true, encoding: .utf8)
+        #expect(policy.refusal(of: "FROM '\(pipe)'", syntax: syntax) == .specialFile(pipe))
+        #expect(policy.refusal(of: "SELECT * FROM read_csv('\(pipe)')", syntax: syntax) == .specialFile(pipe))
+        #expect(policy.refusal(of: "DESCRIBE FROM \"\(pipe)\"", syntax: syntax) == .specialFile(pipe))
+        #expect(policy.remoteOrDenied(in: "CREATE TABLE t AS FROM '/dev/zero'", syntax: syntax) == .specialFile("/dev/zero"))
+        // A file, a folder and what is not there are as before.
+        #expect(policy.refusal(of: "FROM '\(file)'", syntax: syntax) == nil && policy.refusal(of: "FROM '\(folder.path)/*.csv'", syntax: syntax) == nil)
+        #expect(policy.refusal(of: "FROM glob('\(folder.path)')", syntax: syntax) == nil && policy.refusal(of: "FROM '/nowhere/at/all.csv'", syntax: syntax) == nil)
+    }
+
+    @Test func aRemoteLocationIsSeenThroughEscapesAndStringsWrittenInPieces() async throws {
+        let syntax = try DuckDBSyntax.make()
+        var policy = PreviewPolicy()
+        policy.remotePreviews = .off
+        // DuckDB reads each of these as https://example.invalid/x.csv: an escape for a letter or the colon, and a
+        // string that goes on in the next line.
+        let hidden = ["FROM read_csv(E'\\x68ttps://example.invalid/x.csv')", "FROM read_csv(E'\\150ttps://example.invalid/x.csv')", "FROM read_csv(e'https\\x3a//example.invalid/x.csv')",
+                      "FROM read_csv(E'\\u0068ttps://example.invalid/x.csv')", "FROM read_csv(E'\\U00000068ttps://example.invalid/x.csv')",
+                      "FROM read_csv('https:'\n'//example.invalid/x.csv')", "FROM read_csv('ht'\n   'tps:' -- more\n '//example.invalid/x.csv')", "FROM read_csv(['a.csv', 'ht'\n'tps://example.invalid/x.csv'])",
+                      "SELECT count(*) FROM read_parquet(E'\\x73\\x33://bucket/x.parquet')"]
+        #expect(PreviewPolicy.quotedText("E'\\x68\\164\\u0074p\\x3a\\\\\\'\\n'") == "http:\\'\n")
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        for sql in hidden {
+            #expect(policy.remoteSources(in: sql, syntax: syntax).count == 1, "\(sql)")
+            guard case .remotePreviewsOff? = policy.refusal(of: sql, syntax: syntax) else { Issue.record("\(sql): \(String(describing: policy.refusal(of: sql, syntax: syntax)))"); continue }
+            #expect(policy.remoteOrDenied(in: sql, syntax: syntax) != nil, "\(sql)")
+            // Typing it runs nothing (the engine would otherwise ask the network).
+            guard case .notPreviewable = await session.preview(sql, policy: policy) else { Issue.record("previewed: \(sql)"); continue }
+        }
+        // What only looks like it is none: no escapes in a plain string, and a local file in pieces.
+        for sql in ["FROM read_csv('\\x68ttps.csv')", "FROM read_csv('a'\n'.csv')", "SELECT E'\\x41'"] { #expect(policy.refusal(of: sql, syntax: syntax) == nil, "\(sql)") }
+        await instance.close()
+    }
+
     @Test func whatTheDatabaseKnowsAboutFunctionsViewsAndMacros() async throws {
         try await NetworkTurn.shared.oneAtATime { try await self.whatTheDatabaseKnowsAboutFunctionsViewsAndMacrosAlone() }
     }

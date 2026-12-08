@@ -34,7 +34,8 @@ public enum PathCheck {
             // (A startup file is small. Something huge under that name is not read.)
             guard let size = (try? FileManager.default.attributesOfItem(atPath: Paths.canonical(path)))?[.size] as? NSNumber,
                   size.intValue <= 4 << 20, let data = FileManager.default.contents(atPath: path) else { return nil }
-            return String(data: data, encoding: .utf8)
+            // (Not UTF-8, a line in an older encoding: byte for byte, so that what is plain ASCII in it, the app's block, is seen.)
+            return String(data: data, encoding: .utf8) ?? (data.contains(0) ? nil : String(data: data, encoding: .isoLatin1))
         }
         public func isExecutableFile(atPath path: String) -> Bool {
             var isDirectory: ObjCBool = false

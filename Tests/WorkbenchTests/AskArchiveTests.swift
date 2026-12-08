@@ -59,6 +59,68 @@ private func tool(_ path: String, _ arguments: [String], in directory: URL) -> I
         try FileManager.default.createSymbolicLink(atPath: directory.appendingPathComponent("in/passwd").path, withDestinationPath: "/etc/passwd")
     }
 
+    @Test func foldersAndLinksCountAgainstTheLimitAsFilesDo() throws {
+        // Twelve empty folders and twelve links: no file at all, and more entries than the limit lets in.
+        for kind in ["folders", "links"] {
+            let source = directory.appendingPathComponent(kind)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            for index in 0..<12 {
+                if kind == "folders" { try FileManager.default.createDirectory(at: source.appendingPathComponent("d\(index)"), withIntermediateDirectories: true) }
+                else { try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("l\(index)").path, withDestinationPath: "nowhere") }
+            }
+            let tar = directory.appendingPathComponent("\(kind).tar").path
+            #expect(tool("/usr/bin/tar", ["-cf", tar, "."], in: source) == 0)
+            #expect(try AskArchive.list(tar).entries >= 12)
+            #expect(throws: AskArchive.Failure.self) { try AskArchive.unpack(tar, root: root, limits: .init(files: 10, bytes: 1 << 20)) }
+            // The person may still say so.
+            #expect(try AskArchive.unpack(tar, root: root, limits: .init(files: 10, bytes: 1 << 20), anyway: true).files == 0)
+        }
+    }
+
+    @Test func anOwnerWhoseNameHasSpacesDoesNotHideWhatAnArchiveHolds() throws {
+        let tar = directory.appendingPathComponent("owned.tar").path
+        #expect(tool("/usr/bin/tar", ["-cf", tar, "--uname", "a b c", "--gname", "d e", "ducks.csv", "data", "run.sh"], in: directory.appendingPathComponent("in")) == 0)
+        let listing = try AskArchive.list(tar)
+        #expect(listing.files == 3 && listing.bytes > 40, "\(listing)")
+        #expect(try AskArchive.unpack(tar, root: root, limits: .init()).files == 3)
+    }
+
+    /// A stand-in for the tool that never ends by itself: what an archive that takes hours to read through looks like.
+    private func endless() throws -> String {
+        let script = directory.appendingPathComponent("endless.sh")
+        try Data("#!/bin/sh\nexec /bin/sleep 600\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return script.path
+    }
+
+    @Test func listingAnArchiveIsGivenUpAfterItsTimeAndCanBeStopped() throws {
+        let tar = directory.appendingPathComponent("slow.tar.gz").path
+        #expect(tool("/usr/bin/tar", ["-czf", tar, "."], in: directory.appendingPathComponent("in")) == 0)
+        let slow = try endless()
+        var began = Date()
+        #expect(throws: AskArchive.Failure.failed("it takes too long to look through")) { try AskArchive.list(tar, seconds: 0.3, tool: slow) }
+        #expect(Date().timeIntervalSince(began) < 10)
+        // Stopped by the person: at once, and nothing is left of an unpacking that was stopped.
+        began = Date()
+        #expect(throws: AskArchive.Failure.stopped) { try AskArchive.unpack(tar, root: root, limits: .init(), isCancelled: { true }, tool: slow) }
+        #expect(Date().timeIntervalSince(began) < 10)
+        #expect(((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).isEmpty)
+    }
+
+    @Test func whatIsBeingUnpackedEndsWhenTheAppDoes() async throws {
+        let tar = directory.appendingPathComponent("leaving.tar.gz").path
+        #expect(tool("/usr/bin/tar", ["-czf", tar, "."], in: directory.appendingPathComponent("in")) == 0)
+        let slow = try endless(), running = AskArchive.Running()
+        let listing = Task.detached { () -> Bool in (try? AskArchive.list(tar, tool: slow, running: running)) == nil }
+        let deadline = Date().addingTimeInterval(10)
+        while running.count == 0, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(running.count == 1)
+        let began = Date()
+        running.endAll()
+        #expect(await listing.value)
+        #expect(Date().timeIntervalSince(began) < 10 && running.count == 0)
+    }
+
     @Test func anOrdinaryZipAndTarAreUnpackedOncePlainAndWithoutLinks() throws {
         let zip = directory.appendingPathComponent("pond.zip").path, tar = directory.appendingPathComponent("pond.tar.gz").path
         #expect(tool("/usr/bin/zip", ["-r", "-y", "-q", zip, "."], in: directory.appendingPathComponent("in")) == 0)

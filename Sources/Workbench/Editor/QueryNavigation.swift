@@ -82,7 +82,7 @@ public enum QueryNavigation {
             && !($0 > indexes.lowerBound && snapshot.lexeme(snapshot.tokens[$0 - 1]) == ".") }
         guard !taken || wanted.caseInsensitiveCompare(symbol.name) == .orderedSame else { return nil }
         let plain = wanted.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" } && !(wanted.unicodeScalars.first.map { CharacterSet.decimalDigits.contains($0) } ?? true)
-        let written = plain ? wanted : "\"" + wanted.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let written = plain ? wanted : "\"" + wanted.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
         let places = symbol.occurrences.sorted { $0.lowerBound < $1.lowerBound }
         let whole = places[0].lowerBound..<places[places.count - 1].upperBound
         let text = NSMutableString(string: snapshot.source.substring(with: NSRange(whole)))

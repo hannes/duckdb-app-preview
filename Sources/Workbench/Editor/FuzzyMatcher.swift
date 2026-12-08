@@ -30,11 +30,11 @@ public enum FuzzyMatcher {
     /// `nil` when `pattern` does not match `label` at all. An empty pattern matches
     /// everything as a prefix, with nothing to highlight. Case is ignored.
     public static func match(_ pattern: String, in label: String) -> FuzzyMatch? {
-        let needle = Array(pattern.lowercased().utf16)
+        let needle = folded(pattern)
         guard !needle.isEmpty else { return FuzzyMatch(tier: .prefix, penalty: 0, ranges: []) }
         let original = Array(label.utf16)
-        let hay = Array(label.lowercased().utf16)
-        // Lowercasing can change the length (İ): then only the plain comparisons are safe.
+        // (Unit for unit beside the label: the places that are found are places in the label.)
+        let hay = folded(label)
         let aligned = original.count == hay.count
         guard needle.count <= hay.count else { return nil }
 
@@ -64,6 +64,20 @@ public enum FuzzyMatcher {
             return FuzzyMatch(tier: .subsequence, penalty: spread * 100 + hay.count, ranges: join(places))
         }
         return nil
+    }
+
+    /// The text in lower case, with as many UTF-16 units as it has: a character that is longer in lower case (İ
+    /// is i and a dot above) stays as it is, so that an offset in what is given back is an offset in the text.
+    static func folded(_ text: String) -> [UInt16] {
+        let low = Array(text.lowercased().utf16)
+        guard low.count != text.utf16.count else { return low }
+        var out: [UInt16] = []
+        for character in text {
+            let own = String(character)
+            let lower = own.lowercased()
+            out.append(contentsOf: lower.utf16.count == own.utf16.count ? lower.utf16 : own.utf16)
+        }
+        return out
     }
 
     private static func find(_ needle: [UInt16], in hay: [UInt16]) -> Int? {

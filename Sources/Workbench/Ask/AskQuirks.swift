@@ -57,7 +57,7 @@ public enum AskQuirks {
              columns: columns.count, all: Array(columns.prefix(60)), integers: Set(columns.filter { isInteger($0.type) }.map(\.name)))
     }
 
-    private static func quoted(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+    private static func quoted(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\"" }
     static let fileColumn = "__file"
 
     /// The first rows of what is read, as the table `t` of both statements. Of a series of files each row knows its file.
@@ -563,7 +563,7 @@ public enum AskQuirks {
         let same = lastRow && noData.map { found in seen.texts.contains { $0.name == found.column && $0.last.map(found.values.contains) == true } } == true
         if lastRow, !(same && (noData?.rows ?? 0) > 1) {
             lines.append("The LAST row is not data: it holds the totals of the rows above it" + (label.map { " (\(AskSQL.identifier($0.name)) = '\($0.value)')" } ?? "")
-                + ". Counted or summed with the others it gives one thing too many and every sum twice" + (label.map { ": leave it out with WHERE \(AskSQL.identifier($0.name)) <> '\($0.value.replacingOccurrences(of: "'", with: "''"))'." } ?? ": leave it out."))
+                + ". Counted or summed with the others it gives one thing too many and every sum twice" + (label.map { ": leave it out with WHERE \(AskSQL.identifier($0.name)) <> '\($0.value.replacingOccurrences(of: "'", with: "''", options: .literal))'." } ?? ": leave it out."))
         }
         if let noData, !(same && noData.rows == 1) { lines.append(line(noData, seen: seen)) }
 

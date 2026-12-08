@@ -283,6 +283,19 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         #expect(await download(scene.library(free: 400_000 + margin)).last == .ready)
     }
 
+    @Test func removeTakesAFileThatArrivedSinceTheFolderWasLookedAt() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        let library = scene.library()
+        #expect(await library.state(of: Scene.id) == .notDownloaded)
+        // As a download leaves it that was past its last look at a cancel when Remove came: checked, renamed, there.
+        try FileManager.default.createDirectory(at: scene.folder, withIntermediateDirectories: true)
+        try scene.body.write(to: scene.file)
+        try await library.delete(Scene.id)
+        #expect(!scene.hasFile)
+        #expect(await library.state(of: Scene.id) == .notDownloaded && !library.hasReadyModel)
+    }
+
     @Test func removeDeletesThePartialAndTheFile() async throws {
         let scene = try await Scene()
         defer { scene.close() }

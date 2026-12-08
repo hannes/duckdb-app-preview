@@ -172,7 +172,7 @@ public enum EditorCommands {
     // MARK: files dropped on the text
 
     /// What dropping files at `offset` puts into the text:
-    ///   - inside a string literal: the path (of the first file), as it is;
+    ///   - inside a string literal: the path as it is (several: each a string of its own, `a', 'b`);
     ///   - behind FROM or JOIN: the quoted path(s);
     ///   - anywhere else: `FROM 'path'`. Several files of one kind DuckDB reads become one
     ///     `FROM read_csv(['a', 'b'])` (or read_parquet, read_json); several of different
@@ -181,7 +181,7 @@ public enum EditorCommands {
     public static func drop(files paths: [String], at offset: Int, in snapshot: SyntaxSnapshot) -> TextEdit {
         let text = snapshot.source
         let offset = max(0, min(offset, snapshot.length))
-        func quoted(_ path: String) -> String { "'" + path.replacingOccurrences(of: "'", with: "''") + "'" }
+        func quoted(_ path: String) -> String { "'" + path.replacingOccurrences(of: "'", with: "''", options: .literal) + "'" }
         func edit(_ insert: String, spaced: Bool) -> TextEdit {
             var insert = insert
             if spaced {
@@ -192,7 +192,12 @@ public enum EditorCommands {
             return TextEdit(range: NSRange(location: offset, length: 0), replacement: insert, selection: NSRange(location: offset + insert.utf16.count, length: 0))
         }
         guard let first = paths.first else { return edit("", spaced: false) }
-        if snapshot.stringToken(at: offset) != nil { return edit(first.replacingOccurrences(of: "'", with: "''"), spaced: false) }
+        if let string = snapshot.stringToken(at: offset) {
+            // Several: each a string of its own (the first ends the one that is there, the last is ended by it), where
+            // the string is in single quotes. In any other kind of string there is no such way: the first one.
+            let single = snapshot.lexeme(string).hasPrefix("'")
+            return edit((single ? paths : [first]).map { $0.replacingOccurrences(of: "'", with: "''", options: .literal) }.joined(separator: "', '"), spaced: false)
+        }
         // The token before the place, comments aside.
         var previous = ""
         var index = snapshot.tokenIndexes(in: 0..<offset).upperBound - 1

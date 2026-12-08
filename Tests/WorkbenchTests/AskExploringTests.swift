@@ -87,6 +87,28 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
         #expect(named == [csv, folder.path, bare.path], "\(named)")
     }
 
+    @Test func wordsWithASlashInThemAndTheFoldersOfTheSystemAreNoPathsOfAQuestion() throws {
+        // A slash inside a word is no beginning of a path: these are /var, /dev, /tmp and /Users, which are all there.
+        #expect(AskFileFacts.paths(in: "the mean/var per prod/dev, and/or by TCP/tmp and orders/Users?") == [])
+        // Named plainly, the folders of the system are still not looked into, and nothing below /dev is.
+        #expect(AskFileFacts.paths(in: "what is in /var and in /dev/zero and in / and (/Users)?") == [])
+        // Another person's home is not this one's.
+        let scratch = try QAScratch()
+        try Data("a\n1\n".utf8).write(to: scratch.file("home/x.csv"))
+        let home = scratch.file("home").path
+        #expect(AskFileFacts.paths(in: "see ~home/x.csv and ~x.csv", home: scratch.directory.path + "/") == [])
+        // What is a path stays one: at the beginning, after a space, in parentheses, after an equals sign.
+        #expect(AskFileFacts.paths(in: "~/x.csv and (\(home)/x.csv) path=\(home)", home: home) == [home + "/x.csv", home])
+    }
+
+    @Test func oneFileWrittenInSeveralWaysIsOnePath() throws {
+        let scratch = try QAScratch()
+        try Data("a\n1\n".utf8).write(to: scratch.file("home/x.csv"))
+        let home = scratch.file("home").path
+        #expect(AskFileFacts.paths(in: "\(home)/x.csv, \(home)/./x.csv, \(home)//x.csv and \(home)/../home/x.csv, ~/x.csv", home: home) == [home + "/x.csv"])
+        #expect(AskFileFacts.paths(in: "'\(home)/' and '\(home)' and ~/", home: home) == [home])
+    }
+
     @Test func fileContentsAreReadWholeOnlyWhenSmall() async throws {
         let scratch = try QAScratch()
         let (tools, folder) = try await exploring(scratch)
@@ -446,9 +468,7 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
 
 @Suite @MainActor struct TheQueryLogSetting {
     @Test func theLogIsShownUnlessTheSettingHidesItOrThePersonFoldedTheTurn() throws {
-        let name = "ask-log-\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: name))
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = AskSettings(store: store)
         #expect(!settings.hidesQueryLog)
         var turn = AskTurn(question: "q")

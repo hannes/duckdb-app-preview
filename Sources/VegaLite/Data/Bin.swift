@@ -15,11 +15,14 @@ public struct BinParameters: Equatable, Sendable {
         let d = hi - lo
         let span = d != 0 ? d : (abs(lo) != 0 ? abs(lo) : 1)
         var step: Double
-        if let explicit, explicit > 0 {
+        // (A step that would make more bins than can be asked for by their number is not taken: one bar per bin, by the million.)
+        if let explicit, explicit > 0, span / explicit <= 1000 {
             step = explicit
         } else {
             let level = (log(maxb) / logb).rounded(.up)
             step = pow(base, D3Array.jsRound(log(span) / logb) - level)
+            // (Values the smallest numbers apart: the power is too small to be a number, and no multiple of nothing ends the loop below.)
+            if !(step > 0) || !step.isFinite { step = span.isFinite && span > 0 ? max(span / maxb, .leastNonzeroMagnitude) : 1 }
             while (span / step).rounded(.up) > maxb { step *= base }
             for div in [5.0, 2.0] {
                 let v = step / div

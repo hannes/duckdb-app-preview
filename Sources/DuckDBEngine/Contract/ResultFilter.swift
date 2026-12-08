@@ -76,8 +76,8 @@ public struct ResultFilter: Codable, Sendable, Equatable {
 
     // MARK: rendering (shared with the engine, which gives its own names for the columns)
 
-    static func identifier(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-    static func literal(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''") + "'" }
+    static func identifier(_ name: String) -> String { "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\"" }
+    static func literal(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''", options: .literal) + "'" }
     /// A LIKE pattern in which nothing of `text` is a wildcard (the escape character is the backslash).
     static func likePattern(_ text: String, before: Bool, after: Bool) -> String {
         var escaped = ""

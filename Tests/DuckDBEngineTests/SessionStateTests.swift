@@ -112,6 +112,40 @@ func runClient(_ client: URL, in directory: URL, arguments: [String]) throws -> 
         await instance.close()
     }
 
+    @Test func aLocationWithAPasswordInItIsNotPartOfIt() {
+        for location in ["postgres://anna:hunter2@db.example.org/sales", "postgresql://anna:hunter2@db.example.org:5432/sales?sslmode=require",
+                         "host=db.example.org user=anna password=hunter2 dbname=sales", "mysql://root:pw@localhost/shop", "md:sales?motherduck_token=abc123",
+                         "https://example.org/data.duckdb?X-Amz-Signature=abc&X-Amz-Credential=def", "dbname=sales PASSWORD = hunter2"] {
+            #expect(StateSettings.locationHoldsCredential(location), "\(location)")
+        }
+        for location in ["/data/sales.duckdb", "postgres://anna@db.example.org/sales", "host=db.example.org user=anna dbname=sales", "md:sales",
+                         "https://example.org/data.duckdb", "s3://bucket/key/file.duckdb", "/data/password=no/file.duckdb"] {
+            #expect(!StateSettings.locationHoldsCredential(location), "\(location)")
+        }
+    }
+
+    @Test func credentialsThatWereSetAreNotPartOfIt() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let secret = "hunter2-not-to-be-kept"
+        var names: [String] = []
+        for name in ["s3_secret_access_key", "s3_session_token", "s3_access_key_id", "http_proxy_password"] {
+            // (For all sessions one value, for this one another: either is a credential.)
+            for scope in ["GLOBAL", "SESSION"] where await session.run("SET \(scope) \(name) = '\(secret)-\(scope)'", onProgress: nil).error == nil { names.append(name) }
+        }
+        #expect(await session.run("SET threads = 3", onProgress: nil).error == nil)
+        try #require(!names.isEmpty, "this DuckDB has none of these settings")
+        let state = try await session.captureState()
+        let kept = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+        #expect(!kept.contains(secret), "\(names): \(kept)")
+        #expect((state.settings + state.globalSettings).contains { $0.name == "threads" && $0.value == "3" })
+        // What DuckDB lists among its settings is named among what is not carried, without its value.
+        #expect(state.notCarried.contains { $0.kind == .setting && names.contains($0.name) } && state.notCarried.allSatisfy { !$0.reason.contains(secret) }, "\(state.notCarried)")
+        #expect(!(state.settings + state.globalSettings).contains { names.contains($0.name) })
+        await instance.close()
+    }
+
     @Test func theCommandLineClientTakesItOver() async throws {
         let client = try #require(commandLineClient(), "the command line client is fetched by scripts/fetch-duckdb.sh")
         let scratch = try Scratch()

@@ -118,6 +118,9 @@ public enum TypedTables {
         let count = end - start
         var before = Array(parts[..<start]), after = Array(parts[end...])
         guard count >= 2, !(before.allSatisfy(\.isEmpty) && after.allSatisfy(\.isEmpty)) else { return [line] }
+        // (A rule that was joined onto a row has the empty cell of "| |" on that side. Dashes with a value right beside them
+        // are cells of a row: taken for a rule, the values moved into other columns.)
+        guard before.allSatisfy(\.isEmpty) || before.last == "", after.allSatisfy(\.isEmpty) || after.first == "" else { return [line] }
         func written(_ cells: [String]) -> String { "| " + cells.joined(separator: " | ") + " |" }
         var out: [String] = []
         // The header before the rule: its cells, after the bar the line begins with.

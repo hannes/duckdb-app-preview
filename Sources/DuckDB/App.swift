@@ -29,8 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let sessionEnvironment: SessionEnvironment
     /// In a check-only run: the check is over (or there is no updater).
     private var updateCheckDone = false
-    /// Sparkle shows an update (or its progress): the app stays until that is over.
-    private var updateSessionVisible = false
+    /// Sparkle shows an update (or its progress), or looks for one because the person asked: the app stays until that is over.
+    private var updateSession = CloseQuestion.UpdateSession()
     private var watchdog: Timer?
     private var firstWindowOpened = false
     let settings = AppSettings()
@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// window left, which only happens while Sparkle shows something or in a check-only run,
     /// that opens one.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !startingUp else { return false }
+        guard !startingUp, !workbench.isQuitting else { return false }      // UI-MODE HOOK: nothing opens while the clean-up of a quit runs
         if windows.isEmpty && workbench.isEmpty {      // UI-MODE HOOK: workbench.isEmpty
             becomeAnOrdinaryRun()
             if !workbench.openFirstWindow(testInput: []) { openWindow() }      // UI-MODE HOOK
@@ -167,6 +167,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return .user
     }
 
+    /// A question about quitting is on screen (`CloseQuestion.refusesQuit`).
+    private var askingToQuit = false
+
     /// Quit while DuckDB is running in one or more windows: the person is asked once, for
     /// all of them, unless that is switched off. Not for Sparkle's "Install and Relaunch"
     /// (Sparkle has just asked) and not at logout, restart or shutdown (the system must not
@@ -178,6 +181,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let sender = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value
         QuitLog.note("asked to quit: cause \(quitCause)\(sender.map { ", by pid \($0)" } ?? ""), event \(NSApp.currentEvent.map { "\($0.type.rawValue)" } ?? "none"); from: " + QuitLog.caller(skipping: 0))
         if workbench.isQuitting { return .terminateNow }      // UI-MODE HOOK: asked again while the clean-up of a quit runs: no second question
+        // (A second Quit while the question of the first is up: no second question over it.)
+        if CloseQuestion.refusesQuit(whileAsking: askingToQuit, cause: quitCause) { return .terminateCancel }
+        askingToQuit = true
+        defer { askingToQuit = false }
         if quitCause == .user, !workbench.mayQuit() { return .terminateCancel }      // UI-MODE HOOK: scratch databases whose tables are in memory
         let running = windows.filter(\.sessionIsRunning).count + workbench.runningTerminalSessions      // UI-MODE HOOK: terminals inside database windows
         guard CloseQuestion.shouldAskBeforeQuitting(runningSessions: running, confirmClose: settings.confirmClose, cause: quitCause) else {
@@ -208,12 +215,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         workbench.quit(with: windows)      // UI-MODE HOOK: every window leaves the screen at once, then the clean-up behind them (texts written, instances closed, the engine at rest)
     }
 
-    private func quitIfIdle() {
-        guard !startingUp, windows.isEmpty, workbench.isEmpty, !updateSessionVisible, !workbench.isQuitting else { return }      // UI-MODE HOOK: workbench.isEmpty; not a second quit from inside one
+    private var isIdle: Bool {
+        guard !startingUp, windows.isEmpty, workbench.isEmpty, !updateSession.keepsTheApp, !workbench.isQuitting else { return false }      // UI-MODE HOOK: workbench.isEmpty; not a second quit from inside one
         // The Settings window alone does not keep the app: it goes with the last DuckDB window.
-        if checkOnly && !updateCheckDone { return }
-        QuitLog.terminating("no window is left\(checkOnly ? " (a run that only looked for updates)" : "")")
-        NSApp.terminate(nil)
+        return !(checkOnly && !updateCheckDone)
+    }
+    private let idleQuit = IdleQuit()
+
+    private func quitIfIdle() {
+        guard isIdle else { return }
+        // (From the run loop: this is called from blocks of the main queue, where a quit cannot close the databases. IdleQuit.swift.)
+        idleQuit.schedule(stillIdle: { [weak self] in self?.isIdle ?? false }) { [weak self] in
+            guard let self else { return }
+            QuitLog.terminating("no window is left\(self.checkOnly ? " (a run that only looked for updates)" : "")")
+            NSApp.terminate(nil)
+        }
     }
 
     private func becomeAnOrdinaryRun() {
@@ -223,6 +239,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         sessionEnvironment.prepare()
+        // What an ordinary launch does before its first window: the last session's windows, and the database commands.
+        workbench.makeReady()      // UI-MODE HOOK
+    }
+
+    /// Files the app is asked to open. In a run that only looked for updates they are the
+    /// person's word that the app is wanted: it is an ordinary run from then on.
+    func openFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if !startingUp, !workbench.isQuitting { becomeAnOrdinaryRun() }
+        workbench.open(urls)      // UI-MODE HOOK
     }
 
     /// Earlier builds handed a terminal application a script: build 1 wrote it to
@@ -288,7 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func newWindow(_ sender: Any?) {
-        guard !startingUp else { return }
+        guard !startingUp, !workbench.isQuitting else { return }
         becomeAnOrdinaryRun()
         openWindow()
     }
@@ -296,7 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// File > New Tab (Cmd-T) and the "+" of the tab bar: a new DuckDB in a tab of the window
     /// in front (of the window whose "+" it was). Without a window, a window.
     @objc func newWindowForTab(_ sender: Any?) {
-        guard !startingUp else { return }
+        guard !startingUp, !workbench.isQuitting else { return }
         becomeAnOrdinaryRun()
         let ours: (NSWindow?) -> NSWindow? = { [windows] candidate in
             windows.contains { $0.window === candidate } ? candidate : nil
@@ -441,6 +467,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func checkForUpdates(_ sender: Any?) {
+        // (Its window is up from now on: closing the last DuckDB window meanwhile does not end the app.)
+        updateSession.checkAskedFor(canCheck: updaterController?.updater.canCheckForUpdates ?? false)
         updaterController?.checkForUpdates(sender)
     }
 
@@ -475,7 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // Should Sparkle never report the end of the check, the app still leaves.
         watchdog = Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.checkOnly, !self.updateSessionVisible else { return }
+                guard let self, self.checkOnly, !self.updateSession.keepsTheApp else { return }
                 NSLog("DuckDB: the update check did not finish in time; quitting")
                 self.updateCheckDone = true
                 self.quitIfIdle()
@@ -499,7 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             // the next Quit is the person's own again.
             updateQuit.updateSessionIsOver()
             updateCheckDone = true
-            updateSessionVisible = false
+            updateSession.isOver()
             quitIfIdle()
         }
     }
@@ -540,7 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// bar, Cmd-Tab), so that the alert cannot get lost, and comes to the front.
     nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
         MainActor.assumeIsolated {
-            updateSessionVisible = true
+            updateSession.updateIsShown()
             if checkOnly {
                 NSApp.setActivationPolicy(.regular)
                 NSApp.activate(ignoringOtherApps: true)
@@ -553,7 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// window, leaves.
     nonisolated func standardUserDriverWillFinishUpdateSession() {
         MainActor.assumeIsolated {
-            updateSessionVisible = false
+            updateSession.isOver()
             if checkOnly && windows.isEmpty { NSApp.setActivationPolicy(.accessory) }
             // Not at once: Sparkle is still in the middle of ending its session.
             DispatchQueue.main.async { [weak self] in self?.quitIfIdle() }

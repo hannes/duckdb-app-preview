@@ -55,7 +55,8 @@ public enum Words {
     public static func number(_ value: Double) -> String {
         guard value.isFinite else { return String(value) }
         if value == value.rounded(), abs(value) < 1e15 { return count(Int(value)) }
-        if abs(value) >= 1000 { return count(Int(value.rounded())) }
+        // (Beyond 1e15 no whole number is written out, and beyond 9.2e18 there is none to hold it.)
+        if abs(value) >= 1000, abs(value) < 1e15 { return count(Int(value.rounded())) }
         return String(format: "%.4g", value)
     }
 
@@ -89,7 +90,8 @@ public enum Words {
         if value == 0 { return "0%" }
         if value < 0.1 { return "<0.1%" }
         if value >= 99.95 && value < 100 { return ">99.9%" }
-        return value < 10 ? String(format: "%.1f%%", value) : String(format: "%.0f%%", value)
+        // (Whole numbers from 10 on; but what would round up to 100 keeps its tenth: 100% is all of it.)
+        return value < 10 || (value >= 99.5 && value < 100) ? String(format: "%.1f%%", value) : String(format: "%.0f%%", value)
     }
 
     /// What a statement without rows did, in the words of the status line: "42 rows inserted",
@@ -163,6 +165,7 @@ public enum Words {
         case .openTransaction: return "Not previewed: a transaction is open. ⌘↩ to run"
         case .restoringAttachments: return "Waiting for attached databases to be restored…"
         case .computedLocation: return "Not previewed: the file location is computed. ⌘↩ to run"
+        case .specialFile(let path): return "Not previewed: \((path as NSString).lastPathComponent) is a pipe or a device, not a file. ⌘↩ to run"
         }
     }
 

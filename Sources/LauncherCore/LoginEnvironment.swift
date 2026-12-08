@@ -69,7 +69,7 @@ public enum LoginEnvironment {
             return ["-l", "-c", "exec \"$@\"", name] + command
         case "fish":
             // fish has no "$@" for -c; the words are quoted its way (\\ and \' inside '...').
-            let quoted = command.map { "'" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'") + "'" }
+            let quoted = command.map { "'" + $0.replacingOccurrences(of: "\\", with: "\\\\", options: .literal).replacingOccurrences(of: "'", with: "\\'", options: .literal) + "'" }
             return ["-l", "-c", "exec " + quoted.joined(separator: " ")]
         default:
             return nil

@@ -38,6 +38,16 @@ public struct GridSelection: Equatable, Sendable {
         return GridSelection(anchor: GridCell(row: rows.lowerBound, column: 0), focus: GridCell(row: rows.upperBound, column: columnCount - 1))
     }
 
+    /// The selection while the pointer is dragged to `row` and to the table's column `tableColumn` (0 is the
+    /// column of row numbers, the result's first column is 1; outside the columns the focus keeps its column).
+    /// `gutterRow`: the drag began on a row's number, which selects whole rows: it goes on selecting whole rows,
+    /// from that row to this one. (It gave the first column alone as soon as the pointer moved.)
+    public func dragged(toRow row: Int, tableColumn: Int, columnCount: Int, gutterRow: Int? = nil) -> GridSelection {
+        if let gutterRow, let rows = GridSelection.rows(min(gutterRow, row)...max(gutterRow, row), columnCount: columnCount) { return rows }
+        let column = max(0, (tableColumn < 0 || tableColumn > columnCount ? focus.column + 1 : tableColumn) - 1)
+        return GridSelection(anchor: anchor, focus: GridCell(row: row, column: max(0, min(column, columnCount - 1))))
+    }
+
     /// A whole column (a click on a card of the Column Explorer).
     public static func column(_ column: Int, rowCount: Int) -> GridSelection? {
         guard rowCount > 0 else { return nil }
@@ -75,6 +85,17 @@ public enum RowRanges {
     public static func shared(_ a: Range<Int>, _ b: Range<Int>) -> Range<Int>? {
         let lower = max(a.lowerBound, b.lowerBound), upper = min(a.upperBound, b.upperBound)
         return lower < upper ? lower..<upper : nil
+    }
+
+    /// The rows to have loaded for what is on screen: the visible ones and `margin` rows above and below, as far
+    /// as the result has them; the first rows when it has none of them. (What is visible is the table's word, the
+    /// number of rows the result's: while another result is being put into the table they are not of the same
+    /// result, and a range from the one's rows to the other's count was backwards, which is a crash.)
+    public static func wanted(visible: Range<Int>, rowCount: Int, margin: Int) -> Range<Int>? {
+        guard rowCount > 0 else { return nil }
+        let margin = max(0, margin)
+        if !visible.isEmpty, let rows = shared(0..<rowCount, max(0, visible.lowerBound - margin)..<(visible.upperBound + margin)) { return rows }
+        return 0..<min(rowCount, max(1, margin * 2))
     }
 }
 
@@ -227,8 +248,10 @@ public enum ResultExport {
     static func csvField(_ value: String?) -> String {
         guard let value else { return "" }
         if value.isEmpty { return "\"\"" }
-        guard value.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) || value.first == " " || value.last == " " else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        // (By scalar: a comma or a quote with a combining mark on it is one character with the mark, and a comma or a quote to a reader.)
+        let scalars = value.unicodeScalars
+        guard scalars.contains(where: { $0 == "," || $0 == "\"" || Character($0).isNewline }) || scalars.first == " " || scalars.last == " " else { return value }
+        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
     /// A GitHub-flavoured table; numbers are set flush right as in the grid.
@@ -237,7 +260,14 @@ public enum ResultExport {
     }
     static func markdownField(_ value: String?) -> String {
         guard let value else { return "NULL" }
-        return String(value.map { $0.isNewline ? " " : $0 }).replacingOccurrences(of: "|", with: "\\|")
+        // A bar is escaped; backslashes right before it are doubled, or the last of them would escape the escape.
+        // (By scalar, as for CSV: a bar with a combining mark on it is a bar.)
+        var out = String.UnicodeScalarView(), backslashes = 0
+        for scalar in value.unicodeScalars {
+            if scalar == "|" { out.append(contentsOf: (String(repeating: "\\", count: backslashes) + "\\|").unicodeScalars) } else { out.append(Character(scalar).isNewline ? " " : scalar) }
+            backslashes = scalar == "\\" ? backslashes + 1 : 0
+        }
+        return String(out)
     }
 
     /// A cell as a literal: numbers and booleans bare, NULL as NULL, everything else as a
@@ -250,7 +280,7 @@ public enum ResultExport {
         case .boolean where value == "true" || value == "false":
             return value
         default:
-            return "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+            return "'" + value.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
         }
     }
 
@@ -282,6 +312,28 @@ public enum ResultExport {
             offset += page.rowCount
         }
         return out
+    }
+
+    /// A value is larger than one cell is read at (`NestedBounds.cell`): written as SQL it would be a part of
+    /// itself that looks whole.
+    public struct TooLargeForSQL: LocalizedError, Equatable {
+        public var row: Int
+        public var column: String
+        public var errorDescription: String? {
+            "The value of “\(column)” in row \(Words.count(row + 1)) is too large to be written as SQL (a list of more than "
+                + "\(Words.count(NestedBounds.cell.elementsPerList)) values, or \(Words.count(NestedBounds.cell.valuesPerCell)) values in all). "
+                + "Copy it as text, or write the result to a file: COPY (…) TO 'file.parquet'."
+        }
+    }
+
+    /// One cell in SQL, whole: what can be pasted into a statement and gives the value back. Throws
+    /// `TooLargeForSQL` for a value that cannot be read whole, never a part of it.
+    public static func wholeSQLText(row: Int, column: Int, of handle: ResultHandle) async throws -> String {
+        let value = try await handle.cell(row: row, column: column)
+        guard !value.isCut(at: .cell) else {
+            throw TooLargeForSQL(row: row, column: handle.columns.indices.contains(column) ? handle.columns[column].name : "column \(column + 1)")
+        }
+        return value.sqlText
     }
 
     /// The whole text of one cell, however long (a page carries the beginning of a long text).
@@ -387,13 +439,18 @@ public enum SQLText {
             let tokens = syntax.tokens(in: name)
             reserved = !(tokens.count == 1 && tokens[0].kind == .identifier)
         }
-        return plain && !reserved ? name : "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        return plain && !reserved ? name : "\"" + name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
     static let commonKeywords: Set<String> = ["all", "and", "any", "as", "asc", "between", "by", "case", "cast", "check", "column", "create", "cross", "default",
                                               "desc", "distinct", "else", "end", "except", "false", "from", "full", "group", "having", "in", "inner", "into", "is",
                                               "join", "left", "like", "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary", "right", "select",
-                                              "table", "then", "to", "true", "union", "unique", "using", "values", "when", "where", "window", "with"]
+                                              "table", "then", "to", "true", "union", "unique", "using", "values", "when", "where", "window", "with",
+                                              // The rest of what DuckDB reserves (`duckdb_keywords()`): none of it is a name without quotes.
+                                              "analyse", "analyze", "array", "asymmetric", "both", "collate", "constraint", "deferrable", "describe", "do", "fetch",
+                                              "for", "foreign", "initially", "intersect", "lambda", "lateral", "leading", "only", "pivot", "pivot_longer",
+                                              "pivot_wider", "placing", "qualify", "references", "returning", "show", "some", "summarize", "symmetric", "trailing",
+                                              "unpivot", "variadic"]
 
     /// A table as a statement in this instance names it: the database is left out for the main
     /// one, the schema too when it is `main`.
@@ -444,6 +501,6 @@ public enum OpenedFile: Equatable, Sendable {
 
     /// The statement for a data file, with the path as a string literal.
     public static func query(for file: URL) -> String {
-        "FROM '" + file.path.replacingOccurrences(of: "'", with: "''") + "';"
+        "FROM '" + file.path.replacingOccurrences(of: "'", with: "''", options: .literal) + "';"
     }
 }

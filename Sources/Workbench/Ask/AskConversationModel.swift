@@ -135,6 +135,9 @@ public final class AskConversationModel {
     private var tools: AskTools?
     /// The views of the files are being made (AskFileViews.swift); one drop's after the other's.
     private var fileViewsTask: Task<Void, Never>?
+    /// How many makings of views have not ended, and what tells them that the conversation was let go of.
+    private var fileViewsPending = 0
+    private var fileViewsStops: [Flag] = []
     /// The turn whose question waits for the database to be open and restored.
     private var waitingTurn: UUID?
     private var runTask: Task<Void, Never>?
@@ -168,6 +171,8 @@ public final class AskConversationModel {
         slots = [:]
         fileViewsTask?.cancel()
         fileViewsTask = nil
+        for stop in fileViewsStops { stop.set() }
+        fileViewsStops = []
         session?.close()
         session = nil
         instance = nil
@@ -237,7 +242,10 @@ public final class AskConversationModel {
                 defer { line?.leave(id) }
                 guard let tools = await self?.toolsOnceTheDatabaseIsThere(for: id, waits: settling, syntax: syntax) else { return }
                 guard let question = await self?.prepared(instruction, for: id, with: prepare) else { return }
-                await self?.takeFiles(prepare == nil ? AskFileFacts.paths(in: question, home: self?.homeInEffect ?? NSHomeDirectory()) : [], tools: tools)
+                let files = prepare == nil ? AskFileFacts.paths(in: question, home: self?.homeInEffect ?? NSHomeDirectory()) : []
+                await self?.takeFiles(files, tools: tools)
+                // (Stopped while the files it names became views: the model is not asked.)
+                if !files.isEmpty, Task.isCancelled { self?.endStopped(id); return }
                 if settling { self?.progress("Reading the tables…") }
                 await self?.runPipeline(id, question: question, entry: entry, brief: brief, previous: previous, assistant: assistant, tools: tools)
             }
@@ -265,6 +273,8 @@ public final class AskConversationModel {
             // A file the person names gets its view as a dropped one does, before the model reads what there is (not what
             // the app's own words about a drop name).
             await self?.takeFiles(prepare == nil ? named : [], tools: tools)
+            // (Stopped while the files it names became views: the model is not asked.)
+            if prepare == nil, !named.isEmpty, Task.isCancelled { self?.endStopped(id); return }
             let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens))
             let context = await tools.contextSummary() + "\nThe person's home folder is \(self?.homeInEffect ?? NSHomeDirectory()) (~ stands for it in a path)." + "\n\n" + schema
             let columns = named.isEmpty ? "" : await tools.columnFacts(for: named)
@@ -326,6 +336,7 @@ public final class AskConversationModel {
                              subjects: subjects, firstResult: nextResult)
         tools.homeDirectory = homeInEffect
         tools.viewFiles = viewFiles
+        tools.onViewsMade = { [weak self] in Task { @MainActor in self?.onCatalogMayHaveChanged?() } }
         self.tools = tools
         return tools
     }
@@ -337,18 +348,23 @@ public final class AskConversationModel {
     }
 
     /// The instruction as it goes to the model; `nil` when the turn ended here.
+    /// A turn that was stopped before the model was asked ends here.
+    private func endStopped(_ id: UUID) {
+        update(id) { $0.state = .cancelled }
+        isRunning = false
+        progressText = nil
+        runTask = nil
+        onChange?(.progress)
+        onSave?()
+    }
+
     private func prepared(_ instruction: String, for id: UUID, with prepare: (@MainActor (UUID) async -> Preparation)?) async -> String? {
         guard let prepare else { return instruction }
         switch await prepare(id) {
         case .ask(let text):
             guard Task.isCancelled else { return text }
             // Stopped while what was dropped was being looked at: the turn ends here.
-            update(id) { $0.state = .cancelled }
-            isRunning = false
-            progressText = nil
-            runTask = nil
-            onChange?(.progress)
-            onSave?()
+            endStopped(id)
             return nil
         case .done(let answer, let failed):
             update(id) { turn in
@@ -608,21 +624,28 @@ public final class AskConversationModel {
     /// (`toolsOnceTheDatabaseIsThere`), and nothing is said when one cannot be made: that file is read by its path.
     func makeFileViews(for paths: [String]) {
         guard let instance, !paths.isEmpty else { return }
-        let home = homeInEffect, before = fileViewsTask
+        let home = homeInEffect, before = fileViewsTask, stop = Flag()
+        fileViewsPending += 1
+        fileViewsStops.append(stop)
         fileViewsTask = Task { [weak self] in
+            defer {
+                self?.fileViewsPending -= 1
+                self?.fileViewsStops.removeAll { $0 === stop }
+            }
             await before?.value
             if self?.isDatabaseSettling() == true { await self?.waitForDatabase() }
             guard !Task.isCancelled else { return }
-            let outcome = await AskFileViews.make(for: paths, in: instance, home: home)
+            let outcome = await AskFileViews.make(for: paths, in: instance, home: home, isCancelled: { stop.isSet })
             if !outcome.made.isEmpty, !Task.isCancelled { self?.onCatalogMayHaveChanged?() }
         }
     }
 
-    /// The files and folders that belong to this conversation: what it is about, what was dropped into it, and what
-    /// its questions name (as `AskFileFacts.paths` finds them: paths that are there on disk).
+    /// The files and folders that belong to this conversation: what it is about, what was dropped into it, what
+    /// its questions name (as `AskFileFacts.paths` finds them: paths that are there on disk), and what its statements
+    /// read and became views (`AskTurn.read`).
     var ownFiles: [String] {
         let home = homeInEffect
-        let all = subjects.map(\.path) + turns.flatMap { ($0.dropped ?? []) + AskFileFacts.paths(in: $0.question, home: home) }
+        let all = subjects.map(\.path) + turns.flatMap { ($0.dropped ?? []) + AskFileFacts.paths(in: $0.question, home: home) + ($0.read ?? []) }
         return all.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     }
 
@@ -638,11 +661,16 @@ public final class AskConversationModel {
             makeFileViews(for: paths)
             await waitForFileViews()
         }
+        // (A file of the conversation that was written again since its view was made: the view has its columns as they are now.)
+        if let instance, await AskFileViews.refresh(viewsOf: viewFiles, in: instance) { onCatalogMayHaveChanged?() }
         tools.viewFiles = viewFiles
     }
 
     /// The views of what was dropped so far are there, or could not be made.
-    public func waitForFileViews() async { await fileViewsTask?.value }
+    /// (A turn that is stopped does not wait on: the views go on being made for the editor, the question ends.)
+    public func waitForFileViews() async {
+        while fileViewsPending > 0, !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+    }
 
     /// The views of dropped files there are in the window's database, by what they read.
     func fileViewNames() async -> [String: String] {
@@ -811,7 +839,7 @@ public final class AskConversationModel {
                     // A statement that would change something: DuckDB refused it, the person gets it with a Run button.
                     if let sql = self.tools?.takeRefused(callID) {
                         turn.steps[index].outcome = "Would change something: shown with Run This, not run"
-                        turn.blocks.append(.proposal(AskProposal(id: callID, sql: AskSQL.scrubbed(sql), reason: "\(AppName.display) wanted to run this, and it would change something. It has not been run.")))
+                        turn.blocks.append(.proposal(AskProposal(id: Self.proposalID(callID, in: turn.id), sql: AskSQL.scrubbed(sql), reason: "\(AppName.display) wanted to run this, and it would change something. It has not been run.")))
                     }
                 case .propose:
                     if result.isError {
@@ -823,7 +851,7 @@ public final class AskConversationModel {
                             if let reason = self.proposalReasons[callID], !reason.isEmpty { known.reason = reason }
                             turn.blocks[waiting] = .proposal(known)
                         } else {
-                            turn.blocks.append(.proposal(AskProposal(id: callID, sql: sql, reason: self.proposalReasons[callID] ?? "")))
+                            turn.blocks.append(.proposal(AskProposal(id: Self.proposalID(callID, in: turn.id), sql: sql, reason: self.proposalReasons[callID] ?? "")))
                         }
                     }
                 case .search:
@@ -942,9 +970,11 @@ public final class AskConversationModel {
         // (This turn's first: a row that two results share is taken for the newer one.)
         known = known.filter { entry in turns.first { $0.id == id }?.steps.contains { $0.resultID == entry.id } ?? false } + known.filter { entry in !(turns.first { $0.id == id }?.steps.contains { $0.resultID == entry.id } ?? false) }
         defer { reusable = [:] }
+        let read = tools.readSources
         update(id) { turn in
             turn.state = state
             turn.seconds = seconds
+            if !read.isEmpty { turn.read = (turn.read ?? []) + read.filter { !(turn.read ?? []).contains($0) } }
             for index in turn.steps.indices { turn.steps[index].isRunning = false }
             AskDrop.takeSuggestions(&turn)
             self.takeSampleQuestions(&turn)
@@ -1057,6 +1087,10 @@ public final class AskConversationModel {
 
     // MARK: proposals
 
+    /// A proposal's name in the conversation: the call that made it, in its turn. (The calls of every turn are
+    /// numbered from one: by the call alone the button under a later turn ran the statement of an earlier one.)
+    static func proposalID(_ callID: String, in turn: UUID) -> String { "\(turn.uuidString.prefix(8))-\(callID)" }
+
     private func updateProposal(_ proposalID: String, _ change: (inout AskProposal) -> Void) {
         for turn in turns {
             guard turn.proposals.contains(where: { $0.id == proposalID }) else { continue }
@@ -1141,6 +1175,7 @@ public final class AskConversationModel {
     /// marked so; its rows were never kept.
     public func restore(_ state: PersistedConversation) {
         id = state.id
+        var proposals: Set<String> = []
         turns = state.turns.map { turn in
             var turn = turn
             if turn.state == .running {
@@ -1148,7 +1183,11 @@ public final class AskConversationModel {
                 for index in turn.steps.indices { turn.steps[index].isRunning = false }
             }
             for index in turn.blocks.indices {
-                if case .proposal(var proposal) = turn.blocks[index], proposal.state == .running { proposal.state = .pending; turn.blocks[index] = .proposal(proposal) }
+                guard case .proposal(var proposal) = turn.blocks[index] else { continue }
+                if proposal.state == .running { proposal.state = .pending }
+                // (Kept before proposals were named by their turn: two turns could hold one of the same name.)
+                if !proposals.insert(proposal.id).inserted { proposal.id = Self.proposalID(proposal.id, in: turn.id); proposals.insert(proposal.id) }
+                turn.blocks[index] = .proposal(proposal)
             }
             return turn
         }

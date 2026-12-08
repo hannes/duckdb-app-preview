@@ -12,11 +12,14 @@
 //                and a `verify` after it must find everything
 //   quit-log     the app's own account of why it went: SIGPIPE does not end it, and a signal that
 //                does (SIGTERM, sent by itself) is in the log with its sender before the process is gone
-//   quit-timing[:model|answering|statement]  how long a quit takes, through NSApp.terminate as ⌘Q goes: a scratch
+//   quit-timing[:model|answering|statement|last-window]  how long a quit takes, through NSApp.terminate as ⌘Q goes: a scratch
 //                window with a table and a window on a database file with changes in it; `model` with the
 //                real model loaded and idle (DUCKDB_APP_MODEL_PATH names its file), `answering` while it
-//                writes an answer, `statement` while a statement runs in the editor. The steps and
+//                writes an answer, `statement` while a statement runs in the editor, `last-window` when the
+//                app quits by itself because its last window closed while a statement ran (the session on
+//                disk must have the window's last text and say that it ended in order). The steps and
 //                their times are in the quit log of the home in effect, which must not be the account's
+//   behaviours   BehaviourCheck.swift
 //   verify       starts again as a launch does, and compares what came back with what was
 //                written down; prints "session check: PASSED" or what differs
 import AppKit
@@ -49,7 +52,7 @@ extension Shots {
 
     /// Every window of the app that is on screen (or would be), with what it says: for the
     /// watch during the clean-up of a quit, when there must be none.
-    private static func visibleWindows() -> [String] {
+    static func visibleWindows() -> [String] {
         func texts(in view: NSView) -> [String] { view.subviews.flatMap { ($0 as? NSTextField).map { [$0.stringValue] } ?? texts(in: $0) } }
         return NSApp.windows.filter { $0.isVisible || $0.attachedSheet != nil || $0 === NSApp.modalWindow }.map { window in
             let said = (window.contentView.map(texts) ?? []).filter { !$0.isEmpty }.prefix(3).joined(separator: " | ")
@@ -57,7 +60,7 @@ extension Shots {
         }
     }
 
-    private static func coordinator(_ options: Options, keepingFrames: Bool = false, ask: AskServices? = nil) throws -> WorkbenchCoordinator {
+    static func coordinator(_ options: Options, keepingFrames: Bool = false, ask: AskServices? = nil) throws -> WorkbenchCoordinator {
         let appSettings = AppSettings()
         let settings = WorkbenchSettings()
         // Scratch databases in files: the table has to be there after a kill.
@@ -81,7 +84,7 @@ extension Shots {
         return coordinator
     }
 
-    private static func settle(_ coordinator: WorkbenchCoordinator) async throws {
+    static func settle(_ coordinator: WorkbenchCoordinator) async throws {
         try await wait("the databases to open", timeout: 30) { coordinator.windows.allSatisfy { $0.model.phase == .open } }
         for window in coordinator.windows {
             await window.model.waitForRestore()
@@ -90,6 +93,7 @@ extension Shots {
     }
 
     static func sessionCheck(_ phase: String, _ options: Options) async throws {
+        if phase == "behaviours" { return try await behaviourCheck(options) }
         if phase.hasPrefix("quit-timing") { return try await quitTiming(String(phase.split(separator: ":").dropFirst().first ?? ""), options) }
         let expectationFile = options.home.appendingPathComponent("session-check.json")
         let coordinator = try coordinator(options, keepingFrames: phase == "verify" || phase.hasPrefix("quit-at-once"))
@@ -176,6 +180,12 @@ extension Shots {
                 scratch.note("a note")
                 scratch.setMode(.terminal)
                 await scratch.performSwitch(to: .terminal)
+                // A window of the session that comes back in Terminal mode only now (the quit came while
+                // the windows were still opening): its client is not started.
+                var lateEnvironment = base
+                lateEnvironment.quitGate = gate
+                let late = DatabaseWindowController(environment: lateEnvironment, location: .memory, readOnly: false, mode: .terminal, neighbour: nil)
+                await late.startRestored()
                 second.showMissingFile(inUse: true, offersReadOnly: true)
                 second.showSessionNotice("a notice")
                 second.saveDatabaseAs(nil)
@@ -187,6 +197,10 @@ extension Shots {
                 try await wait("the terminal's client to end") { !alone.sessionIsRunning }
                 await pause(0.5)
                 watch.invalidate()
+                if late.terminal != nil {
+                    problems.append("a window in Terminal mode started its terminal during the quit (client running: \(late.terminalIsRunning))")
+                    late.terminal?.hangUp()
+                }
                 if !seen.isEmpty { problems.append("windows were on screen during the clean-up: \(seen.sorted())") }
                 if terminalClosed || alone.isClosed || alone.window.isVisible { problems.append("the terminal window reacted to its client's end during the quit (closed: \(alone.isClosed), visible: \(alone.window.isVisible))") }
                 if !gate.suppressed.contains("terminal: session end") { problems.append("the end of the terminal's client was not held back: \(gate.suppressed)") }
@@ -408,6 +422,43 @@ extension Shots {
             await pause(1)
             guard second.model.selectedTab?.isRunning == true else { throw Failure(description: "quit timing: the statement does not run") }
         }
+        if what == "last-window" {
+            // The app's own quit, when its last window has closed behind the question about a running statement:
+            // the window is closed from a block of the main queue (the sheet's answer), and the quit begins as the
+            // app begins it, with IdleQuit. (Begun in that block instead, the databases were given up on after five
+            // seconds: "databases closed 5003" in the quit log.)
+            let idle = IdleQuit()
+            coordinator.onWindowClosed = {
+                guard coordinator.isEmpty, !coordinator.isQuitting else { return }
+                idle.schedule(stillIdle: { coordinator.isEmpty && !coordinator.isQuitting }) { NSApp.terminate(nil) }
+            }
+            scratch.closeChoice = .keep
+            scratch.confirmClose()
+            try await wait("the first window to close") { coordinator.windows.count == 1 }
+            setText(second, "SELECT count(*) FROM visits; -- the last text")
+            second.model.selectedTab?.run([StatementSpan(index: 0, range: 0..<10, text: "SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3")])
+            await pause(1)
+            guard second.model.selectedTab?.isRunning == true else { throw Failure(description: "quit timing: the statement does not run") }
+            let earlier = hook.quit
+            hook.quit = {
+                earlier()
+                // The session on disk, as the next launch reads it: ended in order, the closed window's last text in it.
+                let directory = options.home.appendingPathComponent("Session")
+                let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+                let written = files.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined()
+                let clean = written.range(of: #""endedCleanly"\s*:\s*true"#, options: .regularExpression) != nil
+                let text = written.contains("the last text")
+                print("quit timing: the session on disk: ended cleanly \(clean), the closed window's last text \(text ? "is there" : "is missing")")
+                if !clean || !text { print("shots: FAILED: quit timing: the session was not saved as it was") }
+                fflush(stdout)
+                if !clean || !text { exit(1) }
+            }
+            print("quit timing: closing the last window")
+            fflush(stdout)
+            DispatchQueue.main.async { second.confirmClose() }
+            await pause(30)
+            throw Failure(description: "quit timing: the app did not quit after its last window")
+        }
         await pause(0.5)
         print("quit timing: quitting (\(what.isEmpty ? "plain" : what))")
         fflush(stdout)
@@ -444,7 +495,7 @@ extension Shots {
         if !verify {
             let scratch = coordinator.windows[0]
             // (`ducks` is the table the check's stand-in for a model asks about.)
-            setText(scratch, "CREATE TABLE ducks AS SELECT range AS id FROM range(42);\nATTACH '\(database.path.replacingOccurrences(of: "'", with: "''"))' AS made;\nCREATE TABLE made.ducks AS SELECT range AS id FROM range(7);\nDETACH made;\n")
+            setText(scratch, "CREATE TABLE ducks AS SELECT range AS id FROM range(42);\nATTACH '\(database.path.replacingOccurrences(of: "'", with: "''", options: .literal))' AS made;\nCREATE TABLE made.ducks AS SELECT range AS id FROM range(7);\nDETACH made;\n")
             try await runAndWait(scratch, all: true)
             check(OpenedItem.kind(of: database) == .database, "the database under another name is taken for \(OpenedItem.kind(of: database))")
             // The SQL editor is what the window shows: a query tab that reads the file.

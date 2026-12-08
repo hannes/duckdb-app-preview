@@ -105,6 +105,8 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
     let conversation: AskConversationModel
     private let services: AskServices
     private var logObserver: NSObjectProtocol?
+    /// What was opened recently changes while the start page shows (a file opened in another window, Clear Menu): its cards follow.
+    private var recentsObserver: NSObjectProtocol?
     private let syntax: SQLSyntax
     private let actions = AskActions()
     /// "Open in SQL Editor": the window shows the editor with the new tab.
@@ -180,6 +182,8 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         setupToken = nil
         if let logObserver { NotificationCenter.default.removeObserver(logObserver) }
         logObserver = nil
+        if let recentsObserver { NotificationCenter.default.removeObserver(recentsObserver) }
+        recentsObserver = nil
         citationPopover?.close()
     }
 
@@ -325,6 +329,13 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
                 for turn in self.conversation.turns { self.turnViews[turn.id]?.update(turn, force: true) }
             }
         }
+        recentsObserver = NotificationCenter.default.addObserver(forName: WorkbenchSettings.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // (Only when the list is another one and the start page is what shows: the page is built again then.)
+                guard let self, self.startPage != nil, self.recentPaths() != self.recentsOf else { return }
+                self.reviewState()
+            }
+        }
         actions.askSuggestion = { [weak self] text, turn in
             guard let self, !self.conversation.isRunning else { return }
             self.conversation.askSuggestion(text, of: turn)
@@ -357,7 +368,8 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
             guard let turn = conversation.turns.first(where: { $0.id == id }) else { return }
             turnViews[id]?.update(turn)
             if followsEnd { scrollToEnd() }
-        case .progress, .subjects, .queue: break
+        case .subjects: chipDetails.keep(only: [])      // (what the conversation is about has changed, or was unpacked: looked at anew)
+        case .progress, .queue: break
         }
         reviewState()
     }
@@ -406,6 +418,9 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
+    /// What the chips say, kept for a moment: this runs with every key that is typed.
+    private let chipDetails = AskChipDetails()
+
     /// Everything that depends on whether there is a model, a conversation, a run.
     private func reviewState() {
         guard isViewLoaded else { return }
@@ -419,8 +434,9 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         // The files that were added, as chips over the input.
         for view in subjectRow.arrangedSubviews { subjectRow.removeArrangedSubview(view); view.removeFromSuperview() }
         // What the conversation is about: its name, kind and size (a click shows it in the Finder), and an x that takes it away.
+        chipDetails.keep(only: conversation.subjects)
         for (index, subject) in conversation.subjects.enumerated() {
-            let detail = subject.chipDetail
+            let detail = chipDetails.detail(of: subject)
             let chip = AskTheme.smallButton("\(subject.name)  ·  \(detail)", symbol: detail == "not found" ? "questionmark.folder" : subject.isFolder ? "folder" : "doc", target: self, action: #selector(revealSubject(_:)))
             chip.tag = index
             chip.toolTip = detail == "not found" ? "\(subject.path) is not there any more" : subject.path + " — click to show it in the Finder"

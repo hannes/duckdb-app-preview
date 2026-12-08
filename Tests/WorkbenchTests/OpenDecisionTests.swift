@@ -76,7 +76,39 @@ import Testing
         #expect(OpenPlan([folder.appendingPathComponent("ducks.duckdb")]).forAsk.isEmpty && OpenPlan([folder]).databases.isEmpty)
     }
 
+    @Test func aDatabaseThatIsOpenAlreadySaysWhenItIsNotAsItWasAskedFor() throws {
+        let note = try #require(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: true, isReadOnly: false))
+        #expect(note.contains("ducks.duckdb") && note.contains("read-only"))
+        #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: true, isReadOnly: true) == nil)
+        #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: false, isReadOnly: true) == nil)
+        #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: false, isReadOnly: false) == nil)
+        // It was opened once more: it is the first of the recent ones again.
+        #expect(RecentList.adding("/Users/someone/ducks.duckdb", to: ["/Users/someone/geese.duckdb", "/Users/someone/ducks.duckdb"]).first == "/Users/someone/ducks.duckdb")
+    }
+
+    @Test func aFileOfSQLIsReadWhenItIsTextAndNotTooLarge() throws {
+        let scratch = try QAScratch()
+        func file(_ name: String, _ data: Data) throws -> URL {
+            let url = scratch.file(name)
+            try data.write(to: url)
+            return url
+        }
+        #expect(QueryFile.read(try file("plain.sql", Data("SELECT 'grüße';\n".utf8))) == .success("SELECT 'grüße';\n"))
+        #expect(QueryFile.read(try file("latin.sql", Data([0x53, 0x45, 0x4C, 0x45, 0x43, 0x54, 0x20, 0x27, 0xFC, 0x27]))) == .success("SELECT 'ü'"))
+        #expect(QueryFile.read(try file("wide.sql", try #require("SELECT 1".data(using: .utf16)))) == .success("SELECT 1"))
+        // No text at all: bytes of a database, a picture, an archive. It is not a tab of odd characters.
+        #expect(QueryFile.read(try file("binary.sql", Data([0x50, 0x4B, 0x03, 0x04, 0x00, 0x00, 0xFF, 0xD8, 0x00, 0x01]))) == .failure(.notText))
+        #expect(QueryFile.read(try file("zero.sql", Data([0x53, 0x00, 0x45]))) == .failure(.notText))
+        // Larger than a query tab is for: not read at all.
+        let large = try file("large.sql", Data(repeating: 0x2D, count: 4_096))
+        #expect(QueryFile.read(large, largest: 1_024) == .failure(.tooLarge(bytes: 4_096)))
+        #expect(QueryFile.Refusal.tooLarge(bytes: 4 << 30).text.contains("GB"))
+        #expect(QueryFile.read(scratch.file("gone.sql")) == .failure(.unreadable))
+    }
+
     @Test func whatIsNotADatabaseGoesWhereTheWindowInFrontIs() {
+        // Files of SQL in the same selection become tabs, and do not take the window from the conversation that took the rest.
+        #expect(!OpenPlan.queriesShowTheEditor(conversationTookFiles: true) && OpenPlan.queriesShowTheEditor(conversationTookFiles: false))
         // The conversation, when the window shows it and a model is ready: as if dropped there.
         #expect(OpenPlan.askRoute(hasWindow: true, inTerminal: false, showsAsk: true, canAsk: true) == .conversation)
         // The SQL editor (or a conversation without a model): query tabs, as a file opened with the app always was.
@@ -121,9 +153,7 @@ import Testing
     @Test func openRecentKeepsFilesFoldersAndDatabasesAlike() async throws {
         let scratch = try QAScratch()
         let folder = try await pond(scratch)
-        let name = "open-recent-\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: name))
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = WorkbenchSettings(store: store)
         for item in ["ducks.duckdb", "names.csv", "days", "ducks.csv", "names.csv"] { settings.noteOpened(folder.appendingPathComponent(item)) }
         settings.noteOpened(folder.appendingPathComponent("gone.parquet"))

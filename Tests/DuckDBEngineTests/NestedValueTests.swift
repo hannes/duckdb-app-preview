@@ -53,7 +53,7 @@ import DuckDBEngineMock
         #expect(try await result.cell(row: 1, column: 7) == .null)
         #expect(try await result.cellSQLText(row: 0, column: 1) == "[{'a': 1, 'b': 'x, \"y\" {z}'}, {'a': NULL, 'b': NULL}, NULL]")
         #expect(try await result.cellSQLText(row: 0, column: 2) == "{'l': [1.50, NULL], 'm': MAP {'k': [true]}}")
-        #expect(try await result.cellSQLText(row: 1, column: 5) == "union_value(str := 'it''s')")
+        #expect(try await result.cellSQLText(row: 1, column: 5) == "union_value(\"str\" := 'it''s')")
         #expect(try await result.cellSQLText(row: 0, column: 0) == "1")
         #expect(try await result.cellSQLText(row: 0, column: 7) == "'plain'")
         #expect(try await result.cellSQLText(row: 2, column: 1) == "NULL")
@@ -77,6 +77,20 @@ import DuckDBEngineMock
         guard let written = calendar.date(from: parts) else { return nil }
         let offset = (Int(match.8) ?? 0) * 3600 + (match.9.flatMap { Int($0) } ?? 0) * 60 + (match.10.flatMap { Int($0) } ?? 0)
         return written.addingTimeInterval(TimeInterval(match.7 == "-" ? offset : -offset))
+    }
+
+    @Test func theTagOfAUnionIsANameInTheSQLThatIsCopied() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        for tag in ["my tag", "select", "Order", "it\"s", "plain"] {
+            let quoted = "\"" + tag.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            let written = NestedValue.union(tag: tag, value: .scalar(text: "1", kind: .number)).sqlText
+            #expect(written == "union_value(\(quoted) := 1)")
+            // DuckDB reads it back as the same value.
+            #expect(try await scalar(session, "SELECT union_tag(\(written))") == tag, "\(written)")
+        }
+        await instance.close()
     }
 
     @Test func everyNestedTypeOfDuckDBsOwnTestRows() async throws {

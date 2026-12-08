@@ -321,7 +321,7 @@ final class CellInspectorViewController: NSViewController, NSOutlineViewDataSour
             guard let handle else { put(value.sqlText); return }
             let row = row, columnIndex = columnIndex, isScalar = !isNested
             Task { [weak self] in
-                if isScalar, let text = try? await ResultExport.wholeText(row: row, column: columnIndex, of: handle) { self?.put(text) } else if !isScalar, let text = try? await handle.cellSQLText(row: row, column: columnIndex) { self?.put(text) } else { NSSound.beep() }
+                if isScalar, let text = try? await ResultExport.wholeText(row: row, column: columnIndex, of: handle) { self?.put(text) } else if !isScalar, let text = try? await ResultExport.wholeSQLText(row: row, column: columnIndex, of: handle) { self?.put(text) } else { NSSound.beep() }
             }
         }
     }
