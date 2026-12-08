@@ -802,7 +802,23 @@ of each file and series). A file or folder that a question names gets its views 
 asked, and is told in the same words (what "names" means is `AskFileFacts.paths`, unchanged: a word that begins with `/`
 or `~`, quoted or not, and is there on disk; so a pattern with `*`, an `https://` or `s3://` address and a path with
 nothing at it get no view; the paths in the app's own words about a drop are not looked at). A file without a view is
-said by its path, word for word as before; so is whatever the model finds on the disk itself during a turn. Of the
+said by its path, word for word as before. A file the model finds on the disk itself becomes a view once a statement
+of the model's has read it. Which files a statement read is taken from the scan operators of its profile, which every
+result has (`ResultHandle.profile`), never from the statement's text (`AskFileViews.reads(in:)`): under "Filename(s)" a
+scan of `read_csv`, `read_parquet`, `read_json` (and `FROM 'file'`) has what it was given, a path (with `~` as written),
+a pattern as written (followed by ", ..." when it matched more than five files) or the paths of a list (cut short with
+"..." after the fifth), and under "Total Files Read" how many files that were. The plan of a statement that has not
+run (`EXPLAIN (FORMAT JSON)`) names no file; `EXPLAIN (ANALYZE, FORMAT JSON)` says the same as the profile and runs
+the statement again. A pattern is one view over the pattern, a list a view for each file. There is no view where the
+profile does not say every file (a list that was cut short; "Scanning Files 1/2": folders a filter passed over; a
+pattern with more than `*` in it), for what is not a local file that is there (an address on the network is never
+touched), for a file in a folder the conversation already has, beyond forty views, and where the plain read is not
+known to be the read that was made: the view's columns must hold every column the statement took from the file
+("Projections"), and a `read_csv` or `read_json` call from which nothing was taken by name gets none (a view that
+fails this is dropped again). The model is told under that statement's result, once: "Note: <path> is now the view
+files.ducks." (nothing it was told before changes; the working method is as it was), and from the next question on the
+view is among its tables. The files are kept with the turn (`AskTurn.read`), so the views come back with the
+conversation. Of the
 views in the window's database a conversation is told its own files' only: what was dropped into it or named in one of
 its questions (`AskConversationModel.ownFiles`, `AskTools.viewFiles`, `AskFileViews.only`); the views of another
 conversation's files stay where they are, for the query tabs. The working method (`LlamaAgentPrompt.method`)
@@ -1407,7 +1423,9 @@ Application Support folder (beside it `session.backup.json`, the generation befo
 - **Before the store.** Build 8 kept one file of tabs per database under `Tabs/`. They are
   still read when the store has nothing for a key (`TabStore.legacy`), and the first launch
   with the store gives build 8's scratch tabs to the first scratch window.
-- **Reading.** A file that does not decode (cut off, damaged) falls back to the backup. A file
+- **Reading.** A file that does not decode (cut off, damaged) falls back to the backup, and is
+  moved aside (`session.damaged-<time>.json`) so that this run's first write does not replace
+  what of it is still text. A file
   whose `version` is higher than this app's is left untouched and ignored, with a notice; this
   run then keeps its own state in `session.older-app.json`. Unknown keys are ignored and
   missing ones have defaults, so a newer app can add fields without a new version; the version

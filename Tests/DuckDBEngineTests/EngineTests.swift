@@ -13,7 +13,7 @@ final class Scratch {
     init(inMemoryRowLimit: Int = 100_000) throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-engine-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("home"), withIntermediateDirectories: true)
-        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit))
+        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit, threads: TestTiming.threads))
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
 
@@ -56,6 +56,9 @@ enum TestTiming {
     static func bound(_ seconds: Double) -> Double { isLoaded ? seconds * 20 : seconds }
     /// Seconds a test waits, at most, for something that takes milliseconds on a free machine.
     static let patience = 120.0
+    /// Threads of each database of a test's engine. (Tests run side by side, hundreds of instances at a time: with a
+    /// thread per core in each of their databases the process ran more than ten thousand threads, and every timing in it suffered.)
+    static let threads = 2
     /// A statement that never ends in any test's lifetime (hours on every core): what stops it was the engine, not its end.
     static let endless = "SELECT max(md5(i::VARCHAR)) FROM range(2000000000000) t(i)"
 }

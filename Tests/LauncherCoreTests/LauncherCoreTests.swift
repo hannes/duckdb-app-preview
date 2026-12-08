@@ -391,6 +391,33 @@ private func situation(_ bundle: String = "/Applications/DuckDB.app", translocat
         #expect(ShellPath.applying(block: block, to: "# >>> DuckDB.app >>> something\nexport PATH=x\n") == nil)
     }
 
+    @Test func aBlockThatWasChangedByHandIsLeftAloneWithEverythingInIt() {
+        let old = ShellPath.block(directory: "/Users/someone/Applications/DuckDB.app/Contents/Helpers/bin", for: .zsh)
+        let lines = old.split(separator: "\n").map(String.init)
+        let changed = [
+            // A line of the person's own between the markers.
+            [lines[0], lines[1], "alias dd=duckdb", lines[2]],
+            // The line rewritten, to put the directory last.
+            [lines[0], "export PATH=\"$PATH\":'/Users/someone/Applications/DuckDB.app/Contents/Helpers/bin'", lines[2]],
+            // The closing line gone, and its words in a later comment: nothing between the two is the app's.
+            [lines[0], lines[1], "export EDITOR=vim", "alias ll='ls -l'", "# (the block used to end with \(ShellPath.blockEnd))"],
+            // Something after the closing marker on its line.
+            [lines[0], lines[1], lines[2] + " keep"],
+            // No line between the markers.
+            [lines[0], lines[2]],
+        ]
+        for content in changed.map({ "export EDITOR=vim\n\n" + $0.joined(separator: "\n") + "\nalias la='ls -a'\n" }) {
+            #expect(ShellPath.applying(block: block, to: content) == nil, "\(content)")
+            #expect(ShellPath.blockState(in: content, block: block) == .damaged, "\(content)")
+        }
+        // The app's own three lines for another place, with the line ends of another system, are still the block.
+        let foreign = "export EDITOR=vim\r\n" + old.replacingOccurrences(of: "\n", with: "\r\n") + "alias la='ls -a'\r\n"
+        #expect(ShellPath.blockState(in: foreign, block: block) == .elsewhere)
+        #expect(ShellPath.applying(block: block, to: foreign) == "export EDITOR=vim\r\n" + block + "alias la='ls -a'\r\n")
+        let fish = ShellPath.block(directory: "/elsewhere/bin", for: .fish)
+        #expect(ShellPath.blockState(in: fish, block: ShellPath.block(directory: helpers, for: .fish)) == .elsewhere)
+    }
+
     @Test func createsTheFileAndItsFolder() throws {
         let scratch = try Scratch()
         let file = scratch.url.appendingPathComponent(".config/fish/conf.d/duckdb.fish")

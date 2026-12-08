@@ -112,6 +112,28 @@ func runClient(_ client: URL, in directory: URL, arguments: [String]) throws -> 
         await instance.close()
     }
 
+    @Test func credentialsThatWereSetAreNotPartOfIt() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let secret = "hunter2-not-to-be-kept"
+        var names: [String] = []
+        for name in ["s3_secret_access_key", "s3_session_token", "s3_access_key_id", "http_proxy_password"] {
+            // (For all sessions one value, for this one another: either is a credential.)
+            for scope in ["GLOBAL", "SESSION"] where await session.run("SET \(scope) \(name) = '\(secret)-\(scope)'", onProgress: nil).error == nil { names.append(name) }
+        }
+        #expect(await session.run("SET threads = 3", onProgress: nil).error == nil)
+        try #require(!names.isEmpty, "this DuckDB has none of these settings")
+        let state = try await session.captureState()
+        let kept = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+        #expect(!kept.contains(secret), "\(names): \(kept)")
+        #expect((state.settings + state.globalSettings).contains { $0.name == "threads" && $0.value == "3" })
+        // What DuckDB lists among its settings is named among what is not carried, without its value.
+        #expect(state.notCarried.contains { $0.kind == .setting && names.contains($0.name) } && state.notCarried.allSatisfy { !$0.reason.contains(secret) }, "\(state.notCarried)")
+        #expect(!(state.settings + state.globalSettings).contains { names.contains($0.name) })
+        await instance.close()
+    }
+
     @Test func theCommandLineClientTakesItOver() async throws {
         let client = try #require(commandLineClient(), "the command line client is fetched by scripts/fetch-duckdb.sh")
         let scratch = try Scratch()

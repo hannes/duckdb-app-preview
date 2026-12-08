@@ -109,7 +109,11 @@ final class LocalSession: Session, @unchecked Sendable {
         worker.connection.interrupt()
         // Behind whatever is running or waiting on this session.
         // (Not once the process is leaving: nothing is closed then, see `ExitGuard`.)
+        // (The instance waits for it before it counts as closed: while a connection is open the database is, and its file.)
+        let closing = instance.sessionsClosing
+        closing.enter()
         worker.queue.async { [worker, store] in
+            defer { closing.leave() }
             guard ExitGuard.shared.begin() else { return }
             defer { ExitGuard.shared.end() }
             worker.connection.close(); store.close()

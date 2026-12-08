@@ -29,6 +29,12 @@
 // (`AskFileFacts.dataGroups`): a file alone is a view, a series of files (the names alike but for their digits) is one
 // view over its pattern, named after the folder when the folder holds nothing else and after what the names share
 // otherwise. A view's comment is what it reads: by it a file that is dropped again finds its view.
+//
+// A file the model finds by itself gets its view once a statement of the model's has read it: which files a statement
+// read is taken from the scan operators of its profile (`reads(in:)`; what DuckDB 2.0.1 says there, and where it does
+// not name the files, is in `Tests/DuckDBEngineTests/FileViewTests.swift`), never from the statement's text. Where the
+// profile does not name every file, or the plain read of the file is not known to give the columns the statement
+// read, there is no view.
 import DuckDBEngine
 import Foundation
 
@@ -137,6 +143,11 @@ public enum AskFileViews {
     public static func plans(for paths: [String], home: String = NSHomeDirectory(), excel: Bool = false) -> [Plan] {
         var plans: [Plan] = []
         for path in paths {
+            // (A pattern that a statement read, kept with the conversation: one view over it, as it was made.)
+            if path.hasPrefix("/"), path.contains("*"), !FileManager.default.fileExists(atPath: path) {
+                if let plan = pattern(literally: path), !plans.contains(where: { $0.source == plan.source }) { plans.append(plan) }
+                continue
+            }
             let facts = AskFileFacts.facts(of: path, home: home)
             guard facts.exists else { continue }
             var found: [Plan] = []
@@ -155,6 +166,77 @@ public enum AskFileViews {
             for plan in found where !plans.contains(where: { $0.source == plan.source }) { plans.append(plan) }
         }
         return Array(plans.prefix(mostViews))
+    }
+
+    // MARK: what a statement read
+
+    /// A file, or a pattern of files, that a finished statement read: the view to make of it, the columns the
+    /// statement took from it, and whether it was read by its name alone (no options that a plain view would lack).
+    public struct Read: Equatable, Sendable {
+        public var plan: Plan
+        public var columns: [String]
+        public var isPlain: Bool
+    }
+
+    /// The scans of data files by DuckDB's name of the function, and whether that is the reading by name alone
+    /// (`FROM 'file.csv'`). Parquet says its columns itself: its reading is the plain one whatever the call.
+    private static let scans: [String: (kind: AskFileFacts.Kind, isPlain: Bool)] = [
+        "READ_CSV_AUTO": (.csv, true), "READ_CSV": (.csv, false), "PARQUET_SCAN": (.parquet, true), "READ_PARQUET": (.parquet, true),
+        "READ_JSON_AUTO": (.json, true), "READ_JSON": (.json, false), "READ_NDJSON_AUTO": (.json, true), "READ_NDJSON": (.json, false),
+    ]
+
+    /// A path of a plan in which `literally` made nothing a pattern, as it is on disk.
+    private static func plainly(_ path: String) -> String {
+        path.replacingOccurrences(of: "[[]", with: "[").replacingOccurrences(of: "[*]", with: "*").replacingOccurrences(of: "[?]", with: "?")
+    }
+
+    /// One view over a pattern of files, named after what the files' names share, or after the folder.
+    private static func pattern(literally written: String) -> Plan? {
+        let parts = written.split(separator: "/").map(String.init)
+        guard let last = parts.last, let reader = readers[AskFileFacts.kind(ofName: last.replacingOccurrences(of: "*", with: "x")).kind] else { return nil }
+        let shared = identifier(stem(last).replacingOccurrences(of: "*", with: ""))
+        let folder = parts.dropLast().last { !$0.contains("*") } ?? ""
+        let literal = AskSQL.literal(written)
+        return Plan(name: shared.isEmpty ? name(for: folder) : shared, source: plainly(written), from: literal, byKind: "\(reader)(\(literal))")
+    }
+
+    /// The local data files a finished statement read, from the scan operators of its profile: DuckDB puts what a
+    /// scan was given under "Filename(s)" (one path, with ~ as it was written; a pattern as it was written, not the
+    /// files it matched; the paths of a list, after the fifth "..."), and how many files that were under "Total Files Read". A scan is left
+    /// out when that does not name every file it read (a list that was cut short, folders that a filter passed
+    /// over: "Scanning Files"), when a name is not a local path that is there (an address on the network), and when
+    /// the function is not one that reads rows of data (read_text, glob, a database's table).
+    public static func reads(in profile: OperatorProfile, home: String = NSHomeDirectory()) -> [Read] {
+        var found: [Read] = []
+        func visit(_ node: OperatorProfile) {
+            node.children.forEach(visit)
+            var details: [String: String] = [:]
+            for (key, value) in node.details { details[key.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))] = value }
+            guard let scan = scans[(details["Function"] ?? node.name).uppercased()], let names = details["Filename(s)"], !names.isEmpty else { return }
+            if let part = details["Scanning Files"]?.split(separator: "/"), part.count == 2, part[0] != part[1] { return }
+            let columns = (details["Projections"] ?? "").split(separator: "\n").map(String.init)
+            var entries = names.components(separatedBy: ", ").map { $0.hasPrefix("~/") ? home + $0.dropFirst() : $0 }
+            // (A pattern over more than five files is followed by "...": it is still the one thing that was read.)
+            if entries.count == 2, entries[1] == "...", plainly(entries[0]).contains("*") { entries.removeLast() }
+            guard entries.allSatisfy({ $0.hasPrefix("/") }) else { return }
+            var plans: [Plan] = []
+            if entries.count == 1, plainly(entries[0]).contains("*") {
+                guard !AskSplitRead.isPattern(entries[0].replacingOccurrences(of: "[[]", with: "").replacingOccurrences(of: "[*]", with: "").replacingOccurrences(of: "[?]", with: "").replacingOccurrences(of: "*", with: "")),
+                      let plan = pattern(literally: entries[0]) else { return }
+                plans = [plan]
+            } else {
+                guard details["Total Files Read"].flatMap({ Int($0) }) == entries.count else { return }
+                for entry in entries {
+                    let path = plainly(entry)
+                    var isFolder: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), !isFolder.boolValue else { return }
+                    plans.append(file(path, kind: scan.kind))
+                }
+            }
+            for plan in plans where !found.contains(where: { $0.plan.source == plan.source }) { found.append(Read(plan: plan, columns: columns, isPlain: scan.isPlain)) }
+        }
+        visit(profile)
+        return found
     }
 
     // MARK: the database
@@ -268,6 +350,56 @@ public enum AskFileViews {
     public static func make(for paths: [String], in instance: Instance, home: String = NSHomeDirectory(), seconds: TimeInterval = AskFileViews.seconds,
                             budget: TimeInterval = AskFileViews.budget) async -> Outcome {
         await line.next { await makeNow(for: paths, in: instance, home: home, seconds: seconds, budget: budget) }
+    }
+
+    static func drop(_ name: String, in database: String) -> String { "DROP VIEW IF EXISTS \(target(name, in: database))" }
+
+    /// Makes the views of what a statement read (`reads(in:)`) and gives, by what they read, the names of those that
+    /// are there and read the file as the statement did: a view whose columns lack one the statement took from the
+    /// file is not given (and is dropped again when it was made here), and a file that was read with options from
+    /// which the statement took no column by name gets none, since nothing says that the plain read is the same.
+    /// No more are made once the database holds `mostViews`.
+    public static func take(_ reads: [Read], in instance: Instance, seconds: TimeInterval = AskFileViews.seconds, budget: TimeInterval = AskFileViews.budget) async -> [(source: String, name: String)] {
+        await line.next { await takeNow(reads, in: instance, seconds: seconds, budget: budget) }
+    }
+
+    private static func takeNow(_ reads: [Read], in instance: Instance, seconds: TimeInterval, budget: TimeInterval) async -> [(source: String, name: String)] {
+        let reads = reads.filter { $0.isPlain || !$0.columns.isEmpty }
+        guard !reads.isEmpty, let snapshot = try? await instance.catalog.snapshot(), let session = try? instance.newSession() else { return [] }
+        defer { session.close() }
+        let started = Date()
+        let database = database(in: snapshot)
+        if !database.exists, await run(attach(database.name), on: session, seconds: seconds) != nil { return [] }
+        let there = snapshot.databases.first { $0.name == database.name }?.schemas.flatMap(\.tables) ?? []
+        var taken = Set(there.map { $0.name.lowercased() })
+        var bySource: [String: String] = [:]
+        for table in there { if let comment = table.comment { bySource[comment] = table.name } }
+        var made: Set<String> = []
+        for read in reads where bySource[read.plan.source] == nil {
+            guard taken.count < mostViews, Date().timeIntervalSince(started) < budget else { break }
+            let name = unique(read.plan.name, taken: taken)
+            var failure = await run(create(name, in: database.name, from: read.plan.from), on: session, seconds: seconds)
+            if failure != nil, failure != "interrupted", let byKind = read.plan.byKind { failure = await run(create(name, in: database.name, from: byKind), on: session, seconds: seconds) }
+            guard failure == nil else { continue }
+            _ = await run(comment(name, in: database.name, source: read.plan.source), on: session, seconds: seconds)
+            taken.insert(name.lowercased())
+            bySource[read.plan.source] = name
+            made.insert(name)
+        }
+        // The columns the statement took from the file are the view's too, or the view is not the file as it was read.
+        let now = made.isEmpty ? snapshot : ((try? await instance.catalog.snapshot()) ?? snapshot)
+        let tables = now.databases.first { $0.name == database.name }?.schemas.flatMap(\.tables) ?? []
+        var given: [(source: String, name: String)] = []
+        for read in reads {
+            guard let name = bySource[read.plan.source] else { continue }
+            let columns = Set(tables.first { $0.name == name }?.columns.map { $0.name.lowercased() } ?? [])
+            if !columns.isEmpty, read.columns.allSatisfy({ columns.contains($0.lowercased()) }) {
+                given.append((read.plan.source, qualified(name, in: database.name)))
+            } else if made.contains(name) {
+                _ = await run(drop(name, in: database.name), on: session, seconds: seconds)
+            }
+        }
+        return given
     }
 
     private static func makeNow(for paths: [String], in instance: Instance, home: String, seconds: TimeInterval, budget: TimeInterval) async -> Outcome {

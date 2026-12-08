@@ -121,9 +121,7 @@ import Testing
     @Test func openRecentKeepsFilesFoldersAndDatabasesAlike() async throws {
         let scratch = try QAScratch()
         let folder = try await pond(scratch)
-        let name = "open-recent-\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: name))
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = WorkbenchSettings(store: store)
         for item in ["ducks.duckdb", "names.csv", "days", "ducks.csv", "names.csv"] { settings.noteOpened(folder.appendingPathComponent(item)) }
         settings.noteOpened(folder.appendingPathComponent("gone.parquet"))

@@ -326,6 +326,7 @@ public final class AskConversationModel {
                              subjects: subjects, firstResult: nextResult)
         tools.homeDirectory = homeInEffect
         tools.viewFiles = viewFiles
+        tools.onViewsMade = { [weak self] in Task { @MainActor in self?.onCatalogMayHaveChanged?() } }
         self.tools = tools
         return tools
     }
@@ -618,11 +619,12 @@ public final class AskConversationModel {
         }
     }
 
-    /// The files and folders that belong to this conversation: what it is about, what was dropped into it, and what
-    /// its questions name (as `AskFileFacts.paths` finds them: paths that are there on disk).
+    /// The files and folders that belong to this conversation: what it is about, what was dropped into it, what
+    /// its questions name (as `AskFileFacts.paths` finds them: paths that are there on disk), and what its statements
+    /// read and became views (`AskTurn.read`).
     var ownFiles: [String] {
         let home = homeInEffect
-        let all = subjects.map(\.path) + turns.flatMap { ($0.dropped ?? []) + AskFileFacts.paths(in: $0.question, home: home) }
+        let all = subjects.map(\.path) + turns.flatMap { ($0.dropped ?? []) + AskFileFacts.paths(in: $0.question, home: home) + ($0.read ?? []) }
         return all.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     }
 
@@ -811,7 +813,7 @@ public final class AskConversationModel {
                     // A statement that would change something: DuckDB refused it, the person gets it with a Run button.
                     if let sql = self.tools?.takeRefused(callID) {
                         turn.steps[index].outcome = "Would change something: shown with Run This, not run"
-                        turn.blocks.append(.proposal(AskProposal(id: callID, sql: AskSQL.scrubbed(sql), reason: "\(AppName.display) wanted to run this, and it would change something. It has not been run.")))
+                        turn.blocks.append(.proposal(AskProposal(id: Self.proposalID(callID, in: turn.id), sql: AskSQL.scrubbed(sql), reason: "\(AppName.display) wanted to run this, and it would change something. It has not been run.")))
                     }
                 case .propose:
                     if result.isError {
@@ -823,7 +825,7 @@ public final class AskConversationModel {
                             if let reason = self.proposalReasons[callID], !reason.isEmpty { known.reason = reason }
                             turn.blocks[waiting] = .proposal(known)
                         } else {
-                            turn.blocks.append(.proposal(AskProposal(id: callID, sql: sql, reason: self.proposalReasons[callID] ?? "")))
+                            turn.blocks.append(.proposal(AskProposal(id: Self.proposalID(callID, in: turn.id), sql: sql, reason: self.proposalReasons[callID] ?? "")))
                         }
                     }
                 case .search:
@@ -942,9 +944,11 @@ public final class AskConversationModel {
         // (This turn's first: a row that two results share is taken for the newer one.)
         known = known.filter { entry in turns.first { $0.id == id }?.steps.contains { $0.resultID == entry.id } ?? false } + known.filter { entry in !(turns.first { $0.id == id }?.steps.contains { $0.resultID == entry.id } ?? false) }
         defer { reusable = [:] }
+        let read = tools.readSources
         update(id) { turn in
             turn.state = state
             turn.seconds = seconds
+            if !read.isEmpty { turn.read = (turn.read ?? []) + read.filter { !(turn.read ?? []).contains($0) } }
             for index in turn.steps.indices { turn.steps[index].isRunning = false }
             AskDrop.takeSuggestions(&turn)
             self.takeSampleQuestions(&turn)
@@ -1057,6 +1061,10 @@ public final class AskConversationModel {
 
     // MARK: proposals
 
+    /// A proposal's name in the conversation: the call that made it, in its turn. (The calls of every turn are
+    /// numbered from one: by the call alone the button under a later turn ran the statement of an earlier one.)
+    static func proposalID(_ callID: String, in turn: UUID) -> String { "\(turn.uuidString.prefix(8))-\(callID)" }
+
     private func updateProposal(_ proposalID: String, _ change: (inout AskProposal) -> Void) {
         for turn in turns {
             guard turn.proposals.contains(where: { $0.id == proposalID }) else { continue }
@@ -1141,6 +1149,7 @@ public final class AskConversationModel {
     /// marked so; its rows were never kept.
     public func restore(_ state: PersistedConversation) {
         id = state.id
+        var proposals: Set<String> = []
         turns = state.turns.map { turn in
             var turn = turn
             if turn.state == .running {
@@ -1148,7 +1157,11 @@ public final class AskConversationModel {
                 for index in turn.steps.indices { turn.steps[index].isRunning = false }
             }
             for index in turn.blocks.indices {
-                if case .proposal(var proposal) = turn.blocks[index], proposal.state == .running { proposal.state = .pending; turn.blocks[index] = .proposal(proposal) }
+                guard case .proposal(var proposal) = turn.blocks[index] else { continue }
+                if proposal.state == .running { proposal.state = .pending }
+                // (Kept before proposals were named by their turn: two turns could hold one of the same name.)
+                if !proposals.insert(proposal.id).inserted { proposal.id = Self.proposalID(proposal.id, in: turn.id); proposals.insert(proposal.id) }
+                turn.blocks[index] = .proposal(proposal)
             }
             return turn
         }

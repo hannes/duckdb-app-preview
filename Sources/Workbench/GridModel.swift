@@ -237,7 +237,13 @@ public enum ResultExport {
     }
     static func markdownField(_ value: String?) -> String {
         guard let value else { return "NULL" }
-        return String(value.map { $0.isNewline ? " " : $0 }).replacingOccurrences(of: "|", with: "\\|")
+        // A bar is escaped; backslashes right before it are doubled, or the last of them would escape the escape.
+        var out = "", backslashes = 0
+        for character in value {
+            if character == "|" { out += String(repeating: "\\", count: backslashes) + "\\|" } else { out.append(character.isNewline ? " " : character) }
+            backslashes = character == "\\" ? backslashes + 1 : 0
+        }
+        return out
     }
 
     /// A cell as a literal: numbers and booleans bare, NULL as NULL, everything else as a
@@ -393,7 +399,12 @@ public enum SQLText {
     static let commonKeywords: Set<String> = ["all", "and", "any", "as", "asc", "between", "by", "case", "cast", "check", "column", "create", "cross", "default",
                                               "desc", "distinct", "else", "end", "except", "false", "from", "full", "group", "having", "in", "inner", "into", "is",
                                               "join", "left", "like", "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary", "right", "select",
-                                              "table", "then", "to", "true", "union", "unique", "using", "values", "when", "where", "window", "with"]
+                                              "table", "then", "to", "true", "union", "unique", "using", "values", "when", "where", "window", "with",
+                                              // The rest of what DuckDB reserves (`duckdb_keywords()`): none of it is a name without quotes.
+                                              "analyse", "analyze", "array", "asymmetric", "both", "collate", "constraint", "deferrable", "describe", "do", "fetch",
+                                              "for", "foreign", "initially", "intersect", "lambda", "lateral", "leading", "only", "pivot", "pivot_longer",
+                                              "pivot_wider", "placing", "qualify", "references", "returning", "show", "some", "summarize", "symmetric", "trailing",
+                                              "unpivot", "variadic"]
 
     /// A table as a statement in this instance names it: the database is left out for the main
     /// one, the schema too when it is `main`.

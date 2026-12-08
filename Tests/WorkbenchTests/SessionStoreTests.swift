@@ -144,8 +144,15 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         // Both gone wrong: nothing to restore, said once, and the app goes on.
         try Data("{".utf8).write(to: file(SessionStore.fileName))
         try Data().write(to: file(SessionStore.backupName))
-        let third = store().load()
+        let unread = store()
+        let third = unread.load()
         #expect(third.snapshot == nil && third.notice == .damaged(recovered: false) && third.message != nil)
+        // What could not be read is not written over by the first thing this run saves: it is kept beside, and the message says where.
+        unread.update(.now) { $0.workspaces["b"] = PersistedTabs(tabs: [PersistedTab(number: 1, text: "new")], selected: 0, nextNumber: 2) }
+        let kept = try FileManager.default.contentsOfDirectory(atPath: file(SessionStore.fileName).deletingLastPathComponent().path).filter { $0.hasPrefix("session.damaged-") }
+        #expect(kept.count == 2 && kept.contains { (try? Data(contentsOf: file($0))) == Data("{".utf8) }, "\(kept)")
+        #expect(kept.contains { third.message?.contains($0) == true }, "\(third.message ?? "")")
+        for name in kept { try FileManager.default.removeItem(at: file(name)) }
         // A temporary file that a crash left is not mistaken for the state.
         try Data("garbage".utf8).write(to: file(SessionStore.fileName + ".writing"))
         try FileManager.default.removeItem(at: file(SessionStore.fileName))

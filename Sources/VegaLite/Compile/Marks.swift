@@ -155,7 +155,7 @@ struct MarkBuilder {
 
     func text(_ r: ResolvedChannel, _ v: DataValue?) -> String {
         guard let v, !v.isNull else { return "null" }
-        if r.type == .temporal || r.hasTimeUnit, let t = v.number {
+        if r.type == .temporal || r.hasTimeUnit, let t = v.number, t.isFinite {
             let spec = r.def.timeUnit.map { VegaTime.specifier($0.parts, ["year-month": "%b %Y ", "year-month-date": "%b %d, %Y "]) } ?? "%b %d, %Y"
             return D3TimeFormat(date).string(t, spec)
         }

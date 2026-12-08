@@ -246,6 +246,58 @@ private func write(_ text: String, _ url: URL) throws {
         await window.close()
     }
 
+    @Test func twoWindowsInMemoryEachHaveTheirOwnViews() async throws {
+        let scratch = try QAScratch()
+        let one = try await scratch.window(), two = try await scratch.window()
+        let first = scratch.file("a/ducks.csv"), second = scratch.file("b/geese.csv")
+        try write("id\n1\n", first)
+        try write("id\n2\n3\n", second)
+        let made = await AskFileViews.make(for: [first.path], in: try #require(one.instance))
+        #expect(made.database == "files" && made.made == ["ducks"])
+        // The other window has no database of views yet, and gets one of its own, with its file only.
+        #expect(try await #require(two.instance).catalog.snapshot().databases.map(\.name) == ["memory"])
+        let other = await AskFileViews.make(for: [second.path], in: try #require(two.instance))
+        #expect(other.database == "files" && other.made == ["geese"])
+        #expect(try await views(one) == ["ducks"])
+        #expect(try await views(two) == ["geese"])
+        #expect(await rows(try #require(two.selectedTab?.session), "SELECT count(*) FROM files.ducks").first?.first?.hasPrefix("error") == true)
+        await one.close()
+        await two.close()
+    }
+
+    @Test func pathsWithEveryKindOfCharacterAreReadAsTheyAre() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let instance = try #require(window.instance)
+        let names = ["it's.csv", "a[1].csv", "what?.csv", "star*.csv", "brace{1,2}.csv", "ünï côdé 鴨.csv", "semi;colon -- dash.csv", "quote\"double.csv", "percent%20.csv",
+                     String(repeating: "long", count: 50) + ".csv", "2024.csv", "select.csv", ".hidden.csv", "tab\there.csv"]
+        var files: [String] = []
+        for (index, name) in names.enumerated() {
+            let file = scratch.file("odd d'ir [x]/\(name)")
+            try write("n\n\(index)\n", file)
+            files.append(file.path)
+        }
+        // A decoy that a pattern would also match: nothing of a path is a pattern.
+        try write("n\n99\n", scratch.file("odd d'ir [x]/a1.csv"))
+        try write("n\n98\n", scratch.file("odd d'ir [x]/starry.csv"))
+        try write("n\n97\n", scratch.file("odd d'ir [x]/whatX.csv"))
+        // (Not among them: a backslash in a path that also has one of [ * ?. DuckDB's patterns have no way to say that
+        // backslash, and the file gets no view. Alone, a backslash is read as it is.)
+        let outcome = await AskFileViews.make(for: files, in: instance)
+        #expect(outcome.failed.isEmpty && outcome.made.count == names.count, "\(outcome)")
+        let plain = scratch.file("plain/back\\slash.csv")
+        try write("n\n5\n", plain)
+        #expect(await AskFileViews.make(for: [plain.path], in: instance).made == ["back_slash"])
+        let session = try #require(window.selectedTab?.session)
+        for (index, name) in outcome.made.enumerated() where index < names.count {
+            #expect(await rows(session, "SELECT n FROM files.\"\(name.replacingOccurrences(of: "\"", with: "\"\""))\"") == [["\(index)"]], "\(names[index]) as \(name)")
+        }
+        // Again: every file finds its view.
+        let again = await AskFileViews.make(for: files, in: instance)
+        #expect(again.made.isEmpty && again.kept == outcome.made && again.failed.isEmpty, "\(again)")
+        await window.close()
+    }
+
     /// The model is told the views' names and writes them itself; no statement is rewritten for showing.
     @Test func theModelIsToldTheViewsAndReadsThemByName() async throws {
         let scratch = try QAScratch()
@@ -525,5 +577,201 @@ private func write(_ text: String, _ url: URL) throws {
             }
             await instance.close()
         }
+    }
+}
+
+/// A file the model finds by itself is a view once a statement of the model's has read it (the statement's profile
+/// says which files it read): told under that statement's result, and among the tables from the next question on.
+@Suite(.serialized) @MainActor struct AFileAStatementReadIsAView {
+    private func pond(_ scratch: QAScratch) throws -> URL {
+        let folder = scratch.file("pond data")
+        try write("id,name,pond\n1,Dewey,3\n2,Louie,4\n3,Huey,3\n", folder.appendingPathComponent("ducks.csv"))
+        try write("pond;name\n3;North\n4;South\n", folder.appendingPathComponent("ponds.csv"))
+        for month in 1...7 { try write("day,seen\n2026-0\(month)-01,\(month)0\n", folder.appendingPathComponent("counts-2026-0\(month).csv")) }
+        return folder
+    }
+
+    private func views(_ window: DatabaseWindowModel) async throws -> [String] {
+        let catalog = try await #require(window.instance).catalog.snapshot()
+        return catalog.databases.first { $0.name == "files" }?.schemas.flatMap(\.tables).map(\.name).sorted() ?? []
+    }
+
+    /// One question whose answer the "model" comes to by these statements: what it was shown under each.
+    private func turn(_ ask: AskConversationModel, _ question: String, _ statements: [String]) async throws -> [String] {
+        let assistant = try #require(ask.assistant as? MockAssistant)
+        assistant.setFallback(MockScript(statements.map { .call(ToolName.runQuery, ["sql": $0]) } + [.say("Done.")]))
+        let id = try #require(ask.ask(question))
+        await ask.waitUntilIdle()
+        let turn = try #require(ask.turns.first { $0.id == id })
+        #expect(turn.state == .finished)
+        return turn.steps.filter { $0.sql != nil }.map { $0.seen ?? $0.outcome ?? "" }
+    }
+
+    @Test func aFileReadByItsPathIsAViewFromThereOnAndNothingSaidBeforeChanges() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let ducks = try pond(scratch).appendingPathComponent("ducks.csv")
+        let ask = conversation(window)
+        let assistant = try #require(ask.assistant as? MockAssistant)
+        var refreshed = 0
+        let before = ask.onCatalogMayHaveChanged
+        ask.onCatalogMayHaveChanged = { refreshed += 1; before?() }
+        let note = "\nNote: \(ducks.path) is now the view files.ducks."
+        let seen = try await turn(ask, "how many ducks are there?", ["SELECT count(*) AS n FROM '\(ducks.path)'", "SELECT count(*) AS n FROM '\(ducks.path)'", "SELECT count(*) AS n FROM files.ducks"])
+        // Under the statement that read it first, one line; not again, and not under a statement that reads the view.
+        #expect(seen == ["Result r1: 1 row.\nn (BIGINT)\n3" + note, "Result r2: 1 row.\nn (BIGINT)\n3", "Result r3: 1 row.\nn (BIGINT)\n3"], "\(seen)")
+        #expect(try await views(window) == ["ducks"] && refreshed > 0)
+        #expect(await rows(try #require(window.selectedTab?.session), "SELECT name FROM files.ducks ORDER BY id LIMIT 1") == [["Dewey"]])
+        // What the model was told when the turn began is what it was: no view, no file.
+        let first = try #require(assistant.requests.first)
+        #expect(first.question == "how many ducks are there?" && !first.context.contains("view") && !first.context.contains("ducks"), "\(first.context)")
+        #expect(ask.turns.first?.read == [ducks.path] && ask.ownFiles == [ducks.path])
+        // The next question: the view is among the tables, as a dropped file's is; reading the file again makes and says nothing.
+        let again = try await turn(ask, "and their names?", ["SELECT name FROM '\(ducks.path)' ORDER BY id LIMIT 1"])
+        let next = try #require(assistant.requests.last)
+        #expect(next.context.contains("files.ducks (view) -- \(ducks.path)\n  id BIGINT"), "\(next.context)")
+        #expect(again == ["Result r4: 1 row.\nname (VARCHAR)\nDewey"] && ask.turns.last?.read == nil, "\(again)")
+        #expect(try await views(window) == ["ducks"])
+        // The conversation as it is kept has the file, and the views of what it has are made again from that.
+        let kept = try JSONDecoder().decode(AskTurn.self, from: JSONEncoder().encode(try #require(ask.turns.first)))
+        #expect(kept.read == [ducks.path])
+        await window.close()
+    }
+
+    @Test func aPatternIsOneViewAndAListAViewForEachFile() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = try pond(scratch), p = folder.path
+        let ask = conversation(window)
+        let seen = try await turn(ask, "how many were seen?", ["SELECT sum(seen) AS seen FROM '\(p)/counts-*.csv'", "SELECT max(seen) AS most FROM read_csv(['\(p)/counts-2026-01.csv', '\(p)/counts-2026-02.csv'])",
+                                                                // (Two files of different columns read as one: neither is that as a view.)
+                                                                "SELECT count(*) AS n FROM read_csv(['\(p)/ducks.csv', '\(p)/counts-2026-03.csv'], union_by_name = true) WHERE id IS NOT NULL OR seen IS NOT NULL"])
+        #expect(seen[0] == "Result r1: 1 row.\nseen (HUGEINT)\n280\nNote: \(p)/counts-*.csv is now the view files.counts.", "\(seen[0])")
+        #expect(seen[1].hasSuffix("\nNote: \(p)/counts-2026-01.csv is now the view files.counts_2026_01.\nNote: \(p)/counts-2026-02.csv is now the view files.counts_2026_02."), "\(seen[1])")
+        #expect(seen.count == 3 && seen[2].hasPrefix("Result r3") && !seen[2].contains("Note: "), "\(seen)")
+        #expect(try await views(window) == ["counts", "counts_2026_01", "counts_2026_02"])
+        #expect(await rows(try #require(window.selectedTab?.session), "SELECT sum(seen) FROM files.counts") == [["280"]])
+        #expect(ask.turns.first?.read == ["\(p)/counts-*.csv", "\(p)/counts-2026-01.csv", "\(p)/counts-2026-02.csv"])
+        // A pattern that is kept with the conversation is a view to make like a file (a conversation that comes back).
+        let plans = AskFileViews.plans(for: ["\(p)/counts-*.csv", "\(p)/ducks.csv"])
+        #expect(plans.map(\.name) == ["counts", "ducks"] && plans.first?.source == "\(p)/counts-*.csv" && plans.first?.from == "'\(p)/counts-*.csv'")
+        let catalog = try await #require(window.instance).catalog.snapshot()
+        #expect(AskFileViews.names(in: AskFileViews.only(["\(p)/counts-*.csv"], in: catalog)) == ["\(p)/counts-*.csv": "files.counts"])
+        await window.close()
+    }
+
+    /// A read with options: the view is the plain read, so it is made only when the columns the statement took from
+    /// the file are the plain read's too.
+    @Test func aFileReadWithOptionsIsAViewOnlyWhenThePlainReadHasTheColumnsThatWereRead() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = try pond(scratch), p = folder.path
+        let ask = conversation(window)
+        // The columns are given other names, the first line is taken for a row, nothing is taken by name: no view.
+        let none = try await turn(ask, "which ponds?", ["SELECT * FROM read_csv('\(p)/ponds.csv', delim = ';', header = false)",
+                                                         "SELECT a, b FROM read_csv('\(p)/ponds.csv', delim = ';', skip = 1, names = ['a', 'b'])",
+                                                         "SELECT count(*) AS n FROM read_csv('\(p)/ponds.csv', delim = ';')"])
+        #expect(none.allSatisfy { $0.hasPrefix("Result ") && !$0.contains("Note: ") } && none.count == 3, "\(none)")
+        #expect(try await views(window).isEmpty && ask.ownFiles.isEmpty)
+        // The same columns as the plain read gives: a view.
+        let made = try await turn(ask, "and their names?", ["SELECT pond, name FROM read_csv('\(p)/ponds.csv', delim = ';', header = true) ORDER BY pond"])
+        #expect(made == ["Result r4: 2 rows.\npond (BIGINT) | name (VARCHAR)\n3 | North\n4 | South\nNote: \(p)/ponds.csv is now the view files.ponds."], "\(made)")
+        #expect(await rows(try #require(window.selectedTab?.session), "SELECT pond, name FROM files.ponds ORDER BY pond") == [["3", "North"], ["4", "South"]])
+        await window.close()
+    }
+
+    @Test func whatReadsNoFileOrDoesNotSayWhichMakesNoView() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = try pond(scratch), p = folder.path
+        let editor = try #require(window.selectedTab?.session)
+        _ = await rows(editor, "ATTACH '\(scratch.file("other.duckdb").path)' AS other")
+        _ = await rows(editor, "CREATE TABLE other.t AS SELECT 1 AS x")
+        _ = await rows(editor, "COPY (SELECT range AS i, range % 2 AS k FROM range(10)) TO '\(p)/hive' (FORMAT parquet, PARTITION_BY (k))")
+        let ask = conversation(window)
+        let seven = (1...7).map { "'\(p)/counts-2026-0\($0).csv'" }.joined(separator: ", ")
+        let seen = try await turn(ask, "look around", [
+            "SELECT count(*) AS n FROM other.t",                                  // a table of a database that is attached
+            "SELECT count(*) AS n FROM glob('\(p)/*.csv')",                        // a listing: names, no file is read
+            "DESCRIBE FROM '\(p)/ducks.csv'",                                     // the columns: no scan in the profile
+            "SELECT nope FROM '\(p)/ducks.csv'",                                  // a statement that failed
+            "SELECT count(*) AS n FROM read_csv([\(seven)])",                     // a list the profile cuts short
+            "SELECT sum(i) AS s FROM read_parquet('\(p)/hive/**/*.parquet', hive_partitioning = true) WHERE k = 1",   // folders passed over: not all of the pattern
+            "SELECT count(*) AS n FROM '\(p)/counts-2026-0[1-3].csv'",            // a pattern that is more than *
+        ])
+        #expect(seen.count == 7 && seen.allSatisfy { !$0.contains("Note: ") && !$0.contains("view") }, "\(seen)")
+        #expect(try await views(window).isEmpty && ask.ownFiles.isEmpty && ask.turns.first?.read == nil)
+        // An address on the network, as a scan would name it: no file of this machine, nothing is made of it.
+        func scan(_ names: String, files: String = "1") -> OperatorProfile {
+            OperatorProfile(name: "PROJECTION", seconds: 0, rows: 1, children: [OperatorProfile(name: "READ_CSV_AUTO", seconds: 0, rows: 1, details: ["Function": "READ_CSV_AUTO", "'Filename(s)'": names, "Total Files Read": files, "Projections": "id\nname"])])
+        }
+        for names in ["https://example.org/data/ducks.csv", "s3://pond/ducks.csv", "s3://pond/*.csv", "\(p)/ducks.csv, https://example.org/ducks.csv", "\(p)/ducks.csv, ...", "\(p)", "\(p)/geese.csv", "ducks.csv"] {
+            #expect(AskFileViews.reads(in: scan(names, files: names.contains(", ") ? "2" : "1")).isEmpty, "\(names)")
+        }
+        let read = AskFileViews.reads(in: scan("\(p)/ducks.csv"))
+        #expect(read.map(\.plan.source) == ["\(p)/ducks.csv"] && read.first?.columns == ["id", "name"] && read.first?.isPlain == true)
+        #expect(AskFileViews.reads(in: scan("~/ducks.csv"), home: p).map(\.plan.source) == ["\(p)/ducks.csv"])
+        #expect(AskFileViews.reads(in: scan("\(p)/counts-*.csv, ...", files: "7")).map(\.plan.source) == ["\(p)/counts-*.csv"])
+        await window.close()
+    }
+
+    @Test func aFileThatHasItsViewOrIsInAFolderOfTheConversationGetsNoSecondOne() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = try pond(scratch), p = folder.path
+        let odd = scratch.file("it's [1] duck*.csv")
+        try write("id\n1\n2\n", odd)
+        let ask = conversation(window)
+        ask.investigate([folder, odd])
+        await ask.waitUntilIdle()
+        let dropped = try await views(window)
+        #expect(dropped == ["counts", "ducks", "it_s_1_duck", "ponds"])
+        // Through the views (a file's, a series', one whose path has what DuckDB reads as a pattern), and by the path of a file in the folder.
+        let seen = try await turn(ask, "count them", ["SELECT count(*) AS n FROM files.ducks", "SELECT sum(seen) AS s FROM files.counts", "SELECT count(*) AS n FROM files.it_s_1_duck",
+                                                      "SELECT count(*) AS n FROM '\(p)/counts-2026-01.csv'", "SELECT count(*) AS n FROM '\(p)/ducks.csv'"])
+        #expect(seen.count == 5 && seen.allSatisfy { $0.hasPrefix("Result ") && !$0.contains("Note: ") }, "\(seen)")
+        #expect(try await views(window) == dropped && ask.turns.last?.read == nil)
+        await window.close()
+    }
+
+    @Test func noMoreViewsAreMadeOnceThereAreForty() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = scratch.file("many")
+        let letters = Array("abcdefghijklmnopqrstuvwxyz").map(String.init)
+        let names = letters.flatMap { first in ["x", "y"].map { first + $0 } }.prefix(AskFileViews.mostViews)
+        for name in names { try write("id\n1\n", folder.appendingPathComponent(name + ".csv")) }
+        let extra = scratch.file("extra.csv")
+        try write("id\n1\n2\n", extra)
+        let ask = conversation(window)
+        ask.investigate([folder])
+        await ask.waitUntilIdle()
+        #expect(try await views(window).count == AskFileViews.mostViews)
+        let seen = try await turn(ask, "and the other?", ["SELECT count(*) AS n FROM '\(extra.path)'"])
+        #expect(seen == ["Result r1: 1 row.\nn (BIGINT)\n2"] || seen.first?.hasSuffix("\n2") == true && seen.first?.contains("Note: ") == false, "\(seen)")
+        #expect(try await views(window).count == AskFileViews.mostViews && !ask.ownFiles.contains(extra.path))
+        await window.close()
+    }
+
+    @Test func anotherConversationIsNotToldOfItUntilItReadsTheFileItself() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let ducks = try pond(scratch).appendingPathComponent("ducks.csv")
+        let first = conversation(window)
+        _ = try await turn(first, "how many ducks?", ["SELECT count(*) AS n FROM '\(ducks.path)'"])
+        let second = window.newConversation()
+        let two = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.say("Looked.")]))
+        second.assistant = two
+        second.knowledge = InMemoryKnowledgeSource()
+        second.usesToolSession = true
+        second.model = { MockModelLibrary.catalogue[1] }
+        let looked = try await turn(second, "what is there?", ["SELECT count(*) AS n FROM '\(ducks.path)'"])
+        // Not among its tables when it began; once it has read the file, the view that is there is its own too.
+        #expect(try #require(two.requests.first).context.contains("view") == false)
+        #expect(looked == ["Result r1: 1 row.\nn (BIGINT)\n3\nNote: \(ducks.path) is now the view files.ducks."], "\(looked)")
+        #expect(try await views(window) == ["ducks"] && second.ownFiles == [ducks.path])
+        _ = try await turn(second, "and now?", [])
+        #expect(try #require(two.requests.last).context.contains("files.ducks (view) -- \(ducks.path)"))
+        await window.close()
     }
 }

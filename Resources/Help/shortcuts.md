@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-The first tables are made by the app from its own menus, so they are the keys of this version. Every command in them is in the menu bar; the Help menu's search field finds a command by its name.
+The first tables are made by the app from its own menus, so they are the keys of this version. Nearly every command in them is in the menu bar; the Help menu's search field finds a command by its name. ⌘S, which saves a scratch database, is a key only.
 
 Some commands change their name with the window in front: with a conversation in front, {{key:File > New Tab}} is {{ui:New Conversation}}, and in the SQL editor it is {{ui:New Query Tab}}.
 
@@ -13,11 +13,11 @@ Some commands change their name with the window in front: with a conversation in
 | ⌃Space | Open or close the completion list |
 | ↑ ↓ | Move in the completion list |
 | Tab or Return | Take the chosen completion |
-| Esc | Close the completion list |
+| Esc | Close the completion list, a card with documentation, or the find bar; with none of them open, open the completion list |
 | ⌘/ | Make the line a comment, or the comment a line again |
 | ⌥⌘↓ ⌥⌘↑ | Go to the next or the previous statement |
 | Tab ⇧Tab | Move the selected lines in or out |
-| F5 | Run, like {{key:Query > Run}} |
+| F5 | Open or close the completion list, like ⌃Space |
 
 ## In a result {#results}
 

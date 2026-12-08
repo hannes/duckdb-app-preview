@@ -14,7 +14,7 @@ final class QAScratch {
     init() throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-qa-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("home"), withIntermediateDirectories: true)
-        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results")))
+        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), threads: TestTiming.threads))
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
     var options: InstanceOptions {

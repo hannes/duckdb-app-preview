@@ -142,6 +142,8 @@ public struct AskTurn: Codable, Equatable, Sendable, Identifiable {
     public var logShown: Bool?
     /// What was dropped on the window to begin this turn (paths); the turn's `question` is its name then.
     public var dropped: [String]?
+    /// The files (paths, or patterns of files) that statements of this turn read and that became views by it.
+    public var read: [String]?
     /// What the model was asked when that is not `question` (a turn that began with a drop).
     public var instruction: String?
     /// Questions to go on with, offered under the answer; a click asks one.

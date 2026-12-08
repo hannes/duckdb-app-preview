@@ -5,10 +5,7 @@ import Testing
 
 /// Preferences of their own, gone after the test.
 private final class ScratchDefaults {
-    let name = "org.duckdb.DuckDB.tests.\(UUID().uuidString)"
-    let store: UserDefaults
-    init() { store = UserDefaults(suiteName: name)! }
-    deinit { store.removePersistentDomain(forName: name) }
+    let store: UserDefaults = MemoryDefaults()
 }
 
 @Suite struct TheSettings {

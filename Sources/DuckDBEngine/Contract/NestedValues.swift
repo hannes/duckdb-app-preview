@@ -48,6 +48,21 @@ public indirect enum NestedValue: Sendable, Equatable {
     /// its bound on elements: ask for the cell on its own (`ResultHandle.cell(row:column:)`).
     case truncated
 
+    /// Whether the value is not all there when it was read with these bounds: something was left out
+    /// (`isTruncated`), or a text in it is longer than the bound on texts, which is how a text that was cut
+    /// looks (its beginning and "…"; one that fits is never longer).
+    public func isCut(at bounds: NestedBounds) -> Bool {
+        switch self {
+        case .null: return false
+        case .scalar(let text, _): return text.utf16.count > bounds.textLength
+        case .truncated: return true
+        case .list(let elements, let count): return elements.count < count || elements.contains { $0.isCut(at: bounds) }
+        case .structure(let fields): return fields.contains { $0.value.isCut(at: bounds) }
+        case .map(let entries, let count): return entries.count < count || entries.contains { $0.key.isCut(at: bounds) || $0.value.isCut(at: bounds) }
+        case .union(_, let value): return value.isCut(at: bounds)
+        }
+    }
+
     /// Whether anything of the value was left out at a bound.
     public var isTruncated: Bool {
         switch self {

@@ -173,8 +173,21 @@ public enum ShellPath {
         guard let end = find(blockEnd, from: begin + blockBegin.utf8.count) else { return .damaged }
         var after = end + blockEnd.utf8.count
         if after + 1 < bytes.count, bytes[after] == carriageReturn, bytes[after + 1] == lineFeed { after += 1 }
-        if after < bytes.count, bytes[after] == lineFeed { after += 1 }
+        // The app's block is three lines: the opening one, the one line the app writes, the closing marker and
+        // nothing else on its line. Whatever else stands between the markers is the person's (a line added, the
+        // line rewritten, a closing marker that is words in a later comment): not the app's to replace.
+        guard after == bytes.count || bytes[after] == lineFeed, end > begin, bytes[end - 1] == lineFeed else { return .damaged }
+        let lines = bytes[begin..<(end - 1)].split(separator: lineFeed, omittingEmptySubsequences: false).map { line in
+            String(decoding: line.last == carriageReturn ? line.dropLast() : line, as: UTF8.self)
+        }
+        guard lines.count == 2, isPathLine(lines[1]) else { return .damaged }
+        if after < bytes.count { after += 1 }
         return .at(begin..<after)
+    }
+
+    /// A line as `pathLine` writes it, for whatever directory.
+    private static func isPathLine(_ line: String) -> Bool {
+        (line.hasPrefix("export PATH='") && line.hasSuffix("':\"$PATH\"")) || (line.hasPrefix("fish_add_path --global --prepend '") && line.hasSuffix("'") && line.count > 35)
     }
 
     /// Whether the startup file with this content has the app's block, and whether it is

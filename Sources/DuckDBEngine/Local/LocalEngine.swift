@@ -46,8 +46,16 @@ public final class LocalEngine: Engine, @unchecked Sendable {
         public var scratchDirectory: URL?
         var scratchRoot: URL { scratchDirectory ?? resultStoreDirectory.deletingLastPathComponent().appendingPathComponent("scratch", isDirectory: true) }
 
+        /// How many threads each database of an instance works with. `nil`: DuckDB's own number, one per core.
+        /// (An instance is two databases; a process that opens hundreds of instances at once, as a test run
+        /// does, would otherwise start thousands of threads.)
+        public var threads: Int?
+        /// (Both kinds: the ones that run queries, and the ones that read files, of which DuckDB starts four per core.)
+        var threadSettings: [(String, String)] { threads.map { [("threads", "\(max(1, $0))"), ("async_threads", "\(max(1, $0))")] } ?? [] }
+
         public init(resultStoreDirectory: URL, inMemoryRowLimit: Int = 100_000, temporaryDirectory: URL? = nil, minimumFreeDiskSpace: Int = 2 << 30,
-                    scratchDirectory: URL? = nil) {
+                    scratchDirectory: URL? = nil, threads: Int? = nil) {
+            self.threads = threads
             self.scratchDirectory = scratchDirectory
             self.resultStoreDirectory = resultStoreDirectory
             self.inMemoryRowLimit = inMemoryRowLimit
@@ -273,6 +281,8 @@ final class LocalInstance: Instance, @unchecked Sendable {
     var restoreWorker: Worker?
     var defaultSettingsCache: (extensions: [String], values: [String: String])?
     private var sessions: [WeakSession] = []
+    /// The sessions that are closing their connections, each behind whatever it was doing: `close` waits for them.
+    let sessionsClosing = DispatchGroup()
     private struct WeakSession { weak var session: LocalSession? }
     private var closed = false
 
@@ -347,6 +357,7 @@ final class LocalInstance: Instance, @unchecked Sendable {
         if options.keepTransactionOnSyntaxErrors {
             settings.append(("default_transaction_invalidation_policy", "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"))
         }
+        settings += configuration.threadSettings
         for (name, value) in options.settings.sorted(by: { $0.key < $1.key }) { settings.append((name, value)) }
         do {
             database = try NativeDatabase(path: path, settings: settings)
@@ -365,7 +376,7 @@ final class LocalInstance: Instance, @unchecked Sendable {
             storeDatabase = try NativeDatabase(path: nil, settings: [
                 ("temp_directory", storeTemporaryDirectory.path), ("max_temp_directory_size", "\(max(1, limit! >> 20))MiB"), ("memory_limit", "\(storeMemory >> 20)MiB"),
                 ("autoinstall_known_extensions", "false"), ("autoload_known_extensions", "false"),
-            ])
+            ] + configuration.threadSettings)
         } catch let error as NativeOpenError {
             database.close()
             throw EngineError.failed(error.message)
@@ -675,7 +686,11 @@ final class LocalInstance: Instance, @unchecked Sendable {
         _ = try? await janitor.perform { _ in }
         let workers = [meta, storeMeta, reader, analysis, janitor, sorter] + lock.withLock { extraWorkers }
         for worker in [reader, analysis, sorter] + lock.withLock({ extraWorkers }) { worker.connection.interrupt() }
-        // After whatever the queues were doing.
+        // After whatever the queues were doing; the sessions' too (a statement that is slow to take the interrupt): the
+        // database is closed, its file whole and free, when its last connection is, and not before.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionsClosing.notify(queue: .global(qos: .userInitiated)) { continuation.resume() }
+        }
         for worker in workers { _ = try? await worker.perform { $0.close() } }
         database.close()
         storeDatabase.close()

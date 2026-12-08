@@ -66,13 +66,29 @@ public enum AskSQL {
 
     /// The text with the values of credential options masked: `SECRET 'abc'` becomes
     /// `SECRET '•••'`. Applied to everything of a conversation that is kept or copied.
+    /// A credential's name may have something before it (`s3_secret_access_key`, `http_proxy_password`), its value
+    /// may be written with dollars or with escapes, and it may stand inside a location or a connection string
+    /// (`postgres://name:password@host`, `password=…`, `?token=…`).
     public static func scrubbed(_ text: String) -> String {
-        let pattern = "(?i)\\b(" + secretOptions.joined(separator: "|") + ")(\\s*(?:=|:)?\\s*)'(?:[^']|'')*'"
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return text }
-        return expression.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "$1$2'•••'")
+        let words = (secretOptions + ["passwd", "encryption_key", "credential"]).joined(separator: "|")
+        let rules: [(String, String)] = [
+            ("(?i)(?<![\\w'])([a-z0-9_]*(?:\(words))s?)(\\s*(?:=|:|\\bTO\\b)?\\s*)(?:E'(?:[^'\\\\]|''|\\\\[\\s\\S])*'|'(?:[^']|'')*'|\\$([a-z_]*)\\$[\\s\\S]*?\\$\\3\\$)", "$1$2'•••'"),
+            ("(://[^/\\s:@']*:)[^@/\\s']+(@)", "$1•••$2"),
+            ("(?i)(?<![a-z0-9])((?:[a-z0-9_]*(?:secret|token|password|passwd|access_key|accesskey|account_key|accountkey|api_key|apikey|signature|credential))=)[^\\s'&;•]+", "$1•••"),
+        ]
+        var text = text
+        for (pattern, template) in rules {
+            guard let expression = try? NSRegularExpression(pattern: pattern) else { continue }
+            text = expression.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: template)
+        }
+        return text
     }
 
-    public static func namesSecret(_ sql: String) -> Bool { scrubbed(sql) != sql || sql.range(of: "create\\s+(or\\s+replace\\s+)?(persistent\\s+|temporary\\s+)?secret", options: [.regularExpression, .caseInsensitive]) != nil }
+    public static func namesSecret(_ sql: String) -> Bool {
+        // (Between the words: spaces, or a comment.)
+        let gap = "(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\n]*(?:\\n|$))+"
+        return scrubbed(sql) != sql || sql.range(of: "create\(gap)(or\(gap)replace\(gap))?((persistent|temporary)\(gap))?secret", options: [.regularExpression, .caseInsensitive]) != nil
+    }
 }
 
 /// The preview's policy as the model's tools use it: the window's own, with more time (a
@@ -368,6 +384,35 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
     /// window's database, the model is told these files' only. `nil`: all of them (no conversation).
     public var viewFiles: [String]? { get { lock.withLock { files } } set { lock.withLock { files = newValue } } }
     private var files: [String]?
+    /// What this turn's statements read and the app made views of, or took the views there are of (paths, patterns):
+    /// the conversation keeps them as its own.
+    public var readSources: [String] { lock.withLock { read } }
+    private var read: [String] = []
+    /// Views were made: the window's list of tables is not what it was.
+    public var onViewsMade: (@Sendable () -> Void)?
+
+    /// A statement that worked has read files: those that are not views to this conversation yet become views
+    /// (`AskFileViews.reads`, from the statement's profile), and the model is told under the result, once for each.
+    /// A file in a folder the conversation has is left as the folder's views have it.
+    func viewWords(after handle: ResultHandle) async -> String {
+        // (Without a conversation whose files they would be, nothing is made.)
+        guard let instance, let own = viewFiles, let operators = handle.profile?.operators else { return "" }
+        let found = AskFileViews.reads(in: operators, home: homeDirectory)
+        guard !found.isEmpty else { return "" }
+        let known = AskFileViews.names(in: await snapshot())
+        let reads = found.filter { read in known[read.plan.source] == nil && !own.contains { read.plan.source.hasPrefix($0 + "/") } }
+        guard !reads.isEmpty else { return "" }
+        let before = (try? await instance.catalog.snapshot()).map { AskFileViews.names(in: $0) } ?? [:]
+        let given = await AskFileViews.take(reads, in: instance)
+        guard !given.isEmpty else { return "" }
+        lock.withLock {
+            read += given.map(\.source)
+            files? += given.map(\.source)
+        }
+        if given.contains(where: { before[$0.source] == nil }) { onViewsMade?() }
+        return given.map { "\nNote: " + Self.viewNote(AskFileFacts.fromHome($0.source, home: homeDirectory), $0.name) }.joined()
+    }
+    static func viewNote(_ source: String, _ view: String) -> String { "\(source) is now the view \(view)." }
     /// The question this turn is about, as the person wrote it (for `AskLargeCount`). `nil`: not known.
     public var question: String?
     private let lock = NSLock()
@@ -862,7 +907,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
             }
             // A pattern over files with different columns: their rows came as one table (AskTables.swift).
             let mixed = await mixedWords(for: sql)
-            return ToolResult(text: "Result \(id): \(count).\n" + text + (hint.map { "\n" + $0 } ?? "") + lookNote + mixed, resultID: id)
+            // The files it read that are no views yet are views from here on.
+            let views = await viewWords(after: handle)
+            return ToolResult(text: "Result \(id): \(count).\n" + text + (hint.map { "\n" + $0 } ?? "") + lookNote + mixed + views, resultID: id)
         case .failed(let error):
             if error.isReadOnlyRefusal {
                 // A function DuckDB does not have changes nothing: the model is told that there is none, and which there are.

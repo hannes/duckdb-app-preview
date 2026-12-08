@@ -171,7 +171,43 @@ public struct PreviewPolicy: Sendable, Equatable {
         guard let quote = text.first, quote == "'" || quote == "\"" else { return nil }
         text = text.dropFirst()
         if text.last == quote { text = text.dropLast() }
-        return String(text)
+        // In E'text' a backslash writes a character another way (\x68, \150 and \u0068 are all "h"): what DuckDB reads is
+        // the text without them, and a location must be judged by that.
+        return letters.lowercased() == "e" ? unescaped(text) : String(text)
+    }
+
+    /// The text of an E'...' string as DuckDB reads it: \b \f \n \r \t, up to three octal digits, \x with up to two
+    /// hexadecimal ones, \u with four, \U with eight; any other character after a backslash is itself.
+    static func unescaped(_ text: Substring) -> String {
+        var out = String.UnicodeScalarView()
+        let scalars = Array(text.unicodeScalars)
+        var index = 0
+        func digits(_ most: Int, radix: Int) -> UInt32? {
+            var value: UInt32 = 0, count = 0
+            while count < most, index < scalars.count, let digit = Int(String(scalars[index]), radix: radix) { value = value * UInt32(radix) + UInt32(digit); index += 1; count += 1 }
+            return count > 0 ? value : nil
+        }
+        while index < scalars.count {
+            let scalar = scalars[index]
+            index += 1
+            guard scalar == "\\", index < scalars.count else { out.append(scalar); continue }
+            let next = scalars[index]
+            var code: UInt32?
+            switch next {
+            case "b": code = 8; index += 1
+            case "f": code = 12; index += 1
+            case "n": code = 10; index += 1
+            case "r": code = 13; index += 1
+            case "t": code = 9; index += 1
+            case "0"..."7": code = digits(3, radix: 8)
+            case "x": index += 1; code = digits(2, radix: 16) ?? 120
+            case "u": index += 1; code = digits(4, radix: 16) ?? 117
+            case "U": index += 1; code = digits(8, radix: 16) ?? 85
+            default: code = next.value; index += 1
+            }
+            if let code, let decoded = Unicode.Scalar(code) { out.append(decoded) }
+        }
+        return String(out)
     }
 
     /// The remote sources a statement names, in the order they stand in it: string literals
@@ -180,8 +216,17 @@ public struct PreviewPolicy: Sendable, Equatable {
     public func remoteSources(in sql: String, syntax: SQLSyntax) -> [RemoteSource] {
         let text = sql as NSString
         var sources: [RemoteSource] = []
-        for token in syntax.tokens(in: sql) where token.kind == .string || token.kind == .identifier {
-            guard let inner = PreviewPolicy.quotedText(text.substring(with: NSRange(token.range))) else { continue }
+        // (A string that goes on in the next line, 'https:' and then '//host/file', is one string to DuckDB: the pieces
+        // are read together, and the source is where the first of them stands.)
+        var pieces: [(inner: String, range: Range<Int>)] = []
+        var lastWasString = false
+        for token in syntax.tokens(in: sql) where token.kind != .comment {
+            guard token.kind == .string || token.kind == .identifier, let inner = PreviewPolicy.quotedText(text.substring(with: NSRange(token.range))) else { lastWasString = false; continue }
+            if token.kind == .string, lastWasString, !pieces.isEmpty { pieces[pieces.count - 1].inner += inner } else { pieces.append((inner, token.range)) }
+            lastWasString = token.kind == .string
+        }
+        for token in pieces {
+            let inner = token.inner
             let lower = inner.lowercased().drop { $0 == " " || $0 == "\n" || $0 == "\t" }
             guard let scheme = remoteSchemes.first(where: { lower.hasPrefix($0) }) else { continue }
             let isListing = inner.contains("*") || inner.contains("?") || inner.contains("[") || inner.hasSuffix("/")

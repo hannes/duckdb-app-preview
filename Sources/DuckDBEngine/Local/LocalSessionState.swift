@@ -21,6 +21,13 @@ enum StateSettings {
         "extension_repository_directory", "standard_vector_size", "allow_unsigned_extensions", "lock_configuration",
     ]
     static let extensionSwitches: Set<String> = ["autoinstall_known_extensions", "autoload_known_extensions"]
+    /// A setting that holds a credential (`s3_secret_access_key`, `http_proxy_password`, `motherduck_token`): its value
+    /// is never part of a state, which is written to a file and replayed.
+    static func holdsCredential(_ name: String) -> Bool {
+        let name = name.lowercased()
+        // (Not everything with "secret" in its name is one: `secret_directory` is a place.)
+        return name.hasSuffix("_secret") || ["password", "passwd", "token", "access_key", "secret_key", "account_key", "api_key", "encryption_key", "credential", "connection_string"].contains { name.contains($0) }
+    }
 
     static func isName(_ text: String) -> Bool {
         !text.isEmpty && text.unicodeScalars.allSatisfy { ($0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains(Character($0)))) || $0 == "_" || $0 == "." }
@@ -104,6 +111,12 @@ extension LocalSession {
             if StateSettings.neverReplayed.contains(name) {
                 if changedForAll || session != global {
                     state.notCarried.append(.init(kind: .setting, name: name, reason: "The setting \(name) can only be chosen when a database is opened."))
+                }
+                continue
+            }
+            if StateSettings.holdsCredential(name) {
+                if changedForAll || session != global {
+                    state.notCarried.append(.init(kind: .setting, name: name, reason: "The setting \(name) holds a credential, which is not kept: set it again, or make a secret of it."))
                 }
                 continue
             }
@@ -355,6 +368,8 @@ extension LocalInstance {
         if let cached = lock.withLock({ defaultSettingsCache }), cached.extensions == extensions { return cached.values }
         var settings: [(String, String)] = [("autoinstall_known_extensions", "false")]
         if let directory = options.extensionDirectory { settings.append(("extension_directory", directory.path)) }
+        // (The engine's own number of threads is no setting a person made.)
+        settings += configuration.threadSettings
         // (A database of its own, opened and closed here: the exit handler waits for it.)
         guard ExitGuard.shared.begin() else { return [:] }
         defer { ExitGuard.shared.end() }

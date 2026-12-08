@@ -446,9 +446,7 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
 
 @Suite @MainActor struct TheQueryLogSetting {
     @Test func theLogIsShownUnlessTheSettingHidesItOrThePersonFoldedTheTurn() throws {
-        let name = "ask-log-\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: name))
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = AskSettings(store: store)
         #expect(!settings.hidesQueryLog)
         var turn = AskTurn(question: "q")

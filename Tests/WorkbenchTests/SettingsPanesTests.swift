@@ -8,10 +8,7 @@ import Testing
 
 /// Preferences of their own, gone after the test.
 private final class ScratchPreferences {
-    let name = "org.duckdb.DuckDB.tests.settings-panes.\(UUID().uuidString)"
-    let store: UserDefaults
-    init() { store = UserDefaults(suiteName: name)! }
-    deinit { store.removePersistentDomain(forName: name) }
+    let store = MemoryDefaults()
 }
 
 @Suite struct TheTabsOfTheSettingsWindow {
@@ -110,7 +107,7 @@ private final class ScratchPreferences {
     @Test func rememberingTheTabTouchesNoSetting() {
         let scratch = ScratchPreferences()
         SettingsPane.data.remember(in: scratch.store)
-        #expect(scratch.store.persistentDomain(forName: scratch.name)?.keys.sorted() == ["SettingsPane"])
+        #expect(scratch.store.written.keys.sorted() == ["SettingsPane"])
         #expect(!SettingsPane.allCases.flatMap(\.keys).contains(SettingsPane.rememberedKey))
     }
 

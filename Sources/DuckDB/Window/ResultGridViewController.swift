@@ -573,7 +573,7 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         let value: NestedValue, isPartial: Bool
         if let nested = cache.nested(row: cell.row, column: cell.column) {
             value = nested
-            isPartial = nested.isTruncated
+            isPartial = nested.isCut(at: .page)
         } else if let text {
             value = .scalar(text: text, kind: Self.scalarKind(of: column))
             // The page says when it carries only the beginning of the text.

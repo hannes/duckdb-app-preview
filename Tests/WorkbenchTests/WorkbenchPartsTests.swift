@@ -96,6 +96,28 @@ import DuckDBEngineMock
         #expect(RowRanges.shared(0..<0, 0..<10) == nil && RowRanges.shared(10..<20, 20..<30) == nil)
     }
 
+    @Test func aBackslashBeforeABarStaysOneCellInMarkdown() {
+        // "a\|b" must not come out as an escaped backslash and a bar that ends the cell.
+        let text = ResultExport.markdown(columns: [columns[1]], rows: [["a\\|b"], ["c:\\dir"], ["x\\\\|"]])
+        #expect(text == "| the name |\n| --- |\n| a\\\\\\|b |\n| c:\\dir |\n| x\\\\\\\\\\| |")
+    }
+
+    @Test @MainActor func aColumnNamedByAReservedWordIsQuotedInTheCopiedINSERT() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let session = try #require(window.selectedTab?.session)
+        guard case .result(let handle) = await session.run("SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category = 'reserved' ORDER BY 1", onProgress: nil).status else { Issue.record("no result"); return }
+        defer { handle.dispose() }
+        let page = try await handle.page(offset: 0, count: 500)
+        let reserved = (0..<page.rowCount).compactMap { page.text(row: $0, column: 0) ?? nil }
+        #expect(reserved.count > 50 && reserved.contains("for"))
+        // Also without DuckDB's tokenizer at hand, as the copy of a selection writes the names.
+        let bare = reserved.filter { !SQLText.quoted($0).hasPrefix("\"") }
+        #expect(bare.isEmpty, "\(bare)")
+        #expect(ResultExport.sqlInsert(columns: [ResultColumn(name: "for", typeName: "INTEGER", typeClass: .number)], rows: [["1"]]) == "INSERT INTO table_name (\"for\") VALUES\n  (1);")
+        await window.close()
+    }
+
     @Test func theSelectionAsTSVCSVMarkdownAndSQL() {
         #expect(ResultExport.tsv(columns: columns, rows: rows, includeHeader: false) == "1\tplain\ttrue\n2\ta,b \"c\" d\t\n3\tit's tabbed|\tfalse\n4\t\ttrue")
         #expect(ResultExport.tsv(columns: columns, rows: [], includeHeader: true) == "id\tthe name\tok")
@@ -732,9 +754,7 @@ import DuckDBEngineMock
     }
 
     @Test func settingsHaveTheirDefaultsAndRecentFilesAreKeptInOrder() {
-        let name = "duckdb-workbench-tests-\(UUID().uuidString)"
-        let store = UserDefaults(suiteName: name)!
-        defer { store.removePersistentDomain(forName: name) }
+        let store: UserDefaults = MemoryDefaults()
         let settings = WorkbenchSettings(store: store)
         #expect(settings.defaultMode == .editor && settings.livePreview && settings.showColumnExplorer && settings.autoinstallExtensions)
         #expect(settings.previewPolicy == PreviewPolicy(rowLimit: 1_000, timeBudget: 0.4) && settings.remotePreviews == .on)
@@ -787,7 +807,7 @@ import DuckDBEngineMock
         let directory = temporaryDirectory()
         let engine: LocalEngine
         init() throws {
-            engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results")))
+            engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), threads: TestTiming.threads))
         }
         deinit { try? FileManager.default.removeItem(at: directory) }
         var options: InstanceOptions {

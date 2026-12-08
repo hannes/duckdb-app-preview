@@ -364,13 +364,16 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
         public var snapshot: SessionSnapshot?
         public var source: Source
         public var notice: Notice?
+        /// Where the file that could not be read was put, so that the first write of this run does not replace it.
+        public var damagedFile: String? = nil
 
         /// One sentence for the user, when there is something to say.
         public var message: String? {
             switch notice {
             case .none: return nil
             case .damaged(true): return "The saved session could not be read; the copy from just before it was used."
-            case .damaged(false): return "The saved session could not be read. Windows and tabs from last time could not be restored."
+            case .damaged(false):
+                return "The saved session could not be read. Windows and tabs from last time could not be restored." + (damagedFile.map { " The file is kept as \($0)." } ?? "")
             case .newerVersion: return "The saved session is from a newer version of DuckDB and was left untouched. This version starts with a new window."
             case .setAside(let file): return "Restoring the last session did not work twice in a row, so DuckDB started with a new window. The old session is kept in \(file)."
             }
@@ -459,6 +462,13 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
             case .damaged, .missing, .newer:
                 let wasDamaged: Bool
                 if case .damaged = Self.read(url(writeName)) { wasDamaged = true } else { wasDamaged = false }
+                if wasDamaged {
+                    // Out of the way of this run's writes: what of it is still text (the queries of every tab) is the person's.
+                    let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+                    var aside = "session.damaged-\(stamp).json", number = 2
+                    while FileManager.default.fileExists(atPath: url(aside).path) { aside = "session.damaged-\(stamp)-\(number).json"; number += 1 }
+                    if (try? FileManager.default.moveItem(at: url(writeName), to: url(aside))) != nil { loaded.damagedFile = url(aside).path }
+                }
                 // (The backup belongs to the usual file only.)
                 if writeName == Self.fileName, case .good(let found) = Self.read(url(Self.backupName)) {
                     loaded.snapshot = found

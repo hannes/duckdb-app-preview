@@ -289,6 +289,8 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
     /// way is stopped first). Only files in the app's own folder are ever removed.
     public func delete(_ id: String) async throws {
         _ = await stopTransfer(id)
+        // (A transfer that was past its last look at a cancel has ended ready, and nobody looked since: its file is there.)
+        scan()
         if let model = catalogue.first(where: { $0.entry.id == id }) {
             try? FileManager.default.removeItem(at: LlamaModelDownload.partialFile(of: model, in: directory))
         }

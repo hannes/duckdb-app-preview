@@ -255,6 +255,22 @@ import Testing
         return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Z")
     }
 
+    @Test func twoThatAskWhileTheModelLoadsGetTheSameHelper() async throws {
+        let rig = try Rig(mode: "slow")
+        let helper = rig.helper, model = rig.modelFile
+        async let first = helper.ready(model: model, context: 16_384)
+        async let second = helper.ready(model: model, context: 16_384)
+        async let third = helper.ready(model: model, context: 16_384)
+        let endpoints = try await [first, second, third]
+        // One start, one process, and it is the one all three were given.
+        #expect(await helper.starts == 1 && rig.launches.count == 1)
+        #expect(Set(endpoints.map(\.port)).count == 1)
+        #expect(await helper.isRunning)
+        let pid = try #require(helper.processIdentifier)
+        #expect(isAlive(pid))
+        await rig.close()
+    }
+
     @Test func aSlowLoadIsWaitedFor() async throws {
         let rig = try Rig(mode: "slow")
         #expect(await rig.events(request()).last == .statement("SELECT 42 AS answer"))
