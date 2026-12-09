@@ -43,6 +43,17 @@ import Testing
         await instance.close()
     }
 
+    /// A table whose name has a quote in it, written with the quote twice: the name before the dot is the whole name.
+    @Test func aQuotedNameWithAQuoteInItIsTheNameBeforeTheDot() async throws {
+        let (_, instance) = try await Suggestions.prepared()
+        let session = try instance.newSession()
+        for sql in ["CREATE TABLE \"six\"\"inch\" (width INTEGER, weight INTEGER)", "CREATE TABLE inch (other INTEGER)"] { _ = await session.run(sql, onProgress: nil) }
+        let items = await Suggestions.ask(instance, "SELECT \"six\"\"inch\".w| FROM \"six\"\"inch\"").items
+        #expect(items.map(\.label) == ["width", "weight"])
+        #expect(await Suggestions.ask(instance, "SELECT \"Sign Up\" FROM customers WHERE customers.cou|").items.map(\.label) == ["country"])
+        await instance.close()
+    }
+
     @Test func theStatementsOwnColumnsComeFirstWithTheirTypes() async throws {
         let (_, instance) = try await Suggestions.prepared()
         let (text, items) = await Suggestions.ask(instance, "SELECT 'ü🦆', cust| FROM customers c JOIN sales.orders o USING (customer_id)", limit: 20)

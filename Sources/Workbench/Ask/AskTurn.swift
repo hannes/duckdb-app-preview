@@ -316,18 +316,21 @@ public struct PersistedConversation: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         struct Readable: Decodable {
             var turn: AskTurn?
+            // (Not counted as something lost: a turn with a value a later build wrote is left out without a word.)
             init(from decoder: Decoder) throws { turn = try? AskTurn(from: decoder) }
         }
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        id = try values.decode(UUID.self, forKey: .id)
-        turns = try values.decode([Readable].self, forKey: .turns).compactMap(\.turn)
-        subjects = try values.decodeIfPresent([AskSubject].self, forKey: .subjects)
-        draft = try values.decodeIfPresent(String.self, forKey: .draft)
-        queued = try values.decodeIfPresent([AskQueued].self, forKey: .queued)
-        nextResult = try values.decodeIfPresent(Int.self, forKey: .nextResult)
-        title = try values.decodeIfPresent(String.self, forKey: .title)
-        unseen = try values.decodeIfPresent(Bool.self, forKey: .unseen)
+        // (Each part for itself: one that is of another kind than it should be is as if it were not there. A
+        // conversation without its id gets a new one; the rows that were kept under the old one are let go.)
+        version = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Int.self, forKey: .version) } ?? 1
+        id = ReadLosses.lenient(decoder) { try values.decode(UUID.self, forKey: .id) } ?? UUID()
+        turns = (ReadLosses.lenient(decoder) { try values.decode([Readable].self, forKey: .turns) } ?? []).compactMap(\.turn)
+        subjects = ReadLosses.lenient(decoder) { try values.decodeIfPresent([AskSubject].self, forKey: .subjects) }
+        draft = ReadLosses.lenient(decoder) { try values.decodeIfPresent(String.self, forKey: .draft) }
+        queued = ReadLosses.lenient(decoder) { try values.decodeIfPresent([AskQueued].self, forKey: .queued) }
+        nextResult = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Int.self, forKey: .nextResult) }
+        title = ReadLosses.lenient(decoder) { try values.decodeIfPresent(String.self, forKey: .title) }
+        unseen = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Bool.self, forKey: .unseen) }
     }
 
     /// As it is kept when its tab is closed, to be brought back: under a new id and without

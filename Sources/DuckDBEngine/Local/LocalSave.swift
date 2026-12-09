@@ -9,6 +9,8 @@ extension LocalInstance {
         if let own = location.fileURL, LocalEngine.key(own) == LocalEngine.key(url) { throw EngineError.failed("That is the file this window is on.") }
         if engine?.openInstance(at: url) != nil { throw EngineError.alreadyOpen(url) }
         if manager.fileExists(atPath: url.path), !replacing { throw EngineError.failed("\(url.lastPathComponent) is there already.") }
+        // (Replaced under a program that has it open as a database, the file would be gone for that program and what it writes with it.)
+        if SavedFile.holder(of: url) != nil { throw EngineError.failed("\(url.lastPathComponent) is open in another program. Close it there first, or save under another name.") }
 
         // Beside the destination under a name of its own; in its place only when it is whole.
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -68,17 +70,28 @@ extension LocalInstance {
                     return Dictionary((0..<rows.rowCount).map { (rows.cell($0, 0) ?? "", rows.cell($0, 1) ?? "") }, uniquingKeysWith: { a, _ in a })
                 }
                 let before = try await read(name), after = try await read(copy)
+                // (What DuckDB says of a table's size is an estimate that still counts rows which were deleted and
+                // not cleaned away; the copy has none of those. Where the two differ the rows are counted.)
+                var places: [String: String] = [:]
+                if what == "tables", before.contains(where: { after[$0.key] != nil && after[$0.key] != $0.value }) {
+                    let rows = try await run("SELECT schema_name || '.' || table_name, schema_name, table_name FROM duckdb_tables() WHERE database_name = \(name) AND NOT temporary")
+                    for row in 0..<rows.rowCount { places[rows.cell(row, 0) ?? ""] = sqlIdentifier(rows.cell(row, 1) ?? "") + "." + sqlIdentifier(rows.cell(row, 2) ?? "") }
+                }
                 for (item, value) in before.sorted(by: { $0.key < $1.key }) {
                     if after[item] == nil { missing.append("\(item) (\(what)) is not in the saved file.") }
-                    else if after[item] != value { missing.append(what == "tables" ? "\(item) has \(after[item] ?? "?") rows in the saved file, \(value) here." : "\(item) (\(what)) differs in the saved file.") }
+                    else if after[item] != value {
+                        guard what == "tables" else { missing.append("\(item) (\(what)) differs in the saved file."); continue }
+                        guard let place = places[item] else { missing.append("\(item) has \(after[item] ?? "?") rows in the saved file, \(value) here."); continue }
+                        let here = try await run("SELECT count(*)::VARCHAR FROM \(source).\(place)").cell(0, 0) ?? "?"
+                        let there = try await run("SELECT count(*)::VARCHAR FROM \(alias).\(place)").cell(0, 0) ?? "?"
+                        if here != there { missing.append("\(item) has \(there) rows in the saved file, \(here) here.") }
+                    }
                 }
             }
             _ = try await run("CHECKPOINT \(alias)")
             _ = try await run("DETACH \(alias)")
             try Task.checkCancellation()
-            for suffix in ["", ".wal"] where manager.fileExists(atPath: url.path + suffix) { try manager.removeItem(atPath: url.path + suffix) }
-            if manager.fileExists(atPath: staging.path + ".wal") { try manager.moveItem(atPath: staging.path + ".wal", toPath: url.path + ".wal") }
-            try manager.moveItem(at: staging, to: url)
+            try SavedFile.place(staging, onto: url)
             let bytes = ((try? manager.attributesOfItem(atPath: url.path))?[.size] as? Int) ?? 0
             return SaveOutcome(file: url, byteSize: bytes, notCarried: missing)
         } catch {

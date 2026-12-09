@@ -447,6 +447,34 @@ private func call(_ name: String, _ arguments: [String: String] = [:]) -> ToolCa
         await window.close()
     }
 
+    /// A later answer names a result of an earlier one. Asking the later question again takes the later turn away
+    /// and not the rows the earlier one still shows: not from the window and not from the store.
+    @Test func askingALaterQuestionAgainLeavesTheRowsOfAnEarlierAnswer() async throws {
+        let scratch = try QAScratch()
+        let file = scratch.file("shop.duckdb")
+        let window = try await shop(scratch, .file(file), persistent: true)
+        let ask = conversation(window, DemoScripts.revenueByCountry)
+        ask.ask("revenue by country")
+        await ask.waitUntilIdle()
+        let first = try #require(ask.turns.first)
+        let kept = Set(first.dataBlocks.compactMap(\.keptID))
+        #expect(kept.count == 2 && ask.slot(for: "r2") != nil)
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.say("The same again:\n\n{{result:r2}}")]))
+        ask.model = { MockModelLibrary.catalogue[1] }
+        ask.ask("and again")
+        await ask.waitUntilIdle()
+        let second = try #require(ask.turns.last)
+        #expect(ask.turns.count == 2 && second.dataBlocks.map(\.id) == ["r2"], "\(second.blocks)")
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.say("Nothing to show.")]))
+        ask.reask(second.id, "never mind")
+        await ask.waitUntilIdle()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(ask.turns.count == 2 && ask.turns.first == first)
+        #expect(ask.slot(for: "r2") != nil)
+        #expect(Set(try await #require(window.instance).persistedResults().map(\.id.uuidString)) == kept)
+        await window.close()
+    }
+
     @Test func aDroppedFileIsSomethingToAskAbout() async throws {
         let scratch = try QAScratch()
         let window = try await scratch.window()
@@ -510,5 +538,80 @@ private func call(_ name: String, _ arguments: [String: String] = [:]) -> ToolCa
         let text = try String(contentsOf: script, encoding: .utf8)
         for statement in KnowledgePack.schema { #expect(text.contains(statement + ";"), "the script lacks: \(statement)") }
         #expect(text.contains(KnowledgePack.indexStatement + ";"))
+    }
+}
+
+/// The Column Explorer of a result in an answer ("Columns") is the window's own `StatisticsModel` on the rows the
+/// conversation holds: the rows of an earlier step, of an earlier turn, and the ones that came back with the database.
+@Suite @MainActor struct TheColumnsOfAnAnswersResultsOnDuckDB {
+    private func conversation(_ window: DatabaseWindowModel, _ script: MockScript) -> AskConversationModel {
+        let ask = window.ask
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: script)
+        ask.knowledge = InMemoryKnowledgeSource()
+        ask.usesToolSession = true
+        ask.model = { MockModelLibrary.catalogue[1] }
+        return ask
+    }
+
+    /// The statistics of a result as an explorer that is on screen gets them; an explorer that is not gets none.
+    private func cards(_ ask: AskConversationModel, _ id: String) async throws -> [ColumnCard] {
+        let slot = try #require(ask.slot(for: id), "no rows of \(id)")
+        let model = StatisticsModel()
+        model.show(slot.base)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(model.phase == .idle && !model.hasSummaries, "an explorer that is not on screen computed: \(model.phase)")
+        model.isActive = true
+        for _ in 0..<Int(TestTiming.patience * 50) where model.phase != .complete { try await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(model.phase == .complete, "the statistics of \(id): \(model.phase)")
+        model.isActive = false
+        return model.cards
+    }
+
+    private func holdNumbers(_ cards: [ColumnCard], _ what: String) {
+        #expect(!cards.isEmpty, "\(what): no cards")
+        for card in cards {
+            #expect((card.summary?.approximateDistinctCount ?? 0) > 0 && card.rangeText != nil, "\(what): \(card.column.name) is \(String(describing: card.summary))")
+            if card.column.typeClass == .number { #expect(card.summary?.mean != nil && card.histogram != nil, "\(what): the number \(card.column.name) has no mean or histogram") }
+        }
+    }
+
+    @Test func everyResultAnAnswerShowsHasItsStatisticsAlsoAfterTheDatabaseCameBack() async throws {
+        let scratch = try QAScratch()
+        let file = scratch.file("shop.duckdb")
+        var window = try await shop(scratch, .file(file), persistent: true)
+        var ask = conversation(window, MockScript([.call(ToolName.runQuery, ["sql": "SELECT customer_id, country FROM customers"]),
+                                                   .call(ToolName.runQuery, ["sql": "SELECT country, count(*) AS n FROM customers GROUP BY ALL ORDER BY n DESC, country"]),
+                                                   .say("The customers:\n\n{{result:$1}}\n\nAnd their countries:\n\n{{result:$2}}")]))
+        ask.ask("who buys, and where")
+        await ask.waitUntilIdle()
+        let first = try #require(ask.turns.first)
+        #expect(first.state == .finished && first.dataBlocks.map(\.id) == ["r1", "r2"], "\(first.blocks)")
+        // The result of the earlier step and the last one.
+        let step = try await cards(ask, "r1")
+        holdNumbers(step, "the result of an earlier step")
+        #expect(step.map(\.column.name) == ["customer_id", "country"] && step[0].summary?.rowCount == 200 && step[1].summary?.approximateDistinctCount == 4)
+        holdNumbers(try await cards(ask, "r2"), "the last result")
+        // A second turn: the first one's results are an earlier turn's, and have theirs still.
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.call(ToolName.runQuery, ["sql": "SELECT order_id, order_total FROM orders LIMIT 300"]), .say("Orders:\n\n{{result:$last}}")]))
+        ask.ask("and the orders")
+        await ask.waitUntilIdle()
+        let second = try #require(ask.turns.last)
+        #expect(ask.turns.count == 2 && second.dataBlocks.count == 1, "\(second.blocks)")
+        holdNumbers(try await cards(ask, try #require(second.dataBlocks.first).id), "the second turn's result")
+        holdNumbers(try await cards(ask, "r1"), "an earlier turn's step")
+        holdNumbers(try await cards(ask, "r2"), "an earlier turn's result")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(ask.turns.flatMap(\.dataBlocks).allSatisfy { $0.keptID != nil })
+        await window.close()
+
+        // The database again: the rows that came back from the result store have the same statistics.
+        window = try await scratch.window(.file(file), persistent: true, open: false)
+        ask = window.ask
+        try await window.open()
+        let back = try await cards(ask, "r1")
+        holdNumbers(back, "a result that came back")
+        #expect(back.map(\.summary) == step.map(\.summary))
+        holdNumbers(try await cards(ask, "r2"), "the last result that came back")
+        await window.close()
     }
 }

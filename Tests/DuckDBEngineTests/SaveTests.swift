@@ -27,6 +27,88 @@ import DuckDBEngineMock
         """
     static let answers = ["rows=2,300000,24", "view=1 macro=42 table macro=5", "comments=the table/the column", "catalog=1 indexes, 5 constraints, 1 types, 0 temporary"]
 
+    /// What DuckDB says of a table's size counts rows that were deleted and not yet cleaned away, and the copy
+    /// has none of those: a table that arrived whole is not said to have lost rows.
+    @Test func aTableWithDeletedRowsIsNotSaidToHaveLostThem() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        for sql in ["CREATE TABLE t AS FROM range(100000)", "DELETE FROM t WHERE range < 50000", "CREATE TABLE \"odd \"\"name\" AS FROM range(1000)", "DELETE FROM \"odd \"\"name\" WHERE range % 2 = 0"] {
+            #expect(await session.run(sql, onProgress: nil).error == nil)
+        }
+        let file = scratch.file("copy.duckdb")
+        let outcome = try await instance.saveDatabase(to: file, replacing: false, onProgress: nil)
+        #expect(outcome.notCarried.isEmpty, "\(outcome.notCarried)")
+        await instance.close()
+        let saved = try await scratch.open(.file(file))
+        #expect(try await scalar(try saved.newSession(), "SELECT count(*) FROM t") == "50000")
+        await saved.close()
+    }
+
+    /// The file that is replaced is there until the new one is in its place: a save that fails at the last step
+    /// leaves it as it was, with the log that belongs to it, and nothing beside it.
+    @Test func aSaveThatFailsAtTheLastStepLeavesTheFileThatWasThere() async throws {
+        let scratch = try Scratch()
+        let folder = scratch.file("saved")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("there.duckdb"), log = URL(fileURLWithPath: file.path + ".wal")
+        try Data("what was there".utf8).write(to: file)
+        try Data("its log".utf8).write(to: log)
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        #expect(await session.run("CREATE TABLE t AS FROM range(1000)", onProgress: nil).error == nil)
+        SavedFile.failRename(onto: file, true)
+        await #expect(throws: EngineError.self) { _ = try await instance.saveDatabase(to: file, replacing: true, onProgress: nil) }
+        let (kept, keptLog) = (try Data(contentsOf: file), try? Data(contentsOf: log))
+        #expect(kept == Data("what was there".utf8) && keptLog == Data("its log".utf8))
+        let beside = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        #expect(beside == ["there.duckdb", "there.duckdb.wal"])
+        SavedFile.failRename(onto: file, false)
+        // And when it does not fail, the new one is there alone: the old one's log is not left for it.
+        let outcome = try await instance.saveDatabase(to: file, replacing: true, onProgress: nil)
+        let after = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(outcome.notCarried.isEmpty && after == ["there.duckdb"])
+        await instance.close()
+        let saved = try await scratch.open(.file(file))
+        #expect(try await scalar(try saved.newSession(), "SELECT count(*) FROM t") == "1000")
+        await saved.close()
+    }
+
+    /// A file that another program has open as a database (a duckdb in a terminal) is not replaced under it.
+    @Test(.enabled(if: KeptResults.helper != nil)) func aFileThatAnotherProcessHasOpenIsNotReplaced() async throws {
+        let scratch = try Scratch()
+        let folder = scratch.file("held")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let held = folder.appendingPathComponent("busy.duckdb")
+        let process = Process()
+        process.executableURL = try #require(KeptResults.helper)
+        process.arguments = ["--engine-check", "--exit-while-busy", folder.path, "20000", "halt"]
+        process.environment = ["HOME": scratch.directory.appendingPathComponent("home").path]
+        let said = Pipe()
+        process.standardOutput = said
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { process.terminate(); process.waitUntilExit() }
+        // ("busy": the database is open and its sessions work.)
+        let word = said.fileHandleForReading.readData(ofLength: 4)
+        #expect(String(decoding: word, as: UTF8.self) == "busy")
+        #expect(SavedFile.holder(of: held) == process.processIdentifier)
+        #expect(SavedFile.holder(of: scratch.file("nothing.duckdb")) == nil)
+        func number() -> UInt64? { ((try? FileManager.default.attributesOfItem(atPath: held.path))?[.systemFileNumber] as? NSNumber)?.uint64Value }
+        let before = number()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        #expect(await session.run("CREATE TABLE t AS FROM range(10)", onProgress: nil).error == nil)
+        do {
+            _ = try await instance.saveDatabase(to: held, replacing: true, onProgress: nil)
+            Issue.record("the file was replaced under the program that has it open")
+        } catch let error as EngineError {
+            #expect(error.description.contains("open in another program"), "\(error.description)")
+        }
+        #expect(before != nil && number() == before)
+        await instance.close()
+    }
+
     @Test func aDatabaseInMemoryBecomesAFileWithEverythingInIt() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open(store: .named("window-1"))

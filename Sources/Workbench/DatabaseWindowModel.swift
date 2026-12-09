@@ -130,6 +130,8 @@ public final class DatabaseWindowModel {
     /// The sidebar's open rows and selection, kept with the tabs (the view reads and writes them).
     public var sidebarExpanded: [[String]]? { didSet { if sidebarExpanded != oldValue { scheduleSave() } } }
     public var sidebarSelection: [String]? { didSet { if sidebarSelection != oldValue { scheduleSave() } } }
+    /// Whether the sidebar has opened the database of the files' views by itself (`FileViewsReveal`), kept with the tabs.
+    public internal(set) var fileViewsReveal = FileViewsReveal()
 
     private let store: TabStore?
     private var storeKey: String?
@@ -497,8 +499,25 @@ public final class DatabaseWindowModel {
         while catalogReading { await catalogTask?.value }
     }
 
+    /// The name to attach a file under when the one DuckDB would take from the file's own is not free (the
+    /// window's database, an attached one, or one of DuckDB's own); `nil` when that one is free.
+    static func attachName(for file: URL, taken: Set<String>) -> String? {
+        let base = file.deletingPathExtension().lastPathComponent
+        guard !base.isEmpty, taken.contains(base.lowercased()) else { return nil }
+        var number = 2
+        while taken.contains("\(base)_\(number)".lowercased()) { number += 1 }
+        return "\(base)_\(number)"
+    }
+
     public func attach(_ file: URL, as alias: String? = nil, readOnly: Bool = false) async throws {
         guard let instance else { throw EngineError.closed }
+        var alias = alias
+        if alias == nil {
+            // (Without a name the file's own is the database's: the file could not be attached at all when a
+            // database of that name is there, and the panel has nowhere to give another.)
+            let names = (try? await instance.catalog.snapshot())?.databases.map(\.name) ?? catalog.databases.map(\.name)
+            alias = Self.attachName(for: file, taken: Set((names + ["temp", "system"]).map { $0.lowercased() }))
+        }
         try await instance.catalog.attach(file, as: alias, readOnly: readOnly)
         refreshCatalog()
     }
@@ -546,6 +565,7 @@ public final class DatabaseWindowModel {
             instanceState = saved.instanceState ?? Self.state(fromLegacy: saved.attachments ?? [])
             sidebarExpanded = saved.sidebarExpanded
             sidebarSelection = saved.sidebarSelection
+            fileViewsReveal = FileViewsReveal(restoring: saved.sidebarFilesOpened)
             restoreConversations(saved)
         } else {
             tabs = [QueryTabModel(number: 1)]
@@ -659,6 +679,7 @@ public final class DatabaseWindowModel {
         state.instanceState = instanceState
         state.sidebarExpanded = sidebarExpanded
         state.sidebarSelection = sidebarSelection
+        state.sidebarFilesOpened = fileViewsReveal.kept
         persistConversations(into: &state)
         return state
     }

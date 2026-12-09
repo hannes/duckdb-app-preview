@@ -149,6 +149,41 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
         #expect(again.snapshot?.windows.count == 1 && again.notice == .newerVersion(99))
     }
 
+    /// A conversation in the session that cannot be read whole: what can be read is back, the person is told
+    /// once, and the file as it was is kept beside the session.
+    @Test func aConversationThatCannotBeReadWholeIsSaidAndTheFileIsKept() throws {
+        let first = store()
+        first.load()
+        var turn = AskTurn(question: "How many orders?", askedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        turn.state = .finished
+        var tabs = PersistedTabs(tabs: [PersistedTab(number: 1, text: "SELECT 'kept'")], selected: 0, nextNumber: 2)
+        tabs.ask = PersistedConversation(turns: [turn])
+        first.update(.now) { $0.workspaces["a"] = tabs }
+        // Whole: nothing to say.
+        #expect(store().load().notice == nil)
+        var keys = try #require(JSONSerialization.jsonObject(with: try Data(contentsOf: file(SessionStore.fileName))) as? [String: Any])
+        var workspaces = try #require(keys["workspaces"] as? [String: Any])
+        var workspace = try #require(workspaces["a"] as? [String: Any])
+        var ask = try #require(workspace["ask"] as? [String: Any])
+        ask["subjects"] = 7
+        workspace["ask"] = ask
+        workspace["askClosed"] = ["words"]
+        workspaces["a"] = workspace
+        keys["workspaces"] = workspaces
+        let damaged = try JSONSerialization.data(withJSONObject: keys)
+        try damaged.write(to: file(SessionStore.fileName))
+        let second = store()
+        let loaded = second.load()
+        #expect(loaded.source == .primary && loaded.notice == .partlyRead)
+        #expect(loaded.snapshot?.workspaces["a"]?.tabs.map(\.text) == ["SELECT 'kept'"] && loaded.snapshot?.workspaces["a"]?.ask?.turns.count == 1)
+        let kept = try #require(loaded.damagedFile)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: kept)) == damaged)
+        #expect(loaded.message?.contains("could not be read whole") == true && loaded.message?.contains(kept) == true)
+        // Written again as it was read: the next launch has nothing to say.
+        second.update(.now) { $0.workspaces["a"]?.tabs[0].text = "SELECT 'next'" }
+        #expect(store().load().notice == nil)
+    }
+
     @Test func aDamagedFileFallsBackToTheGenerationBefore() throws {
         let first = store()
         first.load()
@@ -370,6 +405,40 @@ final class FakeSessionClock: SessionScheduling, @unchecked Sendable {
 
 @Suite @MainActor struct QuittingIsSilent {
     /// Once the quit is decided nothing visible is let through, whatever asks; before it, everything is.
+    /// The tabs of a version before the session store, one file per database: taken into
+    /// the session once. They are the session's from then on, and do not come back as they
+    /// were then when the session lets go of that workspace later.
+    @Test func theTabsOfAnEarlierVersionAreTakenOnce() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let folder = directory.appendingPathComponent("Tabs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let old = PersistedTabs(tabs: [PersistedTab(number: 1, text: "SELECT 'from long ago'")], selected: 0, nextNumber: 2)
+        let key = "sales-1f2e"
+        try JSONEncoder().encode(old).write(to: folder.appendingPathComponent(key + ".json"))
+        let session = SessionStore(directory: directory.appendingPathComponent("Session"), scheduler: FakeSessionClock(), writesInline: true)
+        let tabs = TabStore(directory: folder)
+        tabs.backing = session
+        // The first time: the texts, and they are the session's at once.
+        #expect(tabs.load(key)?.tabs.map(\.text) == ["SELECT 'from long ago'"])
+        #expect(session.workspace(key)?.tabs.map(\.text) == ["SELECT 'from long ago'"])
+        // The person's text is not removed: the file is kept, out of the way.
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(key + ".json").path))
+        let kept = try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent(TabStore.takenFolder).path)
+        #expect(kept == [key + ".json"])
+        // The window goes on on another file, and a new database is made where the old one was.
+        session.setWorkspace(nil, for: key)
+        #expect(tabs.load(key) == nil)
+        // A second file for the same key (a later copy from a backup) does not replace the first that was kept.
+        try JSONEncoder().encode(old).write(to: folder.appendingPathComponent(key + ".json"))
+        #expect(tabs.load(key) != nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent(TabStore.takenFolder).path).count == 2)
+        // Without a session store (pictures, checks) the files are the store, and stay.
+        let plain = TabStore(directory: folder)
+        #expect(plain.save(old, as: "plain"))
+        #expect(plain.load("plain") != nil && plain.load("plain") != nil)
+    }
+
     @Test func nothingIsPresentedAfterTheQuitBegan() {
         let gate = QuitGate()
         #expect(gate.allows("sheet") && gate.allows("mode") && !gate.isQuitting && gate.suppressed.isEmpty)

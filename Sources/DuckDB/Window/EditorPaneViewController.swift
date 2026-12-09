@@ -8,7 +8,7 @@ import Workbench
 /// A run in flight under a tab that has no results area: how long, how far, and Cancel.
 final class RunProgressStripView: NSView {
     static let height: CGFloat = 30
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Progress of the statement")
     private let label = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private var heightConstraint: NSLayoutConstraint!

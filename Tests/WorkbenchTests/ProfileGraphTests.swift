@@ -123,6 +123,44 @@ import Testing
         }
     }
 
+    /// A plan of very many levels (made up: DuckDB makes none like it) does not end the app: beyond a depth the
+    /// operators below are one box that says how many they are, and their time is in it.
+    @Test @MainActor func aPlanOfAHundredThousandLevelsIsCutAndNotTheEndOfTheApp() {
+        var node = OperatorProfile(name: "SEQ_SCAN", seconds: 0.001, rows: 10)
+        for index in 0..<100_000 {
+            node = OperatorProfile(name: index % 2 == 0 ? "FILTER" : "HASH_JOIN", seconds: 0.001, rows: 10,
+                                   children: index % 2 == 0 ? [node] : [node, OperatorProfile(name: "DUMMY_SCAN", seconds: 0.001, rows: 1)])
+        }
+        var trace = ExecutionTrace(kind: .run, operators: node, statistics: RunStatistics(seconds: 1, rowsReturned: 10))
+        let rows = OperatorTree.rows(of: trace)
+        let graph = ProfileGraph(trace)
+        #expect(rows.count == graph.boxes.count && graph.boxes.count > OperatorTree.deepest && graph.boxes.count < 3 * OperatorTree.deepest)
+        let more = rows.filter { $0.name == OperatorTree.moreName }
+        #expect(more.count == 1 && more.first?.details.contains { $0.value.contains("operators below") } == true, "\(more.count)")
+        // No time is lost: the fractions still add up to the whole.
+        #expect(abs(rows.reduce(0) { $0 + $1.fraction } - 1) < 0.000_1)
+        // A plan that is not that deep is as it was.
+        #expect(OperatorTree.limited(ProfileGraphs.plan) == ProfileGraphs.plan)
+        // (Taken apart level by level: letting go of such a tree in one piece is itself as deep as the tree.)
+        trace.operators = OperatorProfile(name: "NONE", seconds: 0, rows: 0)
+        while var next = node.children.first {
+            node.children.removeAll()
+            node = next
+            next = OperatorProfile(name: "NONE", seconds: 0, rows: 0)
+        }
+    }
+
+    /// DuckDB counts no rows for a UNION and, for such a statement, none that were returned: the result is what
+    /// its inputs gave together, not nothing.
+    @Test func theResultOfAUnionIsWhatItsInputsGave() {
+        let union = OperatorProfile(name: "UNION", seconds: 0, rows: 0, children: (0..<3).map { OperatorProfile(name: "PROJECTION", seconds: 0.001, rows: 5 + $0) })
+        let graph = ProfileGraph(ExecutionTrace(kind: .run, operators: union, statistics: RunStatistics(seconds: 0.2, rowsReturned: 0)))
+        #expect(graph.figures.first { $0.label == "Result rows" }?.value == "18")
+        // What DuckDB did count stays.
+        let counted = ProfileGraph(ExecutionTrace(kind: .run, operators: union, statistics: RunStatistics(seconds: 0.2, rowsReturned: 7)))
+        #expect(counted.figures.first { $0.label == "Result rows" }?.value == "7")
+    }
+
     @Test func aPlanOfOneOperatorIsOneBox() {
         let one = ExecutionTrace(kind: .run, operators: OperatorProfile(name: "DUMMY_SCAN", seconds: 0.00002, rows: 1), statistics: RunStatistics(seconds: 0.0001, rowsReturned: 1))
         let graph = ProfileGraph(one)

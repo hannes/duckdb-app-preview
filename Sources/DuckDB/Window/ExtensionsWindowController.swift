@@ -16,7 +16,7 @@ final class ExtensionsWindowController: NSObject, NSWindowDelegate, NSTableViewD
     private let searchField = NSSearchField()
     private let updateAllButton = NSButton(title: "Update All", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Listing the extensions")
     private let statusLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
     private let notice = WorkbenchTheme.label("", size: 13, color: .secondaryLabelColor)
     private let scrollView = NSScrollView()
@@ -132,7 +132,9 @@ final class ExtensionsWindowController: NSObject, NSWindowDelegate, NSTableViewD
     /// is loaded differs per window, what is installed is shared (and shared with the CLI).
     func attach(_ controller: DatabaseWindowController?) {
         let extensions = controller?.model.instance?.extensions
-        if controller === owner, extensions != nil, model.phase != .idle {
+        // (The same window with another instance, after the Terminal or Save Database As, is listed anew: the
+        // extensions of the instance that was closed answer nothing any more.)
+        if controller === owner, model.shows(extensions), model.phase != .idle {
             model.reload()
             return
         }
@@ -262,7 +264,7 @@ private final class TwoLineCell: NSTableCellView {
     private let primary = WorkbenchTheme.label("", size: 12)
     private let secondary = WorkbenchTheme.label("", size: 10.5, color: .secondaryLabelColor)
     private let sign = NSImageView()
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Working on the extension")
     private var primaryLeading: NSLayoutConstraint!
     private var centered: NSLayoutConstraint!
     private var top: NSLayoutConstraint!
@@ -324,7 +326,7 @@ private final class TwoLineCell: NSTableCellView {
 
 private final class ExtensionActionCell: NSView {
     private let button = NSButton(title: "", target: nil, action: nil)
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Working on the extension")
 
     init() {
         super.init(frame: .zero)

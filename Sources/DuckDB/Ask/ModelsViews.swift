@@ -17,7 +17,7 @@ final class ModelRowView: NSView {
     private let facts = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let origin = WorkbenchTheme.label(size: 12, color: .tertiaryLabelColor)
     private let status = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Download of the model")
     private lazy var primary = NSButton(title: "", target: self, action: #selector(primaryAction(_:)))
     private lazy var secondary = NSButton(title: "", target: self, action: #selector(secondaryAction(_:)))
     private let prominent: Bool
@@ -185,6 +185,7 @@ final class ModelsViewController: NSViewController {
     private var order: [String] = []
     private let memory = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let message = WorkbenchTheme.label(size: 12, color: .systemRed)
+    private var saidProblem = false
     /// As a sheet: a Done button that ends it.
     var onDone: (() -> Void)?
     private var token: UUID?
@@ -228,6 +229,15 @@ final class ModelsViewController: NSViewController {
 
     private func refresh() {
         memory.stringValue = setup.memoryLine
+        // Why a model could not be removed stands where a file that could not be imported is said.
+        if let problem = setup.problem {
+            message.stringValue = problem
+            message.isHidden = false
+            saidProblem = true
+        } else if saidProblem {
+            message.isHidden = true
+            saidProblem = false
+        }
         let ids = setup.rows.map(\.id)
         if ids != order {
             for view in list.arrangedSubviews { list.removeArrangedSubview(view); view.removeFromSuperview() }

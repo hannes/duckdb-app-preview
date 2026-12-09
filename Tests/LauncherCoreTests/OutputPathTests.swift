@@ -120,6 +120,52 @@ private final class Stream: @unchecked Sendable {
         #expect(stream.all == content)
     }
 
+    /// A program that is busy and reads nothing, with more pasted than the terminal holds for it: Ctrl-C still
+    /// reaches it. (It waited behind the rest of what was pasted, which nothing took: no key could stop the program.)
+    @Test func controlCGetsThroughWhileWhatWasPastedWaits() throws {
+        let stream = try Stream("/bin/sh", ["-c", "trap 'echo interrupted; exit 3' INT; echo ready; while :; do sleep 0.05; done"])
+        #expect(stream.expect("ready"))
+        stream.type(String(repeating: "SELECT 42;\n", count: 20_000))          // 220 kB of lines
+        usleep(300_000)
+        stream.process.write([0x03])
+        #expect(stream.waitForEnd(within: 5) == .exited(3))
+        if stream.ending == nil { stream.process.hangUp(killAfter: 0.1); _ = stream.waitForEnd(within: 5) }
+    }
+
+    /// What waits to be written waits asleep: a piece that a program does not take is given to the terminal once,
+    /// and not again and again.
+    @Test func whatWaitsToBeWrittenWaitsAsleep() throws {
+        // Lines for a program that reads lines, and bytes without a line end for one that reads keys.
+        for (program, typed) in [("echo ready; sleep 30", String(repeating: "SELECT 42;\n", count: 20_000)),
+                                 ("stty raw -echo; echo ready; sleep 30", String(repeating: "x", count: 220_000))] {
+            let stream = try Stream("/bin/sh", ["-c", program])
+            #expect(stream.expect("ready"))
+            usleep(200_000)
+            stream.type(typed)
+            usleep(500_000)
+            let before = stream.process.piecesGiven
+            usleep(1_000_000)
+            let given = stream.process.piecesGiven - before
+            #expect(before > 0 && before < typed.utf8.count / 256, "\(before) pieces: the terminal took all of it, nothing waits")
+            #expect(given == 0, "\(given) pieces given in a second of waiting")
+            stream.process.hangUp(killAfter: 0.1)
+            #expect(stream.waitForEnd(within: 5) != nil)
+        }
+    }
+
+    /// And at a program that reads its keys itself (as a line editor does), Ctrl-C stays the key it is, in its place
+    /// among what was typed.
+    @Test func controlCIsAKeyInItsPlaceForAProgramThatReadsKeys() throws {
+        let stream = try Stream("/bin/sh", ["-c", "stty raw -echo; echo ready; od -An -tx1 -N 7"])
+        #expect(stream.expect("ready"))
+        usleep(200_000)
+        stream.type("abc")
+        stream.process.write([0x03])
+        stream.type("def")
+        #expect(stream.waitForEnd(within: 10) == .exited(0))
+        #expect(stream.text(since: 0).split(whereSeparator: { $0 == " " || $0.isNewline }).suffix(7).joined(separator: " ") == "61 62 63 03 64 65 66", "\(stream.text(since: 0).debugDescription)")
+    }
+
     /// A program that prints without end is interrupted by Ctrl-C promptly: what is typed
     /// does not wait behind what is printed.
     @Test func controlCGetsThroughWhileOutputFloods() throws {

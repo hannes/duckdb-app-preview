@@ -642,7 +642,9 @@ public struct ProfileGraph: Equatable, Sendable {
         var result = trace.operators
         while result.name == "CTE", let last = result.children.last { result = last }
         // (The same operator as `resultIndex`.)
-        let returned = statistics?.rowsReturned.flatMap { $0 > 0 ? $0 : nil } ?? result.rows
+        // (A UNION is given no count of its own by DuckDB: what its inputs gave together.)
+        let produced = result.name == "UNION" && result.rows == 0 ? result.children.reduce(0) { $0 + $1.rows } : result.rows
+        let returned = statistics?.rowsReturned.flatMap { $0 > 0 ? $0 : nil } ?? produced
         do { figures.append(.init(label: "Result rows", value: Words.count(returned), detail: Words.rows(returned) + " returned")) }
         let scans = nodes.compactMap(\.rowsScanned)
         if let scanned = number("total_rows_scanned") ?? (scans.isEmpty ? nil : scans.reduce(0, +)), scanned > 0 {

@@ -114,8 +114,13 @@ final class LocalCompletion: Completion, @unchecked Sendable {
             var from = start - 1
             if from > 0, whole.character(at: from - 1) == 34 /* " */ {
                 from -= 1
-                while from > 0, whole.character(at: from - 1) != 34 { from -= 1 }
-                if from > 0 { qualifier = whole.substring(with: NSRange(location: from, length: start - 2 - from)) }
+                // Back to the quote that opens the name: a quote written twice on the way is a quote of the name.
+                while true {
+                    while from > 0, whole.character(at: from - 1) != 34 { from -= 1 }
+                    guard from > 1, whole.character(at: from - 2) == 34 else { break }
+                    from -= 2
+                }
+                if from > 0 { qualifier = whole.substring(with: NSRange(location: from, length: start - 2 - from)).replacingOccurrences(of: "\"\"", with: "\"", options: .literal) }
             } else {
                 while from > 0, isWord(whole.character(at: from - 1)) { from -= 1 }
                 if from < start - 1 { qualifier = whole.substring(with: NSRange(location: from, length: start - 1 - from)) }

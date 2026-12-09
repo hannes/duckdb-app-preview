@@ -58,7 +58,10 @@ public final class PtyProcess: @unchecked Sendable {
     private let callbackQueue: DispatchQueue
     private let onOutput: ([UInt8]) -> Void
     private let onEnd: (Ending) -> Void
+    /// (Written once, by the thread that starts the program, before the source is resumed; read on ioQueue.
+    /// Under the lock all the same: that the one comes before the other, a tool that looks for races cannot know.)
     private var readSource: DispatchSourceRead?
+    private var source: DispatchSourceRead? { lock.withLock { readSource } }
     // Only on ioQueue:
     private var ending: Ending?
     private var outputIsOver = false
@@ -68,6 +71,13 @@ public final class PtyProcess: @unchecked Sendable {
     // Under the lock:
     private let lock = NSLock()
     private var running = true
+    /// What was handed to `write` and is neither written nor given up yet, in pieces.
+    private var waitingWrites = 0
+    /// How often the terminal was given a piece to take (for the tests: one that it does not take is given once).
+    private var writeCalls = 0
+    var piecesGiven: Int { lock.withLock { writeCalls } }
+    /// Counts up when what waits to be written is given up (an interrupt went past it).
+    private var givenUp = 0
 
     /// Starts `executable` as the process of a new pseudo-terminal: a session of its own with
     /// that terminal as its controlling terminal (so that Ctrl-C and a changed window size reach
@@ -131,12 +141,12 @@ public final class PtyProcess: @unchecked Sendable {
             } else if count == 0 || (errno != EINTR && errno != EAGAIN) {
                 // The last program holding the terminal has closed it.
                 self.outputIsOver = true
-                self.readSource?.cancel()
+                self.source?.cancel()
                 self.reportEndIfComplete()
             }
         }
         reader.setCancelHandler { _ = terminal }       // keeps the descriptor open until the source is done with it
-        readSource = reader
+        lock.withLock { readSource = reader }
 
         let watcher = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: ioQueue)
         watcher.setEventHandler { [weak self] in
@@ -171,7 +181,7 @@ public final class PtyProcess: @unchecked Sendable {
     private func reportEndIfComplete() {
         guard let ending, outputIsOver, !reported else { return }
         reported = true
-        readSource?.cancel()
+        source?.cancel()
         callbackQueue.async { self.onEnd(ending) }
     }
 
@@ -181,15 +191,46 @@ public final class PtyProcess: @unchecked Sendable {
         return running
     }
 
+    /// The program reads its keys one by one (a line editor at its prompt), not lines that the terminal collects for
+    /// it: what the terminal is set to at this moment. A program that is busy with something else has usually given
+    /// the terminal back.
+    public var readsKeysItself: Bool {
+        guard isRunning else { return false }
+        var settings = termios()
+        return tcgetattr(terminal.fd, &settings) == 0 && settings.c_lflag & tcflag_t(ICANON) == 0
+    }
+
+    /// What Clear does: what the window's terminal is fed, and what is typed to the program.
+    /// At a line editor's prompt the lines above go and the program is asked to draw its prompt again (Ctrl-L, which
+    /// it answers by clearing the screen). A program that is busy reads no key: Ctrl-L would wait, and clear the
+    /// screen when the program is next at its prompt, with what it had printed by then. The screen is cleared here
+    /// instead, and nothing is typed.
+    public static func clear(isRunning: Bool, readsKeysItself: Bool) -> (fed: String, typed: [UInt8]) {
+        if isRunning, readsKeysItself { return ("\u{1b}[3J", [0x0c]) }
+        return ("\u{1b}[3J\u{1b}[2J\u{1b}[H", [])
+    }
+
     /// What was typed (or pasted): written to the program in order, without blocking the caller.
     public func write(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
+        if bytes == [0x03], interruptPastWhatWaits() { return }
         let terminal = self.terminal
+        let round: Int = lock.withLock { waitingWrites += 1; return givenUp }
         writeQueue.async { [weak self] in
+            defer { self?.lock.withLock { self?.waitingWrites -= 1 } }
             var offset = 0
             while offset < bytes.count {
-                guard self?.isRunning ?? false else { return }
-                let written = bytes[offset...].withUnsafeBytes { Darwin.write(terminal.fd, $0.baseAddress, $0.count) }
+                guard let self, self.isRunning else { return }
+                if self.lock.withLock({ self.givenUp }) != round {
+                    // (What of it the terminal took after the interrupt had emptied it, at most one piece.)
+                    var input = FREAD
+                    _ = ioctl(terminal.fd, TIOCFLUSH, &input)
+                    return
+                }
+                // In pieces: a program that reads nothing lets the terminal fill, and the rest waits here, where it can be given up.
+                let end = min(bytes.count, offset + PtyProcess.writePiece)
+                self.lock.withLock { self.writeCalls += 1 }
+                let written = bytes[offset..<end].withUnsafeBytes { Darwin.write(terminal.fd, $0.baseAddress, $0.count) }
                 if written > 0 {
                     offset += written
                 } else if errno != EINTR && errno != EAGAIN {
@@ -197,6 +238,20 @@ public final class PtyProcess: @unchecked Sendable {
                 }
             }
         }
+    }
+    static let writePiece = 256
+
+    /// Ctrl-C while something waits to be written: a program that handles keys itself reads them, and nothing waits
+    /// for long. One that leaves interrupts to the terminal is busy and reads nothing; the key would wait behind
+    /// everything that was pasted. The terminal is told to interrupt, as it does itself when it reads the key: what
+    /// was typed ahead is dropped, and the program gets the signal. `false`: not the case, the key goes its way.
+    private func interruptPastWhatWaits() -> Bool {
+        guard lock.withLock({ running && waitingWrites > 0 }) else { return false }
+        var settings = termios()
+        guard tcgetattr(terminal.fd, &settings) == 0, settings.c_lflag & tcflag_t(ISIG) != 0, settings.c_cc.8 == 0x03 else { return false }      // (c_cc[VINTR])
+        lock.withLock { givenUp += 1 }
+        // TIOCSIG (sys/ttycom.h, _IO('t', 95)): the terminal empties its queues and signals the program in front.
+        return ioctl(terminal.fd, 0x2000_745f, SIGINT) == 0
     }
 
     /// The window has a new size: the terminal is told, and the program gets SIGWINCH.

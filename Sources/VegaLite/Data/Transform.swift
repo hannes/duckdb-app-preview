@@ -148,7 +148,7 @@ public struct InMemoryTransformer: ChartTransformer {
             rows = InMemoryTransformer.aggregate(rows, aggregate)
         }
         if let impute = plan.impute {
-            rows = InMemoryTransformer.impute(rows, impute)
+            rows = try InMemoryTransformer.impute(rows, impute)
         }
         if let stack = plan.stack {
             InMemoryTransformer.stack(&rows, stack)
@@ -206,7 +206,10 @@ public struct InMemoryTransformer: ChartTransformer {
     }
 
     /// For every group, a row with 0 for each key value the group has none for.
-    static func impute(_ rows: [DataRow], _ plan: TransformPlan.Impute) -> [DataRow] {
+    /// The most places that stacked lines or areas are filled in for: every group has one at every key.
+    static let mostImputed = 50_000
+
+    static func impute(_ rows: [DataRow], _ plan: TransformPlan.Impute) throws -> [DataRow] {
         var keys: [DataValue] = [], seenKeys = Set<DataValue>()
         var groups: [[DataValue]] = [], groupIndex: [[DataValue]: Int] = [:]
         var have: [Set<DataValue>] = []
@@ -220,6 +223,8 @@ public struct InMemoryTransformer: ChartTransformer {
                 have.append([key])
             }
         }
+        // (Thousands of groups at thousands of keys are millions of rows, and none of them is to be seen.)
+        guard groups.count * keys.count <= mostImputed else { throw ChartError.tooManyRows(count: groups.count * keys.count, limit: mostImputed) }
         var out = rows
         for (i, g) in groups.enumerated() {
             for key in keys where !have[i].contains(key) {

@@ -3,6 +3,7 @@
 // A database file opens as a database (a window of its own); a file of SQL is a query tab;
 // every other file and every folder is handed to the conversation, as if it had been dropped
 // on it. Foundation only: the windows act on the plan (WorkbenchCoordinator).
+import DuckDBEngine
 import Foundation
 
 public enum OpenedItem: Equatable, Sendable {
@@ -92,6 +93,25 @@ public struct OpenPlan: Equatable, Sendable {
         return "“\(name)” is already open in this window, and not read-only. To open it read-only, close the window and open the file again."
     }
 
+    /// What the window that comes forward says when a file was asked for that it has already, but not as the
+    /// database it is named after: attached to it, or its own database under another of the file's names.
+    public static func noteForFileHeld(name: String, windowFile: URL?, asked: URL) -> String {
+        func identity(_ url: URL?) -> [NSNumber]? {
+            guard let url, let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let volume = attributes[.systemNumber] as? NSNumber, let file = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            return [volume, file]
+        }
+        if let mine = identity(windowFile), mine == identity(asked) { return "“\(name)” is another name of the file this window has open." }
+        return "“\(name)” is attached to this window’s database."
+    }
+
+    /// What a window says when its results have no place on disk (the app's folders cannot be written to: a
+    /// home folder that is read-only): once in a launch. Nil when there is nothing to say.
+    public static func noteForResults(_ state: ResultStoreState, saidBefore: Bool) -> String? {
+        guard case .inMemory = state, !saidBefore else { return nil }
+        return "DuckDB cannot write to its folders in your Library. Statements run; results are held in memory and are not kept when a window closes, and tabs and settings may not be saved."
+    }
+
     /// Where what is for the conversation goes, by what the window in front shows.
     public enum AskRoute: Equatable, Sendable {
         /// The conversation of that window: as if dropped on it.
@@ -117,8 +137,7 @@ public struct OpenPlan: Equatable, Sendable {
     public static func query(for url: URL, isFolder: Bool) -> String {
         guard isFolder else { return OpenedFile.query(for: url) }
         // (No pattern characters of the path itself may count: the listing is of the folder as it is named.)
-        let escaped = url.path.replacingOccurrences(of: "[", with: "[[]").replacingOccurrences(of: "*", with: "[*]").replacingOccurrences(of: "?", with: "[?]")
-        return "FROM glob('" + (escaped + "/*").replacingOccurrences(of: "'", with: "''", options: .literal) + "');"
+        return "FROM glob('" + (OpenedFile.asItself(url.path) + "/*").replacingOccurrences(of: "'", with: "''", options: .literal) + "');"
     }
 }
 
@@ -187,16 +206,46 @@ public enum QueryFile {
         }
     }
 
-    /// UTF-8 first, then UTF-16 with its mark, then Latin 1 (every byte is a character there:
-    /// only for a file without a zero byte, which no text in a one-byte encoding has).
+    /// The five bytes that the one-byte encoding of Windows has no character for.
+    static func hasNoPlaceInWindowsText(_ byte: UInt8) -> Bool { [0x81, 0x8D, 0x8F, 0x90, 0x9D].contains(byte) }
+
+    /// Sixteen bits a character without the mark that says so, where it can be told: every second byte is a
+    /// zero and the others are plain letters, tabs and line ends. (Text with other characters in it, written so,
+    /// is not told apart from bytes that are no text, and stays what it was: not text.)
+    static func wideWithoutMark(_ data: Data) -> String.Encoding? {
+        guard data.count >= 4, data.count % 2 == 0 else { return nil }
+        func holds(zeroAt place: Int) -> Bool {
+            var index = 0
+            for byte in data {
+                if index % 2 == place {
+                    if byte != 0 { return false }
+                } else if !(byte >= 0x20 && byte < 0x7F || byte == 0x09 || byte == 0x0A || byte == 0x0D) {
+                    return false
+                }
+                index += 1
+            }
+            return true
+        }
+        if holds(zeroAt: 1) { return .utf16LittleEndian }
+        if holds(zeroAt: 0) { return .utf16BigEndian }
+        return nil
+    }
+
+    /// UTF-16 without its mark where that can be told, UTF-8, then UTF-16 with its mark, then the one-byte encoding of Windows (Latin 1
+    /// with quotes, dashes and the euro where Latin 1 has control codes), then Latin 1 itself
+    /// (every byte is a character there). The last two only for a file without a zero byte,
+    /// which no text in a one-byte encoding has.
     public static func read(_ file: URL, largest: Int = largest) -> Result<String, Refusal> {
         guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return .failure(.unreadable) }
         guard size <= largest else { return .failure(.tooLarge(bytes: size)) }
         guard let data = try? Data(contentsOf: file) else { return .failure(.unreadable) }
         guard data.count <= largest else { return .failure(.tooLarge(bytes: data.count)) }
+        if let wide = wideWithoutMark(data), let text = String(data: data, encoding: wide) { return .success(text) }
         if let text = String(data: data, encoding: .utf8) { return text.utf8.contains(0) ? .failure(.notText) : .success(text) }
         if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]), let text = String(data: data, encoding: .utf16) { return .success(text) }
-        guard !data.contains(0), let text = String(data: data, encoding: .isoLatin1) else { return .failure(.notText) }
+        guard !data.contains(0) else { return .failure(.notText) }
+        if !data.contains(where: { QueryFile.hasNoPlaceInWindowsText($0) }), let text = String(data: data, encoding: .windowsCP1252) { return .success(text) }
+        guard let text = String(data: data, encoding: .isoLatin1) else { return .failure(.notText) }
         return .success(text)
     }
 }

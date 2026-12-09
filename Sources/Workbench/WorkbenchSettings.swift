@@ -150,11 +150,14 @@ public final class WorkbenchSettings {
     /// The choices for "Keep previous results up to", in megabytes; 0 is unlimited.
     public static let resultCacheChoices = [256, 1024, 4096, 0]
     public static let defaultResultCacheMegabytes = 1024
+    /// The most megabytes the setting is taken for (a million gigabytes): a larger number in the preferences, which
+    /// as bytes is more than a number holds, became no bytes at all, or fewer than none.
+    public static let mostResultCacheMegabytes = 1 << 30
 
     /// How much the previous results of a window may take together, in megabytes (0: no limit).
     public var resultCacheMegabytes: Int {
-        get { store.object(forKey: Key.resultCacheMegabytes) == nil ? Self.defaultResultCacheMegabytes : max(0, store.integer(forKey: Key.resultCacheMegabytes)) }
-        set { store.set(max(0, newValue), forKey: Key.resultCacheMegabytes); changed() }
+        get { store.object(forKey: Key.resultCacheMegabytes) == nil ? Self.defaultResultCacheMegabytes : min(max(0, store.integer(forKey: Key.resultCacheMegabytes)), Self.mostResultCacheMegabytes) }
+        set { store.set(min(max(0, newValue), Self.mostResultCacheMegabytes), forKey: Key.resultCacheMegabytes); changed() }
     }
 
     /// The same in bytes, as `ResultBudget.limit` takes it (`nil`: no limit).
@@ -270,6 +273,37 @@ public final class WorkbenchSettings {
         guard let other = notification.object as? WorkbenchSettings else { return false }
         return other === self || other.store === store
     }
+}
+
+/// A setting that every window also has a switch of its own for (Live Preview, the Column Explorer): a window
+/// starts with the setting, its switch changes it for that window, and when the setting itself is changed, in
+/// Settings, the open windows follow that change. (They did not: the setting was read when a window was made,
+/// and switching it off in Settings changed nothing that could be seen.)
+public struct FollowedSetting: Equatable, Sendable {
+    public private(set) var seen: Bool
+    public init(_ value: Bool) { seen = value }
+    /// The setting as it is now: the value for the window when it has changed since it was last looked at, `nil`
+    /// when it has not (another setting changed, and the window's own switch stands).
+    public mutating func changed(to value: Bool) -> Bool? {
+        guard value != seen else { return nil }
+        seen = value
+        return value
+    }
+}
+
+/// What "Keep results between launches" means for what is on disk. A window takes the setting when it opens
+/// (its results are in the store or they are not, for as long as its database is open); switched off afterwards,
+/// what the open windows have written still must not outlive the session.
+public enum KeptResults {
+    /// Whether a window's kept results are removed from the store as the window closes: those of a scratch
+    /// window that is discarded, and everybody's when results are not kept between launches.
+    public static func goWithTheWindow(isScratch: Bool, discarded: Bool, keepsBetweenLaunches: Bool) -> Bool {
+        (isScratch && discarded) || !keepsBetweenLaunches
+    }
+
+    /// At launch, the stores to remove: those not used for this many days; every one (nil) when results are not
+    /// kept between launches (what a quit, or a window that was open when the setting was switched off, left).
+    public static func sweepAtLaunch(keepsBetweenLaunches: Bool) -> Int? { keepsBetweenLaunches ? 30 : nil }
 }
 
 /// The list behind File > Open Recent: newest first, each file once, a fixed length.

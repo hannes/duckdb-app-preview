@@ -198,8 +198,18 @@ public final class ModelSetupModel {
     public func download(_ id: String) { Task { await library.download(id) } }
     public func pause(_ id: String) { Task { await library.pause(id) } }
 
+    /// Why the last removal could not be done, in words; `nil` after the next one that could.
+    public private(set) var problem: String?
+
     public func delete(_ id: String) async {
-        try? await library.delete(id)
+        do {
+            try await library.delete(id)
+            if problem != nil { problem = nil; notify() }
+        } catch {
+            problem = (error as? ModelFailure)?.message ?? error.localizedDescription
+            notify()
+            return
+        }
         if !rows.contains(where: { $0.id == id && $0.entry.isImported }) { return }
         await reload()
     }

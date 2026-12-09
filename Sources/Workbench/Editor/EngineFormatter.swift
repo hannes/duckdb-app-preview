@@ -289,6 +289,9 @@ public final class EngineFormatter: @unchecked Sendable {
         }
         let step = String(repeating: " ", count: options.indent)
         var result = ""
+        // (Its length in UTF-16 units, counted as it grows: asked of the string after every token it is the whole
+        // string counted again as soon as one letter in it is not ASCII, and a long statement takes the square of its time.)
+        var length = 0
         var position = 0                       // in `formatted`
         var newCaret: Int?
         for index in before.indices {
@@ -316,10 +319,10 @@ public final class EngineFormatter: @unchecked Sendable {
                 if caretIsHere, let caret {
                     // Somebody is writing here: as it is.
                     gap = old.substring(with: NSRange(location: oldGapStart, length: oldGapEnd - oldGapStart))
-                    newCaret = (result as NSString).length + (caret - oldGapStart)
+                    newCaret = length + (caret - oldGapStart)
                 } else {
                     // The indentation of the line that is being written, and of the line DuckDB starts next.
-                    let line = result.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+                    let line = result.range(of: "\n", options: [.backwards, .literal]).map { String(result[$0.upperBound...]) } ?? result
                     let lineIndent = String(line.prefix { $0 == " " || $0 == "\t" })
                     let breaks = gap.range(of: "\n", options: .backwards)
                     let nextIndent = breaks.map { String(gap[$0.upperBound...]) } ?? lineIndent + step
@@ -355,7 +358,7 @@ public final class EngineFormatter: @unchecked Sendable {
                 if let line = gap.range(of: "\n", options: typed.contains("\n") ? .backwards : []) {
                     behind = String(typed.contains("\n") ? gap[line.upperBound...] : gap[line.lowerBound...])
                 }
-                newCaret = (result as NSString).length + (typed as NSString).length
+                newCaret = length + (typed as NSString).length
                 gap = typed + behind
             }
             if here.isEmpty, index > 0 {
@@ -372,10 +375,12 @@ public final class EngineFormatter: @unchecked Sendable {
                 }
             }
             result += gap
-            let start = (result as NSString).length
+            length += gap.utf16.count
+            let start = length
             // Spelling: the cursor's word and every word that is not a keyword are the typist's.
             let keep = index == caretToken || !grammar[index] || options.keywordCase == .keep
             result += keep ? was : now
+            length += (keep ? was : now).utf16.count
             if let caret, newCaret == nil, caret > before[index].range.lowerBound, caret <= before[index].range.upperBound {
                 newCaret = start + (caret - before[index].range.lowerBound)
             }
@@ -386,11 +391,11 @@ public final class EngineFormatter: @unchecked Sendable {
         let lastEnd = before[before.count - 1].range.upperBound
         let rest = hidden[nextHidden...]
         if caret.map({ $0 <= lastEnd }) ?? true, let clause = rest.first(where: \.isClause), !rest.contains(where: { !$0.isClause && $0.range.lowerBound < clause.range.lowerBound }) {
-            let line = result.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+            let line = result.range(of: "\n", options: [.backwards, .literal]).map { String(result[$0.upperBound...]) } ?? result
             result += "\n" + String(line.prefix { $0 == " " || $0 == "\t" }) + text(of: clause) + old.substring(from: clause.range.upperBound)
             return (result, newCaret)
         }
-        if let caret, newCaret == nil { newCaret = (result as NSString).length + max(0, caret - lastEnd) }
+        if let caret, newCaret == nil { newCaret = length + max(0, caret - lastEnd) }
         result += old.substring(from: lastEnd)
         return (result, newCaret)
     }

@@ -283,6 +283,8 @@ enum Resolver {
         var mode: StackMode?
         if let s = stacked.def.stack { mode = s } else if barOrArea { mode = .zero }
         guard let mode, mode != StackMode.none else { return nil }
+        // (stack.ts: nothing is stacked on a scale that is not linear, where a sum has no length. Asked for in words, it is said.)
+        if stacked.def.stack == nil, let scale = stacked.def.scale?.type, scale != .linear { return nil }
         if unit.isAggregated, stackBy.isEmpty { return nil }
         if unit[fieldChannel == .x ? .x2 : .y2] != nil { return nil }
         var sortFields = stackBy, descending = stackBy.map { _ in true }

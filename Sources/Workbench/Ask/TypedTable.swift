@@ -44,7 +44,7 @@ public enum TypedTables {
     /// A line taken apart at its bars, as written (with what stands before the first bar and after the last);
     /// `nil` when it has no bar outside code, or "||" (SQL). A bar inside `code` and one written "\|" divide nothing,
     /// and neither does the bar of a marker that says how a result is shown ({{result:r3|chart}}).
-    static func parts(_ text: String) -> [String]? {
+    static func parts(_ text: String, emptyCells: Bool = false) -> [String]? {
         var parts: [String] = []
         var cell = ""
         var inCode = false
@@ -58,7 +58,7 @@ public enum TypedTables {
                     cell.removeLast()
                     cell.append("|")
                 } else {
-                    if previous == "|" { return nil }
+                    if previous == "|", !emptyCells { return nil }
                     parts.append(cell)
                     cell = ""
                 }
@@ -73,9 +73,10 @@ public enum TypedTables {
 
     /// The cells of a line that is divided by bars; `nil` when it is not (no bar outside
     /// code, or "||"). `barred`: it begins and ends with a bar, as a markdown table's lines do.
-    static func cells(_ line: String) -> (cells: [String], barred: Bool)? {
+    /// `inTable`: the line follows a table's rule; there, between the bars of a row, "||" is a cell left empty.
+    static func cells(_ line: String, inTable: Bool = false) -> (cells: [String], barred: Bool)? {
         let text = line.trimmingCharacters(in: .whitespaces)
-        guard var parts = parts(text) else { return nil }
+        guard var parts = parts(text, emptyCells: inTable && text.hasPrefix("|") && text.hasSuffix("|") && !text.hasPrefix("||")) else { return nil }
         let barred = text.hasPrefix("|") && text.hasSuffix("|") && parts.count >= 3
         if text.hasPrefix("|") { parts.removeFirst() }
         if parts.last == "" { parts.removeLast() }           // what follows the bar the line ends with
@@ -160,13 +161,28 @@ public enum TypedTables {
         return cells.isEmpty ? [] : rows(from: 0)
     }
 
+    /// The code of a fence that begins and ends on one line ("```sql SELECT 1```"), and `nil` for any other line.
+    static func oneLineCode(_ line: some StringProtocol) -> (language: String?, text: String)? {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        guard text.hasPrefix("```"), text.hasSuffix("```"), text.count > 6 else { return nil }
+        let inner = text.dropFirst(3).dropLast(3).trimmingCharacters(in: .whitespaces)
+        guard !inner.isEmpty, !inner.contains("```"), !inner.allSatisfy({ $0 == "`" }) else { return nil }
+        if inner.lowercased().hasPrefix("sql ") { return ("sql", inner.dropFirst(4).trimmingCharacters(in: .whitespaces)) }
+        return (nil, inner)
+    }
+
+    /// A line that begins or ends a code block. (One with its code on it does neither.)
+    static func isFence(_ line: some StringProtocol) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).hasPrefix("```") && oneLineCode(line) == nil
+    }
+
     /// The lines of a text, with tables that arrived on one line taken apart.
     public static func lines(of text: String) -> [String] {
         let lines = text.components(separatedBy: "\n")
         guard text.contains("-|") || text.contains("- |") || text.contains("-:|") || text.contains("-: |") else { return lines }
         var inCode = false
         return lines.flatMap { line -> [String] in
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle(); return [line] }
+            if isFence(line) { inCode.toggle(); return [line] }
             return inCode ? [line] : unjoined(line)
         }
     }
@@ -183,7 +199,8 @@ public enum TypedTables {
         }
         while index < lines.count {
             let line = lines[index]
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle(); index += 1; continue }
+            if isFence(line) { inCode.toggle(); index += 1; continue }
+            if oneLineCode(line) != nil { index += 1; continue }
             guard !inCode, line.contains("|"), let first = cells(line) else { index += 1; continue }
             // A header and its rule, then the rows.
             if index + 1 < lines.count, let rule = cells(lines[index + 1]), isRule(rule.cells), !isRule(first.cells),
@@ -191,7 +208,7 @@ public enum TypedTables {
                 let count = first.cells.count
                 var rows: [[String]] = []
                 var end = index + 2
-                while end < lines.count, !lines[end].trimmingCharacters(in: .whitespaces).hasPrefix("```"), let row = cells(lines[end]) {
+                while end < lines.count, !lines[end].trimmingCharacters(in: .whitespaces).hasPrefix("```"), let row = cells(lines[end], inTable: true) {
                     if !isRule(row.cells) { rows.append(fitted(row.cells, count)) }
                     end += 1
                 }
@@ -288,7 +305,7 @@ public enum TypedTables {
         var lines = text.components(separatedBy: "\n")
         func begins(_ line: String) -> Bool { line.trimmingCharacters(in: .whitespaces).hasPrefix("|") }
         var inCode = false
-        for line in lines where line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle() }
+        for line in lines where isFence(line) { inCode.toggle() }
         guard !inCode, let last = lines.last else { return text }
         // (A text that ends with a line break has no line that is being written.)
         let unfinished = !last.isEmpty

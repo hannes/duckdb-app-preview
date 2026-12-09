@@ -136,9 +136,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     // MARK: the catalog
 
     /// A new snapshot of the catalog (or the same one with another filter).
-    func show(_ new: CatalogSnapshot, current newCurrent: CurrentNamespace? = nil) {
+    /// - Parameter opening: rows that are opened with it, as paths of names (`FileViewsReveal`: the database of the
+    ///   files' views, the first time it holds one). Nothing else of the list changes for them: the selection and the
+    ///   keyboard stay where they are, and the list stands where it stood, unless nothing is selected and the
+    ///   opened row is out of sight.
+    func show(_ new: CatalogSnapshot, current newCurrent: CurrentNamespace? = nil, opening: [[String]] = []) {
         _ = view
-        guard new != snapshot || newCurrent != current || !hasShownCatalog || restoredPending else { return }
+        guard new != snapshot || newCurrent != current || !hasShownCatalog || restoredPending || !opening.isEmpty else { return }
         // (The rows of the last session are opened by the first catalog that has rows.)
         if restoredPending { if !new.databases.isEmpty { restoredPending = false } } else { rememberExpanded() }
         let selected = selectedPath ?? restoredSelection, origin = scrollView.contentView.bounds.origin
@@ -160,8 +164,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             expanded.insert([newCurrent.database])
             expanded.insert([newCurrent.database, newCurrent.schema])
         }
+        expanded.formUnion(opening)
         rebuild()
         restore(selection: selected, scroll: moved ? nil : origin)
+        if !moved, selected == nil, let first = opening.first, let node = CatalogTree.nodes(at: [first], in: roots).first {
+            let row = outline.row(forItem: node)
+            if row >= 0, !outline.rect(ofRow: row).intersects(outline.visibleRect) {
+                outline.scrollRowToVisible(min(outline.numberOfRows - 1, row + min(CatalogTree.schemaRows(of: node).reduce(0) { $0 + $1.children.count }, 8)))
+                outline.scrollRowToVisible(row)
+            }
+        }
         if moved, let newCurrent, let schema = CatalogTree.nodes(at: [[newCurrent.database], [newCurrent.database, newCurrent.schema]], in: roots).last {
             let row = outline.row(forItem: schema)
             if row >= 0 {
@@ -180,7 +192,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let isEmpty = phase == .idle && notices.isEmpty && remote.isEmpty
         restoreStack.edgeInsets = isEmpty ? NSEdgeInsets() : NSEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
         if phase == .restoring {
-            let spinner = NSProgressIndicator()
+            let spinner = WorkbenchTheme.progress("Restoring the session")
             spinner.style = .spinning
             spinner.controlSize = .small
             spinner.startAnimation(nil)
@@ -368,6 +380,20 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     /// For screenshots and checks: selects the row at this path, as the app does (no summary follows).
     func select(path: [String]) { restore(selection: path, scroll: nil) }
+
+    /// For pictures and their checks: the rows on screen, each as its depth and name ("0 files", "1 ducks"), and
+    /// whether the row at a path is open.
+    var rowsForShots: [String] {
+        (0..<outline.numberOfRows).compactMap { row in (outline.item(atRow: row) as? CatalogNode).map { "\(outline.level(forRow: row)) \($0.name)" } }
+    }
+    func isOpenForShots(path: [String]) -> Bool {
+        CatalogTree.nodes(at: [path], in: roots).first.map { outline.isItemExpanded($0) } ?? false
+    }
+    /// For checks: the row at this path is folded shut, as a click on its triangle does.
+    func collapseForShots(path: [String]) {
+        if let node = CatalogTree.nodes(at: [path], in: roots).first { outline.collapseItem(node) }
+    }
+    var hasSelectionForShots: Bool { outline.selectedRow >= 0 }
 
     /// For screenshots: opens the table at this path.
     func expand(path: [String]) {

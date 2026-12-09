@@ -40,6 +40,8 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     private var isReady = false
     private var waitingFiles: [URL] = []
     private let recentMenu = NSMenu(title: "Open Recent")
+    /// Query > Earlier Results: the list of the front tab's earlier results, as the button at the end of their strip has it.
+    private let earlierResultsMenu = NSMenu(title: ResultStackView.listTitle)
 
     /// How a window is put up, when not in the usual way: the off-screen harness places every
     /// window outside the screens and the app is never activated.
@@ -67,6 +69,8 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         self.makeEnvironment = makeEnvironment
         super.init()
         recentMenu.delegate = self
+        earlierResultsMenu.delegate = self
+        fillEarlierResults(with: [])
     }
 
     var isEmpty: Bool { windows.isEmpty }
@@ -86,9 +90,10 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
             // The state of the last run is read before anything can be written over it.
             loadedSession = made.sessionStore?.load()
             sessionLoaded = made.sessionStore != nil
-            // Result stores of databases that were not opened for a month are removed, off the main thread.
-            let engine = made.engine
-            Task.detached(priority: .utility) { await engine.removeResultStores(unusedForDays: 30) }
+            // Result stores of databases that were not opened for a month are removed, off the main thread; all
+            // of them when results are not kept between launches.
+            let engine = made.engine, days = KeptResults.sweepAtLaunch(keepsBetweenLaunches: settings.keepResultsBetweenLaunches)
+            Task.detached(priority: .utility) { await engine.removeResultStores(unusedForDays: days) }
             return made
         } catch {
             engineFailure = (error as? EngineError)?.description ?? error.localizedDescription
@@ -265,6 +270,9 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         controller.onStateChange = { [weak self] _, urgency in self?.syncWindows(urgency) }
         controller.canRelocate = { [weak self] controller, file in self?.window(for: file).map { $0 === controller } ?? true }
         controller.onSavedAs = { [weak self] _, file in self?.settings.noteOpened(file) }
+        controller.onInstanceChange = { [weak self] controller in
+            if let extensions = self?.extensionsWindow, extensions.owner === controller { extensions.attach(controller) }
+        }
         controller.onOpenFiles = { [weak self] in self?.openFiles(nil) }
         controller.surfaces.askArea?.recentPaths = { [weak self] in self?.settings.recentDatabases ?? [] }
         controller.surfaces.askArea?.onOpenRecent = { [weak self] path in self?.open([URL(fileURLWithPath: path)]) }
@@ -304,7 +312,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
                 controller.window.close()
                 existing.window.makeKeyAndOrderFront(nil)
                 if existing.model.location.fileURL.map(TabStore.key(forFile:)) != TabStore.key(forFile: file) {
-                    existing.note("“\(file.lastPathComponent)” is attached to this window’s database.")
+                    existing.note(OpenPlan.noteForFileHeld(name: file.lastPathComponent, windowFile: existing.model.location.fileURL, asked: file))
                 }
                 return
             }
@@ -631,6 +639,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
                 snapshot.workspaces[window.workspace] = legacy
                 snapshot.windows = [window]
             }
+            environment.tabStore?.setAside(TabStore.key(forScratch: 1))
         }
         let skip = !settings.restoreWindows || NSEvent.modifierFlags.contains(.shift)
         store.update(.now) { snapshot in
@@ -722,7 +731,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
     /// of somebody's tables.
     private func sweepScratchDatabases(_ loaded: SessionStore.Loaded, engine: Engine, store: SessionStore) {
         switch loaded.notice {
-        case .none, .damaged(recovered: true): break
+        case .none, .damaged(recovered: true), .partlyRead: break
         case .damaged(recovered: false), .newerVersion, .setAside:
             // (Nor at any later launch: the session that is begun now does not name them, and would lose them at the next.)
             Task.detached(priority: .utility) {
@@ -840,6 +849,7 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
             line.title = Self.versionLine(engine: environment?.engine.libraryVersion, bundled: SettingsWindowController.bundledDuckDBVersion())
             return
         }
+        if menu === earlierResultsMenu { fillEarlierResults(with: frontDatabaseWindow?.earlierResultItems() ?? []); return }
         guard menu === recentMenu else { return }
         menu.removeAllItems()
         let existing = settings.recentDatabases.filter { FileManager.default.fileExists(atPath: $0) }
@@ -855,6 +865,16 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         if !existing.isEmpty { menu.addItem(.separator()) }
         let clear = menu.addItem(withTitle: "Clear Menu", action: #selector(clearRecent(_:)), keyEquivalent: "")
         clear.target = self
+    }
+
+    private func fillEarlierResults(with items: [NSMenuItem]) {
+        earlierResultsMenu.removeAllItems()
+        earlierResultsMenu.autoenablesItems = false
+        for item in items { earlierResultsMenu.addItem(item) }
+        guard items.isEmpty else { return }
+        let none = NSMenuItem(title: "No Earlier Results", action: nil, keyEquivalent: "")
+        none.isEnabled = false
+        earlierResultsMenu.addItem(none)
     }
 
     /// ⌘W: in a database window the query tab (the window with the last one); elsewhere the window.
@@ -1015,6 +1035,9 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         query.addItem(item("Show Older Result", #selector(DatabaseWindowController.stepResult(_:)), String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option], tag: 1))
         query.addItem(item("Show Newer Result", #selector(DatabaseWindowController.stepResult(_:)), String(UnicodeScalar(NSRightArrowFunctionKey)!), [.command, .option], tag: -1))
         query.addItem(item("Show Latest Result", #selector(DatabaseWindowController.stepResult(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .option], tag: 0))
+        let earlier = item(ResultStackView.listTitle, nil)
+        earlier.submenu = earlierResultsMenu
+        query.addItem(earlier)
         query.addItem(item("Clear Results", #selector(DatabaseWindowController.clearResults(_:))))
         let clearAll = item("Clear All Including Pinned", #selector(DatabaseWindowController.clearResults(_:)), "", [.option], tag: 1)
         clearAll.isAlternate = true

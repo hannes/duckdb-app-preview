@@ -20,6 +20,9 @@ extension WorkbenchCoordinator {
             let identifier = Bundle.main.bundleIdentifier ?? AppPaths.standardIdentifier
             let caches = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory()))
                 .appendingPathComponent(identifier, isDirectory: true)
+            // Both folders are for their owner only, also those an earlier version made (PrivateFolder).
+            PrivateFolder.keep(caches)
+            PrivateFolder.keep(AppPaths.tabsDirectory(home: Surroundings.home, identifier: identifier).deletingLastPathComponent())
             AppPaths.removeLeftoverTemporaryFolders(in: caches)
             // Relative paths in SQL (FROM 'data.csv') are meant from the home folder, not from "/",
             // which is where an app started by the Finder is.

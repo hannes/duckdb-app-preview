@@ -241,6 +241,29 @@ public enum AskFileViews {
         return Plan(name: shared.isEmpty ? name(for: folder) : shared, source: plainly(written), from: literal, byKind: "\(reader)(\(literal))")
     }
 
+    /// The Parquet files a finished statement only counted or took the smallest and largest value of: DuckDB answers
+    /// that from the file's footer, and the profile then has no scan and names no file (a COLUMN_DATA_SCAN stands
+    /// where the scan was). They are taken from the statement: a file that is there, written out whole after FROM or
+    /// JOIN or as all that Parquet's reader is given. Nothing when the profile has no such operator.
+    public static func footerReads(in profile: OperatorProfile, of sql: String, home: String = NSHomeDirectory()) -> [Read] {
+        func answered(_ node: OperatorProfile) -> Bool { node.name.uppercased() == "COLUMN_DATA_SCAN" || node.children.contains(where: answered) }
+        guard answered(profile),
+              let written = try? NSRegularExpression(pattern: "\\b(?:from|join)\\s+'((?:[^']|'')*)'|\\b(?:read_parquet|parquet_scan)\\s*\\(\\s*'((?:[^']|'')*)'\\s*\\)", options: [.caseInsensitive]) else { return [] }
+        let text = sql as NSString
+        var found: [Read] = []
+        for match in written.matches(in: sql, range: NSRange(location: 0, length: text.length)) {
+            let range = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+            var path = text.substring(with: range).replacingOccurrences(of: "''", with: "'")
+            if path.hasPrefix("~/") { path = home + path.dropFirst() }
+            // (A pattern is several files, or none: only a file by its own name.)
+            guard path.hasPrefix("/"), !AskSplitRead.isPattern(path), AskFileFacts.kind(ofName: (path as NSString).lastPathComponent).kind == .parquet else { continue }
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), !isFolder.boolValue, !found.contains(where: { $0.plan.source == path }) else { continue }
+            found.append(Read(plan: file(path, kind: .parquet), columns: [], isPlain: true))
+        }
+        return found
+    }
+
     /// The local data files a finished statement read, from the scan operators of its profile: DuckDB puts what a
     /// scan was given under "Filename(s)" (one path, with ~ as it was written; a pattern as it was written, not the
     /// files it matched; the paths of a list, after the fifth "..."), and how many files that were under "Total Files Read". A scan is left

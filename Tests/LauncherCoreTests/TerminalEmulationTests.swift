@@ -45,6 +45,44 @@ private let esc = "\u{1b}"
 private let bel = "\u{07}"
 private let st = "\u{1b}\\"
 
+/// A program that is ended while it has the terminal in a state of its own (a pager, an
+/// editor: killed, crashed, out of memory) leaves that state behind. The window stays
+/// with a message, and has to be a window in which what was printed before can be read,
+/// scrolled to, selected and copied.
+@Suite struct WhatIsLeftOfAProgramThatEndedInTheMiddleOfSomething {
+    private func lines(of emulation: Emulation) -> [String] {
+        (0..<emulation.terminal.rows).map { emulation.terminal.getLine(row: $0)?.translateToString(trimRight: true) ?? "" }
+    }
+
+    @Test func theScreenOfAPagerIsLeftAndTheMouseIsTheWindowsAgain() {
+        let emulation = Emulation(columns: 60, rows: 10)
+        emulation.feed("a result\r\nD select * from t;\r\n")
+        emulation.feed("\(esc)[?1049h\(esc)[?1000h\(esc)[?1006h\(esc)[?2004h\(esc)[?1h\(esc)[2J\(esc)[Hthe pager's page\r\n")
+        #expect(emulation.terminal.isCurrentBufferAlternate && emulation.terminal.mouseMode != .off)
+        emulation.feed(SessionEnd.shown(message: "duckdb was ended by signal 9 (SIGKILL).", alternateScreen: emulation.terminal.isCurrentBufferAlternate))
+        // The screen with the scrollback, and what was on it, with the message under it.
+        #expect(!emulation.terminal.isCurrentBufferAlternate)
+        #expect(lines(of: emulation).prefix(5) == ["a result", "D select * from t;", "", "duckdb was ended by signal 9 (SIGKILL).", SessionEnd.howToClose], "\(lines(of: emulation))")
+        // A drag selects (with mouse reporting on it would be sent to the program that is gone).
+        #expect(emulation.terminal.mouseMode == .off)
+        #expect(!emulation.terminal.bracketedPasteMode && !emulation.terminal.applicationCursor)
+    }
+
+    /// The message is readable whatever the program had set: a part of the screen that
+    /// scrolls, the line-drawing characters, insert mode, no wrapping, an update held back.
+    @Test func theMessageIsReadableWhateverTheProgramHadSet() {
+        for state in ["\(esc)[2;3r\(esc)[?6h", "\(esc)(0", "\(esc))0\u{0e}", "\(esc)[4h", "\(esc)[?7l", "\(esc)[?69h\(esc)[20;25s", "\(esc)[?2026h", "\(esc)[8m\(esc)[7m"] {
+            let emulation = Emulation(columns: 60, rows: 10)
+            emulation.feed("a result\r\n" + state + "\(esc)[2;1HD")
+            emulation.feed(SessionEnd.shown(message: "duckdb was ended by signal 11 (SIGSEGV)."))
+            let shown = lines(of: emulation).filter { !$0.isEmpty }      // (where the cursor was put counts from the scrolling part, in the first)
+            #expect(shown.prefix(4) == ["a result", "D", "duckdb was ended by signal 11 (SIGSEGV).", SessionEnd.howToClose], "\(state.debugDescription): \(shown)")
+            let cell = emulation.terminal.getCharData(col: 0, row: lines(of: emulation).firstIndex { $0.hasPrefix("duckdb was") } ?? 0)
+            #expect(cell?.attribute.style.contains(.invisible) == false && cell?.attribute.style.contains(.inverse) == false, "\(state.debugDescription)")
+        }
+    }
+}
+
 @Suite struct WhatTheTerminalAnswersToWhatAProgramPrints {
     /// What DuckDB asks at start, and the answers it waits for (five seconds, if none comes).
     @Test func theQuestionsDuckDBAsksAtStartAreAnsweredAtOnce() {
@@ -360,6 +398,39 @@ struct TheNameOfAWindowWithTheRealDuckDB {
         #expect(name(within: 20, is: "sales") == "sales")
         box.process?.write(Array("create schema staging; use sales.staging;\r".utf8))
         #expect(name(within: 20, is: "sales.staging") == "sales.staging")
+        // At its prompt DuckDB reads keys itself; while a statement runs it has given the terminal back (Clear asks by this).
+        #expect(box.process?.readsKeysItself == true)
+        box.process?.write(Array("select count(*) from range(100000000000) a, range(10) b where a.range % 7 = b.range;\r".utf8))
+        var busy = false
+        for _ in 0..<100 where !busy { usleep(50_000); busy = box.process?.readsKeysItself == false }
+        #expect(busy)
+        box.process?.write([0x03])
+        var back = false
+        for _ in 0..<200 where !back { usleep(50_000); back = box.process?.readsKeysItself == true }
+        #expect(back)
+        // Clear while a statement runs: the screen is emptied, and what the statement prints afterwards stays.
+        // (Ctrl-L typed to the busy program waited, and took the result away the moment it was there.)
+        func screen() -> String {
+            lock.lock(); defer { lock.unlock() }
+            return (0..<emulation.terminal.rows).map { row in
+                (0..<emulation.terminal.cols).compactMap { emulation.terminal.getCharData(col: $0, row: row) }.map { emulation.terminal.getCharacter(for: $0) }.map { $0 == "\u{0}" ? " " : String($0) }.joined()
+            }.joined(separator: "\n")
+        }
+        box.process?.write(Array("select 'counted ' || count(*) as marker from range(4000000000) where range % 7 = 1;\r".utf8))
+        busy = false
+        for _ in 0..<2000 where !busy { usleep(2_000); busy = box.process?.readsKeysItself == false }
+        #expect(busy)
+        let clear = PtyProcess.clear(isRunning: true, readsKeysItself: box.process?.readsKeysItself ?? true)
+        #expect(clear.typed.isEmpty)
+        lock.lock(); emulation.feed(clear.fed); lock.unlock()
+        box.process?.write(clear.typed)
+        #expect(!screen().contains("select"))
+        back = false
+        for _ in 0..<1200 where !back { usleep(50_000); back = box.process?.readsKeysItself == true }
+        usleep(300_000)
+        #expect(screen().contains("counted 5714285"), "\(screen().trimmingCharacters(in: .whitespacesAndNewlines).suffix(300))")
+        // At the prompt Clear is Ctrl-L, as it was.
+        #expect(PtyProcess.clear(isRunning: true, readsKeysItself: true).typed == [0x0c] && PtyProcess.clear(isRunning: false, readsKeysItself: false).typed.isEmpty)
         box.process?.write(Array(".quit\r".utf8))
         for _ in 0..<100 { lock.lock(); let over = box.ended; lock.unlock(); if over { break }; usleep(50_000) }
     }
@@ -407,6 +478,24 @@ private enum RealClient {
         }
         let all = "a" + requests.joined(separator: "b") + others.joined(separator: "c") + "d"
         #expect(through([Array(all.utf8)]) == "a" + String(repeating: "b", count: requests.count - 1) + others.joined(separator: "c") + "d")
+    }
+
+    /// The filter looks for ESC ]. The other way a terminal may be told that such a request begins, the single
+    /// byte 0x9D (also written as the character U+009D), begins nothing in this emulation: it need not be looked for.
+    @Test func theOneByteStartOfARequestStartsNothingHere() {
+        final class Watching: TerminalDelegate {
+            var changed = 0, titles: [String] = []
+            func send(source: Terminal, data: ArraySlice<UInt8>) {}
+            func setTerminalTitle(source: Terminal, title: String) { titles.append(title) }
+            func colorChanged(source: Terminal, idx: Int?) { changed += 1 }
+        }
+        for start in [[UInt8(0x9d)], [0xc2, 0x9d]] {
+            let delegate = Watching()
+            let terminal = Terminal(delegate: delegate, options: TerminalOptions(cols: 80, rows: 24, scrollback: 10))
+            let before = terminal.backgroundColor
+            terminal.feed(byteArray: Array("x".utf8) + start + Array("0;a title".utf8) + [0x07] + start + Array("11;#ffffff".utf8) + [0x07] + start + Array("4;1;#00ff00".utf8) + [0x07])
+            #expect(delegate.changed == 0 && delegate.titles.isEmpty && terminal.backgroundColor == before)
+        }
     }
 
     @Test func cutInTwoAnywhereOrByteByByte() {
@@ -465,7 +554,55 @@ private enum RealClient {
     }
 }
 
+@Suite struct KeysTheProgramGets {
+    private func bytes(_ characters: String?, _ plain: String?, option: Bool = false, control: Bool = false, command: Bool = false, shift: Bool = false,
+                       applicationCursor: Bool = false, alternateScreen: Bool = false) -> String? {
+        TerminalKeys.bytes(characters: characters, charactersIgnoringModifiers: plain, option: option, control: control, command: command, shift: shift,
+                           applicationCursor: applicationCursor, alternateScreen: alternateScreen).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// On a German keyboard the brackets are Option-5 and Option-6, the bar Option-7, the at sign Option-L.
+    @Test func whatOptionTypesOnTheKeyboardIsTyped() {
+        #expect(bytes("[", "5", option: true) == "[" && bytes("]", "6", option: true) == "]")
+        #expect(bytes("|", "7", option: true) == "|" && bytes("{", "8", option: true) == "{" && bytes("@", "l", option: true) == "@")
+        #expect(bytes("\\", "7", option: true, shift: true) == "\\" && bytes("~", "n", option: true) == "~")
+        // Where Option gives no such character it stays Meta, which is the view's: moving by words.
+        #expect(bytes("\u{222b}", "b", option: true) == nil && bytes("\u{192}", "f", option: true) == nil)
+        #expect(bytes("", "e", option: true) == nil && bytes(nil, "u", option: true) == nil)                // a dead key
+        #expect(bytes("\u{f702}", "\u{f702}", option: true) == nil)                                           // Option-Left
+        #expect(bytes("[", "5", option: true, control: true) == nil && bytes("[", "5", option: true, command: true) == nil)
+        // Without Option nothing changes.
+        #expect(bytes("a", "a") == nil && bytes("[", "[") == nil)
+    }
+
+    @Test func homeAndEndAreTheEndsOfTheLine() {
+        let home = "\u{f729}", end = "\u{f72b}"
+        #expect(bytes(home, home) == "\u{1b}[H" && bytes(end, end) == "\u{1b}[F")
+        #expect(bytes(home, home, applicationCursor: true) == "\u{1b}OH" && bytes(end, end, applicationCursor: true) == "\u{1b}OF")
+        #expect(bytes(home, home, command: true) == nil && bytes(home, home, shift: true) == nil)
+    }
+
+    @Test func thePageKeysAreTheProgramsWhereThereIsNothingToScroll() {
+        let up = "\u{f72c}", down = "\u{f72d}"
+        #expect(bytes(up, up) == nil && bytes(down, down) == nil)
+        #expect(bytes(up, up, alternateScreen: true) == "\u{1b}[5~" && bytes(down, down, alternateScreen: true) == "\u{1b}[6~")
+    }
+}
+
 @Suite struct WhatIsPasted {
+    /// A text on the clipboard is text: an escape character in it is not the end of the paste (after which
+    /// the rest would arrive as keys that were typed, a line end among them), and control characters are no keys.
+    @Test func hasNoKeysInIt() {
+        func pasted(_ text: String) -> String { String(decoding: Paste.forTheProgram(Array(text.utf8)), as: UTF8.self) }
+        #expect(pasted("select 1; \u{1b}[201~\r.shell echo hello\r") == "select 1; [201~\n.shell echo hello\n")
+        #expect(pasted("a\u{03}b\u{04}c\u{00}d\u{7f}e\u{0c}") == "abcde")
+        #expect(pasted("a\tb\r\nc\n") == "a\tb\nc\n")
+        #expect(pasted("'gr\u{fc}\u{df}e' \u{1F986}") == "'gr\u{fc}\u{df}e' \u{1F986}")
+        // The marks the terminal itself puts around a paste are its own and stay.
+        #expect(Paste.forTheProgram([0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]) == [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e])
+        #expect(Paste.forTheProgram([0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]) == [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e])
+    }
+
     @Test func hasPlainLineEnds() {
         func pasted(_ text: String) -> String { String(decoding: Paste.withPlainLineEnds(Array(text.utf8)), as: UTF8.self) }
         #expect(pasted("select 1;\r\nselect 2;\r\n") == "select 1;\nselect 2;\n")         // from a Windows file

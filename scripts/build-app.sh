@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds build/DuckDB.app: the universal app, Sparkle, and the official DuckDB CLI.
+# Builds build/DuckDB.app: the universal app, its Quick Look extension, Sparkle, DuckDB's
+# library, and the official DuckDB CLI.
 #
 #   scripts/build-app.sh
 #
@@ -45,14 +46,21 @@ echo "==> the DuckDB CLI"
 DUCKDB_DIR="$(scripts/fetch-duckdb.sh | tail -1)"
 [ -x "$DUCKDB_DIR/duckdb" ] && [ -s "$DUCKDB_DIR/source.json" ] || fail "scripts/fetch-duckdb.sh left no CLI"
 DUCKDB_INSIDE="$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["duckdbVersion"])' "$DUCKDB_DIR/source.json")"
+# DuckDB as one dynamic library (scripts/build-duckdb-dylib.sh, run by scripts/fetch-duckdb.sh):
+# what the app links against, and what the bundle carries once, in Contents/Frameworks.
+DUCKDB_DYLIB="$ROOT/build/engine/lib/libduckdb-app.dylib"
+[ -f "$DUCKDB_DYLIB" ] || fail "scripts/fetch-duckdb.sh left no $DUCKDB_DYLIB"
 
 echo "==> the app (arm64, x86_64)"
 SLICES=()
+QL_SLICES=()
 for arch in arm64 x86_64; do
   swift build -c release --arch "$arch" --scratch-path ".build/$arch" 2>&1 | { grep -E 'error|warning: unre|Compiling|Build complete' || true; }
   BIN="$(swift build -c release --arch "$arch" --scratch-path ".build/$arch" --show-bin-path)"
   [ -x "$BIN/DuckDB" ] || fail "swift build ($arch) produced no executable"
+  [ -x "$BIN/QuickLookPreview" ] || fail "swift build ($arch) produced no Quick Look extension"
   SLICES+=("$BIN/DuckDB")
+  QL_SLICES+=("$BIN/QuickLookPreview")
 done
 SPARKLE_SRC="$(swift build -c release --arch arm64 --scratch-path .build/arm64 --show-bin-path)/Sparkle.framework"
 [ -d "$SPARKLE_SRC" ] || fail "Sparkle.framework is not among the build products"
@@ -61,6 +69,35 @@ echo "==> assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers/bin" "$APP/Contents/Resources/Licenses" "$APP/Contents/Frameworks"
 lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/DuckDB"
+# DuckDB: the one library, in Contents/Frameworks, where the app's rpath
+# (@executable_path/../Frameworks) finds it. What SwiftPM linked also carries an rpath to
+# build/engine/lib, for development builds and tests; a bundle must not look outside itself.
+cp "$DUCKDB_DYLIB" "$APP/Contents/Frameworks/libduckdb-app.dylib"
+bundle_rpaths_only() {
+  local binary="$1" rpath
+  otool -l "$binary" | awk '$1 == "path" {print $2}' | sort -u | while IFS= read -r rpath; do
+    case "$rpath" in
+      @executable_path/*|@loader_path/*) ;;
+      *) install_name_tool -delete_rpath "$rpath" "$binary" ;;
+    esac
+  done
+  if otool -l "$binary" | awk '$1 == "path" {print $2}' | grep -v '^@' >/dev/null; then fail "$binary still has an rpath outside the bundle"; fi
+  otool -L "$binary" | grep '@rpath/libduckdb-app.dylib' >/dev/null || fail "$binary does not load the DuckDB library"
+}
+bundle_rpaths_only "$APP/Contents/MacOS/DuckDB"
+# The Quick Look previews of Parquet and SQL files: an app extension,
+# Contents/PlugIns/QuickLook.appex. Its executable loads the same DuckDB library (rpath
+# @executable_path/../../../../Frameworks) and nothing else of the bundle.
+QUICKLOOK="$APP/Contents/PlugIns/QuickLook.appex"
+mkdir -p "$QUICKLOOK/Contents/MacOS"
+lipo -create "${QL_SLICES[@]}" -output "$QUICKLOOK/Contents/MacOS/QuickLook"
+chmod 755 "$QUICKLOOK/Contents/MacOS/QuickLook"
+bundle_rpaths_only "$QUICKLOOK/Contents/MacOS/QuickLook"
+otool -l "$QUICKLOOK/Contents/MacOS/QuickLook" | grep -A2 LC_RPATH | grep '@executable_path/../../../../Frameworks' >/dev/null ||
+  fail "the Quick Look extension has no rpath to Contents/Frameworks"
+# An extension's entry point is NSExtensionMain, and it has no main of its own.
+if nm -arch arm64 -gU "$QUICKLOOK/Contents/MacOS/QuickLook" | awk '{print $NF}' | grep -x '_main' >/dev/null; then fail "the Quick Look extension has a main()"; fi
+cp Resources/QuickLook-Info.plist "$QUICKLOOK/Contents/Info.plist"
 # The CLI goes to Contents/Helpers, a place for nested executables. Not Contents/MacOS: the
 # volume is case-insensitive, and "duckdb" there would be the app's executable "DuckDB" itself.
 cp "$DUCKDB_DIR/duckdb" "$APP/Contents/Helpers/duckdb"
@@ -129,6 +166,29 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 PLIST="$APP/Contents/Info.plist"
 plist_set() { /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"; }
 release/set-version.sh "$APP" "$APP_VERSION" "$APP_BUILD"
+# The extension carries the app's versions and minimum system, its identifier starts with the
+# app's, and every type it previews that has no declaration of the system's is declared by the app.
+QL_PLIST="$QUICKLOOK/Contents/Info.plist"
+for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
+  /usr/libexec/PlistBuddy -c "Set :$key $(/usr/libexec/PlistBuddy -c "Print :$key" "$PLIST")" "$QL_PLIST"
+done
+case "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$QL_PLIST")" in
+  "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")".*) ;;
+  *) fail "the Quick Look extension's identifier does not start with the app's" ;;
+esac
+plutil -lint "$QL_PLIST" >/dev/null || fail "the Quick Look extension's Info.plist is not a property list"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$QL_PLIST")" = "QuickLook" ] || fail "the Quick Look extension's CFBundleExecutable is not its executable"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' "$QL_PLIST")" = 'XPC!' ] || fail "the Quick Look extension's package type is not XPC!"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$QL_PLIST")" = "com.apple.quicklook.preview" ] ||
+  fail "the Quick Look extension is not a preview extension"
+nm -arch arm64 "$QUICKLOOK/Contents/MacOS/QuickLook" | grep "_OBJC_CLASS_\$_$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPrincipalClass' "$QL_PLIST")\$" >/dev/null ||
+  fail "the Quick Look extension has no class of the name its Info.plist gives as principal"
+for type in org.apache.parquet org.iso.sql; do
+  /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionAttributes:QLSupportedContentTypes' "$QL_PLIST" | grep -x "[[:space:]]*$type" >/dev/null ||
+    fail "the Quick Look extension does not preview $type"
+  /usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations' "$PLIST" | grep "UTTypeIdentifier = $type\$" >/dev/null ||
+    fail "the app does not declare $type, which its Quick Look extension previews"
+done
 [ -n "${SPARKLE_PUBLIC_ED_KEY:-}" ] && plist_set SUPublicEDKey "$SPARKLE_PUBLIC_ED_KEY"
 [ -n "${PUBLIC_FEED_URL:-}" ] && plist_set SUFeedURL "$PUBLIC_FEED_URL"
 
@@ -136,7 +196,7 @@ release/set-version.sh "$APP" "$APP_VERSION" "$APP_BUILD"
 min_of() { vtool -show-build "$1" | awk '$1 == "minos" {print $2}' | sort -t. -k1,1n -k2,2n | tail -1; }
 older() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n | head -1)" = "$1" ] && [ "$1" != "$2" ]; }
 BUNDLE_MIN="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")"
-PARTS=("$APP/Contents/MacOS/DuckDB" "$APP/Contents/Helpers/duckdb")
+PARTS=("$APP/Contents/MacOS/DuckDB" "$APP/Contents/Helpers/duckdb" "$APP/Contents/Frameworks/libduckdb-app.dylib" "$QUICKLOOK/Contents/MacOS/QuickLook")
 [ -f "$APP/Contents/Helpers/llama-server" ] && PARTS+=("$APP/Contents/Helpers/llama-server")
 for part in "${PARTS[@]}"; do
   PART_MIN="$(min_of "$part")"
@@ -145,12 +205,12 @@ for part in "${PARTS[@]}"; do
   fi
 done
 
-# The engine in the app's executable must be the DuckDB of the bundled CLI (both come from
-# scripts/fetch-duckdb.sh, for one version). The executable says so itself, without a window;
-# the host runs its own architecture's slice.
+# The engine the app loads (Contents/Frameworks/libduckdb-app.dylib) must be the DuckDB of the
+# bundled CLI (both come from scripts/fetch-duckdb.sh, for one version). The executable says so
+# itself, without a window; the host runs its own architecture's slice.
 ENGINE_CHECK="$("$APP/Contents/MacOS/DuckDB" --engine-check 2>&1 || true)"
 ENGINE_SAYS="$(printf '%s\n' "$ENGINE_CHECK" | sed -n 's/^engine: DuckDB //p')"
-[ "$ENGINE_SAYS" = "$DUCKDB_INSIDE" ] || fail "the engine linked into the app says it is DuckDB '${ENGINE_SAYS:-?}', the bundled CLI is $DUCKDB_INSIDE"
+[ "$ENGINE_SAYS" = "$DUCKDB_INSIDE" ] || fail "the engine the app loads says it is DuckDB '${ENGINE_SAYS:-?}', the bundled CLI is $DUCKDB_INSIDE"
 # https:// and s3:// are part of the app: httpfs must be among the extensions that are linked.
 case " $(printf '%s\n' "$ENGINE_CHECK" | sed -n 's/^built in: //p') " in
   *" httpfs "*) ;;
@@ -173,6 +233,29 @@ cp "$DUCKDB_DIR/engine/fts-source.json" "$APP/Contents/Resources/duckdb-fts-sour
 for license in duckdb-fts-LICENSE.txt snowball-LICENSE.txt; do
   cp "$DUCKDB_DIR/engine/licenses/$license" "$APP/Contents/Resources/Licenses/$license"
 done
+
+# The Quick Look extension's reading, as a program (the same code and the same library, and
+# like the extension's process it registers only what the previews need with DuckDB).
+#   Parquet: the engine must be locked down, i.e. refuse every statement of a list (settings,
+#   INSTALL, LOAD, other files, https, ATTACH, COPY, EXPORT), read the one file, and leave
+#   nothing behind.
+#   SQL: a file of statements that write, read, attach, install, load and change settings is
+#   previewed, and nothing may have happened: no file made, the locked database unchanged;
+#   and each of them, run on that database on purpose, must be refused.
+QL_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/quicklook-check.XXXXXX")"
+QL_CHECK="$(swift build -c release --arch "$(uname -m)" --scratch-path ".build/$(uname -m)" --show-bin-path)/quicklook-check"
+[ -x "$QL_CHECK" ] || fail "swift build produced no quicklook-check"
+if ! QL_SAYS="$(QUICKLOOK_CHECK_SCRATCH="$QL_SCRATCH" "$QL_CHECK" --lockdown Tests/QuickLookTests/Fixtures/sample.parquet 2>&1)"; then
+  printf '%s\n' "$QL_SAYS" | grep -v '^refused' >&2
+  fail "the Quick Look preview's Parquet engine is not locked down"
+fi
+echo "    Quick Look: $(printf '%s\n' "$QL_SAYS" | tail -1)"
+if ! QL_SAYS="$(QUICKLOOK_CHECK_SCRATCH="$QL_SCRATCH" "$QL_CHECK" --sql-lockdown 2>&1)"; then
+  printf '%s\n' "$QL_SAYS" | grep -v '^refused' >&2
+  fail "the Quick Look preview of SQL files is not locked down"
+fi
+echo "    Quick Look: $(printf '%s\n' "$QL_SAYS" | tail -1)"
+rmdir "$QL_SCRATCH" || fail "the Quick Look checks left something in $QL_SCRATCH"
 
 echo "==> signing ($([ "$CODESIGN_IDENTITY" = "-" ] && echo "ad-hoc" || echo "$CODESIGN_IDENTITY"))"
 release/sign-app.sh "$APP" | tail -2

@@ -397,7 +397,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
     func viewWords(after handle: ResultHandle, sql: String = "") async -> String {
         // (Without a conversation whose files they would be, nothing is made.)
         guard let instance, let own = viewFiles, let operators = handle.profile?.operators else { return "" }
-        let found = AskFileViews.reads(in: operators, home: homeDirectory)
+        var found = AskFileViews.reads(in: operators, home: homeDirectory)
+        // (A Parquet file that was only counted is in no scan: DuckDB had the answer from its footer.)
+        for read in AskFileViews.footerReads(in: operators, of: sql, home: homeDirectory) where !found.contains(where: { $0.plan.source == read.plan.source }) { found.append(read) }
         guard !found.isEmpty else { return "" }
         let known = AskFileViews.names(in: await snapshot())
         var reads = found.filter { read in known[read.plan.source] == nil && !own.contains { read.plan.source.hasPrefix($0 + "/") } }

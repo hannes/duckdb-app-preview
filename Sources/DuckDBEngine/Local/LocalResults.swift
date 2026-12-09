@@ -161,8 +161,10 @@ final class StoreResult: ResultHandle, @unchecked Sendable {
                 }
             }
         }
-        // Not nested: the whole text of the one cell (a page cuts nothing either, but this reads one column only).
-        let sql = rowsSQL("d.\(sqlIdentifier(storeColumns[column]))::VARCHAR", table: table, order: order, start: row, take: 1)
+        // Not nested: the text of the one cell, at the bound a leaf of a nested value has (its beginning and "…"
+        // when it is longer: `NestedValue.isCut`). A page without a limit has the whole of it.
+        let text = "d.\(sqlIdentifier(storeColumns[column]))::VARCHAR", bound = NestedBounds.cell.textLength
+        let sql = rowsSQL("CASE WHEN length(\(text)) > \(bound) THEN left(\(text), \(bound)) || '…' ELSE \(text) END", table: table, order: order, start: row, take: 1)
         let kind = TypeShape.scalarKind(columns[column].typeName)
         return try await instance.reader.perform { connection in
             do {
@@ -418,7 +420,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
                     entry.maximum = parts.count; parts.append("max(\(c))::VARCHAR")
                 }
                 if columns[index].typeClass == .number {
-                    entry.mean = parts.count; parts.append("avg(\(c)::DOUBLE)::VARCHAR")
+                    entry.mean = parts.count; parts.append("avg(TRY_CAST(\(c) AS DOUBLE))::VARCHAR")       // (TRY: a number beyond a double's range has no mean, and fails nobody else's)
                 }
                 layout.append(entry)
             }
@@ -442,7 +444,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
     private func numeric(_ column: Int) -> String? {
         let c = name(column)
         switch columns[column].typeClass {
-        case .number: return "\(c)::DOUBLE"
+        case .number: return "TRY_CAST(\(c) AS DOUBLE)"
         case .temporal:
             let type = columns[column].typeName.uppercased()
             return type == "DATE" || type.hasPrefix("TIMESTAMP") ? "epoch(\(c))::DOUBLE" : nil
@@ -450,26 +452,31 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
         }
     }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-    private static let secondFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter
-    }()
+    /// Seconds since 1970 as DuckDB writes a day or a moment: in its calendar (the one of
+    /// today counted back without the days left out in 1582), the years before the year 1
+    /// marked as it marks them. What is no moment DuckDB has is written as the number.
+    static func dateText(seconds: Double, withTime: Bool) -> String {
+        guard seconds.isFinite, abs(seconds) < 1e16 else { return String(format: "%.6g", seconds) }
+        let whole = Int(seconds.rounded(.down))
+        let day = whole >= 0 ? whole / 86_400 : -((-whole + 86_399) / 86_400)
+        let second = whole - day * 86_400
+        // (Days to a date of the calendar: eras of 400 years, each of 146,097 days.)
+        let shifted = day + 719_468
+        let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+        let dayOfEra = shifted - era * 146_097
+        let yearOfEra = (dayOfEra - dayOfEra / 1_460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
+        let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+        let part = (5 * dayOfYear + 2) / 153
+        let month = part < 10 ? part + 3 : part - 9
+        let year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0)
+        var text = String(format: "%04d-%02d-%02d", year > 0 ? year : 1 - year, month, dayOfYear - (153 * part + 2) / 5 + 1)
+        if withTime { text += String(format: " %02d:%02d:%02d", second / 3_600, second / 60 % 60, second % 60) }
+        return year > 0 ? text : text + " (BC)"
+    }
 
     private func label(_ bound: Double, column: Int, span: Double) -> String {
         if columns[column].typeClass == .temporal {
-            let date = Date(timeIntervalSince1970: bound)
-            return columns[column].typeName.uppercased() == "DATE" || span >= 86_400 * 40
-                ? LocalStatistics.dayFormatter.string(from: date) : LocalStatistics.secondFormatter.string(from: date)
+            return LocalStatistics.dateText(seconds: bound, withTime: !(columns[column].typeName.uppercased() == "DATE" || span >= 86_400 * 40))
         }
         return String(format: "%.6g", bound)
     }
@@ -543,7 +550,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
                                 let part = Double(bin + 1) / Double(counts.count)
                                 let bound = spreads ? (bin == counts.count - 1 ? item.high : item.low * (1 - part) + item.high * part) : item.high
                                 return ColumnHistogram.Bin(upperBound: bound, label: self.label(bound, column: item.index, span: item.high - item.low), count: count)
-                            })
+                            }, lowLabel: self.label(item.low, column: item.index, span: item.high - item.low))
                         }
                     })
                 }
@@ -555,6 +562,9 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
     }
 
     // Stage 3
+
+    /// The most characters of a frequent value that are kept: a card shows a line of each.
+    static let topValueLength = 1000
 
     func topValues(limit: Int) async throws -> [ColumnTopValues] {
         let limit = max(1, min(limit, 1000))
@@ -574,7 +584,9 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
         let result: [ColumnTopValues] = try await stage { [self] query, source in
             try wanted.map { index in
                 let c = name(index)
-                let rows = try query("SELECT \(c)::VARCHAR, count(*)::VARCHAR AS n FROM \(source) GROUP BY \(c) ORDER BY count(*) DESC, \(c) NULLS LAST LIMIT \(limit)")
+                // The few that are kept are cut in the engine: whole, texts of megabytes stayed for as long as the result.
+                let bound = Self.topValueLength
+                let rows = try query("SELECT CASE WHEN length(\(c)::VARCHAR) > \(bound) THEN left(\(c)::VARCHAR, \(bound)) || '…' ELSE \(c)::VARCHAR END, count(*)::VARCHAR AS n FROM \(source) GROUP BY \(c) ORDER BY count(*) DESC, \(c) NULLS LAST LIMIT \(limit)")
                 let entries = (0..<rows.rowCount).map { ColumnTopValues.Entry(value: rows.cell($0, 0), count: Int(rows.cell($0, 1) ?? "") ?? 0) }
                 let known = summaries[index].rowCount > 0 ? summaries[index].rowCount : total
                 return ColumnTopValues(column: index, entries: entries, otherCount: max(0, known - entries.reduce(0) { $0 + $1.count }))

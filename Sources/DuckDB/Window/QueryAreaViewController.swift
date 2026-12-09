@@ -169,7 +169,7 @@ final class QueryTabItemView: NSView, NSTextFieldDelegate {
     private var isHovered = false { didSet { if isHovered != oldValue { refresh() } } }
     private let label = WorkbenchTheme.label("", size: 12)
     private let closeButton = NSButton()
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Running")
     private var editor: NSTextField?
     private var tracking: NSTrackingArea?
     private var dragOffset: CGFloat = 0

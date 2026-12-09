@@ -63,4 +63,25 @@ public enum SessionEnd {
     }
 
     public static let howToClose = "Close this window with ⌘W."
+
+    /// What the window's terminal is given when the program has ended and the window stays:
+    /// the message and how to close, in bold under what the program printed last, and the
+    /// cursor hidden.
+    ///
+    /// Before it, what a program may have set and can no longer take back (it was killed in
+    /// its pager, or crashed in an editor) is taken back for it, so that the window is one
+    /// in which what was printed can be read, scrolled to, selected and copied: the screen
+    /// with the scrollback again (`alternateScreen`: the terminal is on the other one), the
+    /// mouse the window's (reported clicks select nothing), the whole screen scrolling, the
+    /// ordinary characters, wrapping, nothing held back.
+    public static func shown(message: String, alternateScreen: Bool = false) -> String {
+        let escape = "\u{1b}"
+        var back = "\(escape)[?2026l"                                          // an update held back
+        if alternateScreen { back += "\(escape)[?1049l" }                       // the cursor is then where it was before the pager
+        back += ["1000", "1002", "1003", "1005", "1006", "1015", "2004", "1", "69", "5"].map { "\(escape)[?\($0)l" }.joined()
+        back += "\(escape)[s\(escape)[r\(escape)[u\(escape)[?6l"                // the scrolling part, without moving the cursor
+        back += "\(escape)[4l\(escape)[?7h\(escape)(B\(escape))B\u{0f}\(escape)>"   // insert mode, wrapping, line-drawing characters, the keypad
+        let lines = (message + "\n" + howToClose).replacingOccurrences(of: "\n", with: "\r\n")
+        return back + "\(escape)[0m\r\n\(escape)[1m" + lines + "\(escape)[0m\r\n\(escape)[?25l"
+    }
 }

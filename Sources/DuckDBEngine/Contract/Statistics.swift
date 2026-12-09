@@ -67,9 +67,13 @@ public struct ColumnHistogram: Sendable, Equatable {
     }
     public var column: Int
     public var bins: [Bin]
-    public init(column: Int, bins: [Bin]) {
+    /// Where the first bin begins, as display text: the smallest value that has a place (a column may also hold
+    /// infinite values and values that are no number, which are in no bin). `nil` where the engine does not say.
+    public var lowLabel: String?
+    public init(column: Int, bins: [Bin], lowLabel: String? = nil) {
         self.column = column
         self.bins = bins
+        self.lowLabel = lowLabel
     }
 }
 

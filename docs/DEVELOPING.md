@@ -38,6 +38,11 @@ DuckDB.app/Contents/
                                   small program that becomes the CLI and, for someone at a terminal,
                                   lets the app look for an update once a day
   Frameworks/Sparkle.framework    Sparkle 2.10.1
+  Frameworks/libduckdb-app.dylib  DuckDB itself, once (universal): the engine of the app's own
+                                  windows, with httpfs and full-text search linked in; the app's
+                                  executable and the Quick Look extension load it
+  PlugIns/QuickLook.appex         the Quick Look previews of Parquet and SQL files: an app
+                                  extension, sandboxed, with entitlements of its own
   Resources/AppIcon.icns          the DuckDB mark on a charcoal macOS icon tile (drawing: AppIcon.svg)
   Resources/duckdb-source.json    which DuckDB this is: version, download URL, SHA-256
   Resources/Licenses/             DuckDB's, Sparkle's and SwiftTerm's licences (all MIT)
@@ -585,8 +590,22 @@ build signed ad-hoc, without a Team ID, and the hardened runtime refuses such a 
 library validation is off for the process. Measured with a copy of the engine signed with the
 hardened runtime: without the entitlement `LOAD tpch` fails in `dlopen` ("code signature ...
 not valid for use in process"), with it the extension loads. `release/sign-app.sh` fails if
-the app ends up with any other set of entitlements. The engine, with httpfs and OpenSSL, adds
-about 70 MB per architecture to the executable.
+the app ends up with any other set of entitlements.
+
+**One library.** On the Mac the engine is not linked into the executable: the archives above
+(DuckDB's, httpfs with OpenSSL, fts) are linked once, whole, into one universal dynamic
+library, `build/engine/lib/libduckdb-app.dylib` (`scripts/build-duckdb-dylib.sh`, which
+`scripts/fetch-duckdb.sh` runs at its end; nothing is compiled, it takes a few seconds). It
+exports DuckDB's public C API and nothing else (every symbol begins with `duckdb_`), and
+its install name is `@rpath/libduckdb-app.dylib`. `CDuckDB` links against it, so everything in
+the package does: development builds and tests load it from `build/engine/lib` (an rpath that
+`Package.swift` adds), the bundle has it in `Contents/Frameworks`, where the app's executable
+and the Quick Look extension both find it. `scripts/build-app.sh` takes every rpath that
+points out of the bundle off what it puts in; `release/sign-app.sh` signs the library first,
+with the app's identity (under the hardened runtime a process loads only code of its own
+team); `release/preflight.sh` checks that it is there, universal and loaded. The library is
+about 52 MB per architecture; the executable is that much smaller. On Linux the archives are
+linked statically, as before.
 
 **Query results on disk.** The engine keeps the rows of query results in DuckDB files of its
 own, the result stores, under `~/Library/Caches/org.duckdb.DuckDB/results`: that is what lets
@@ -603,6 +622,98 @@ is deleted and started empty; one that another copy of the app holds is left alo
 window works with a store of its own.
 
 `ARCHITECTURE.md` describes the modules behind those windows and the contract between them.
+
+### Quick Look
+
+`Contents/PlugIns/QuickLook.appex` (`org.duckdb.DuckDB.QuickLook`) is a Quick Look preview
+extension with a view of its own (`QLPreviewingController`; no web view, no HTML). Pressing
+Space in the Finder shows
+
+- for a **Parquet file** its first 1,000 rows as a table, the columns' names and types, the
+  row and column counts from the file's metadata and its size; a file that cannot be read
+  shows a sentence;
+- for a **SQL file** its text, laid out by the app's formatter with the standard options of
+  Format SQL and coloured as the editor colours it (DuckDB's colours, light and dark),
+  monospaced, to be selected and scrolled; above it the file's name, the number of
+  statements and lines and the size. A statement that does not parse, one the formatter is
+  known to lay out badly and one longer than 20,000 characters stay as they are written and
+  are still coloured. Of a large file the first 256 KB and 5,000 lines are shown, and the
+  header says so. Formatting and colouring get two seconds; after that the text is shown as
+  written, and if DuckDB does not come back at all, without colours. A file that is not text
+  (a zero byte in it, or neither UTF-8 nor UTF-16 with a byte order mark) shows a sentence.
+
+**The targets.** `PreviewSupport`, `ParquetPreview`, `SQLPreview` (the reading; no AppKit),
+`QuickLookViews` (the two views), `QuickLookPreview` (the extension's executable: no `main`,
+its entry point is `NSExtensionMain`, a linker flag in `Package.swift`) and `quicklook-check`
+(the same reading as a command-line program). SwiftPM alone builds the executable;
+`scripts/build-app.sh` makes the `.appex` around it from `Resources/QuickLook-Info.plist`,
+stamps it with the app's versions and checks it (identifier under the app's, package type
+`XPC!`, extension point `com.apple.quicklook.preview`, the principal class present, the
+types declared by the app, no rpath out of the bundle).
+
+**One DuckDB.** The extension links the same `libduckdb-app.dylib` as the app, through the
+rpath `@executable_path/../../../../Frameworks`; there is no second copy in the bundle, and
+`release/preflight.sh` refuses an extension large enough to hold one.
+
+**The file and its name are hostile input.** Whoever made the file is not the person who
+pressed Space.
+
+- The extension is signed with `release/QuickLook.entitlements`: the App Sandbox and read
+  access to the file it is shown, nothing else (no network, no other file). The hardened
+  runtime is on without exceptions, library validation included. `release/sign-app.sh`
+  signs the library first, then the extension with exactly these entitlements, then the
+  app, and fails if the extension ends up with any other set.
+- Its process registers four of DuckDB's built-in extensions (core_functions, parquet, icu,
+  autocomplete) and none of the others the library holds: httpfs, json, fts and the code
+  that installs and loads extensions do not exist in it.
+- Parquet: a database in memory; the one file is allowed, through a symbolic link of the
+  preview's own in a scratch folder, so that the file's name never reaches DuckDB; external
+  access off; the configuration locked; three fixed statements with the path as a bound
+  value, columns by position, values cast to text and cut by DuckDB; a time limit of five
+  seconds; the scratch folder removed afterwards (and what a killed process left, by the
+  next one).
+- SQL: **the file's text is never run.** It reaches DuckDB through four calls and no others:
+  `duckdb_v2_tokenize_sql` (the tokenizer), `duckdb_v2_parse_sql` (the parser; of a parsed
+  statement only its type is read, then it is destroyed), and two fixed statements that take
+  the text as a bound VARCHAR value, `SELECT duckdb_format_sql(?, MAP {...})` and
+  `SELECT ... FROM sql_tokenize(?)`. No call that prepares or executes ever sees a statement
+  of the file. Around that, should it ever fail: both DuckDB instances are in memory, with
+  external access off, the local file system disabled, no spilling to disk, no installing or
+  loading of extensions and a locked configuration. The file's name is used for the header
+  line and goes nowhere else. Direction overrides in the text (which can make a line read in
+  another order than it is written in) are shown as replacement characters.
+
+**The checks.** `swift test --filter QuickLookTests` has the tests of both previews, among
+them a file of 46 statements that write, read, attach, install, load and change settings:
+after its preview no file exists that was not there before, and the locked database (its
+catalog, its settings, its secrets, its variables) is what it was. In the test process the
+app's engine has registered every extension, so that only DuckDB's configuration stands
+between a statement and the outside; `scripts/build-app.sh` runs the same in a process that
+registers what the extension registers (`quicklook-check --lockdown <file.parquet>` and
+`quicklook-check --sql-lockdown`) and fails the build if anything ran or was left behind.
+`quicklook-check <file>` says what a preview of a file would show, and
+`quicklook-check --render <file> <out.png> [--dark]` draws it, without Quick Look.
+
+**Which files.** Neither format has a type of the system's: without a declaration a `.sql`
+file has a dynamic type, which no extension can claim. The app's `Info.plist` therefore
+imports two types, `org.apache.parquet` (`.parquet`) and `org.iso.sql` (`.sql`; it conforms
+to `public.source-code`, so the file stays text for every other program), and the extension
+lists them in `QLSupportedContentTypes`, together with the identifiers under which other
+apps declare `.sql` (`com.barebones.bbedit.sql-source`, `com.sequel-ace.sequel-ace.sql`,
+`org.vim.sql-file`, `org.n8gray.structured-query-language-source`, `com.oracle.sql`): where
+such an app is installed, a SQL file may carry its type instead of ours. Two things are the
+system's to decide and cannot be settled here: which type a `.sql` file gets when several
+apps declare one (an app that exports a type wins over those that import one), and which
+extension previews a type that several claim (System Settings > General > Login Items &
+Extensions > Quick Look lists them and lets the person switch each off).
+
+**Trying it.** The system takes up an app's extensions when the app is first opened (a copy
+in `/Applications`, started once), and an extension is only loaded from a signed bundle.
+Then: select a `.parquet` and a `.sql` file in the Finder and press Space;
+`pluginkit -m -p com.apple.quicklook.preview -v` lists the extension, and
+`log show --last 1m --predicate 'subsystem == "org.duckdb.DuckDB.QuickLook"'` has a line per
+preview (counts and milliseconds, never a name or content). None of this can be done in a
+home folder of its own, which is why the tests and the build's checks work on the libraries.
 
 ## Building
 
@@ -1053,10 +1164,16 @@ Sources/LauncherCore/                      logic without user interface: PtyProc
                                            SessionEnd, AppSettings (and the question before closing),
                                            TabTitle, DisplayPacing, TerminalPolicy, InstallLocation, ShellPath
 Sources/CPty/                              forkpty and the steps up to exec, in C
+Sources/PreviewSupport/, ParquetPreview/, SQLPreview/, QuickLookViews/
+                                           the Quick Look previews of Parquet and SQL files, as libraries
+Sources/QuickLookPreview/                  the Quick Look extension's executable (Contents/PlugIns/QuickLook.appex)
+Sources/QuickLookCheck/                    `quicklook-check`: the previews' reading as a program, for the build's checks
+Tests/QuickLookTests/                      tests of both previews, without Quick Look
 Sources/duckdb-path/duckdb-path.c          `duckdb` on the shell PATH (Contents/Helpers/bin/duckdb)
 Tests/LauncherCoreTests/                   unit tests of that logic and of the real CLI on a pseudo-terminal (swift test)
-Resources/                                 Info.plist, AppIcon.icns, AppIcon.svg
-scripts/fetch-duckdb.sh                    get and check the DuckDB CLI
+Resources/                                 Info.plist, QuickLook-Info.plist (the extension's), AppIcon.icns, AppIcon.svg
+scripts/fetch-duckdb.sh                    get and check the DuckDB CLI and the engine
+scripts/build-duckdb-dylib.sh              the engine's archives as one dynamic library (the Mac)
 scripts/build-app.sh                       build/DuckDB.app
 scripts/build-linux.sh                     duckdb-ask on Linux: toolchain, engine, llama-server with CUDA, the program
 scripts/make-icon.sh, make-icon.swift      regenerate the icon
@@ -1064,6 +1181,8 @@ scripts/perf/timeline.py                   reads what the app noted with DUCKDB_
 scripts/export-public.sh                   copies the public part of the repository into a folder and checks it
 release/release-local.sh                   the release, start to finish
 release/sign-app.sh                        inside-out signing and its checks
+release/DuckDB.entitlements, QuickLook.entitlements
+                                           what the app and its Quick Look extension are entitled to
 release/sign-and-notarize.sh, sign-and-notarize-dmg.sh
 release/make-dmg.sh, dmg/                  the disk image and its window layout
 release/make-manifest.sh, make-appcast.py, appcast.py, verify-ed-signature.swift

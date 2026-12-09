@@ -9,6 +9,15 @@
 #                       a secure timestamp on every piece. "-": ad-hoc, for local use only.
 #
 # Order (never --deep: each piece is signed on its own, innermost first):
+#   0. Contents/Frameworks/libduckdb-app.dylib, DuckDB itself: the one library the app (and its
+#      Quick Look extension) load. Signed with the app's identity, so that library validation
+#      lets them; no entitlements (a library has none).
+#   0b. Contents/PlugIns/QuickLook.appex, the Quick Look previews of Parquet and SQL files. It
+#      reads files somebody else made, so it gets as little as there is: the App Sandbox with
+#      read access to the file it is shown (release/QuickLook.entitlements, exactly those two
+#      keys: no network, no other file; an app extension without the sandbox is not loaded at
+#      all), the hardened runtime without any exception, library validation on (it loads the
+#      DuckDB library above, same Team ID).
 #   1. Sparkle's XPC services, Autoupdate, Updater.app, then Sparkle.framework. The Downloader
 #      service keeps its own entitlements.
 #   2. Contents/Helpers/duckdb, the DuckDB CLI. It arrives signed by DuckDB's team and is signed
@@ -58,6 +67,22 @@ xattr -cr "$APP"
 entitlements_of() { codesign -d --entitlements - --xml "$1" 2>/dev/null | plutil -convert json -o - - 2>/dev/null || echo '{}'; }
 CLI_ENTITLEMENTS_BEFORE="$(entitlements_of "$CLI")"
 
+# ---- 0. DuckDB
+DUCKDB_DYLIB="$APP/Contents/Frameworks/libduckdb-app.dylib"
+[ -f "$DUCKDB_DYLIB" ] || fail "$DUCKDB_DYLIB is missing"
+"${SIGN[@]}" --identifier org.duckdb.DuckDB.libduckdb "$DUCKDB_DYLIB"
+
+# ---- 0b. the Quick Look extension
+QUICKLOOK="$APP/Contents/PlugIns/QuickLook.appex"
+QL_ENTITLEMENTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/QuickLook.entitlements"
+[ -d "$QUICKLOOK" ] || fail "$QUICKLOOK is missing"
+[ -f "$QL_ENTITLEMENTS" ] || fail "$QL_ENTITLEMENTS is missing"
+"${SIGN[@]}" --entitlements "$QL_ENTITLEMENTS" "$QUICKLOOK"
+QL_SIGNED="$(entitlements_of "$QUICKLOOK")"
+[ "$QL_SIGNED" = "$(plutil -convert json -o - "$QL_ENTITLEMENTS")" ] ||
+  fail "the Quick Look extension's entitlements are $QL_SIGNED, expected exactly those of $QL_ENTITLEMENTS"
+[ "$(ls -A "$APP/Contents/PlugIns" | tr '\n' ' ')" = "QuickLook.appex " ] || fail "Contents/PlugIns must hold QuickLook.appex and nothing else"
+
 # ---- 1. Sparkle
 [ -d "$V/XPCServices/Installer.xpc" ] && "${SIGN[@]}" "$V/XPCServices/Installer.xpc"
 [ -d "$V/XPCServices/Downloader.xpc" ] && "${SIGN[@]}" --preserve-metadata=entitlements "$V/XPCServices/Downloader.xpc"
@@ -96,7 +121,7 @@ ENTITLEMENTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/DuckDB.entitlements"
 "${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$APP"
 
 # ---- 5. verify
-NESTED=("$CLI" "$PATH_ENTRY" "$SPARKLE" "$V/Autoupdate" "$V/Updater.app")
+NESTED=("$DUCKDB_DYLIB" "$QUICKLOOK" "$CLI" "$PATH_ENTRY" "$SPARKLE" "$V/Autoupdate" "$V/Updater.app")
 [ -f "$LLAMA" ] && NESTED+=("$LLAMA")
 for xpc in "$V"/XPCServices/*.xpc; do
   [ -d "$xpc" ] && NESTED+=("$xpc")
@@ -111,6 +136,8 @@ if codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep 'get-task-allow'
   fail "get-task-allow entitlement present; notarization would reject it"
 fi
 # Exactly the entitlements of release/DuckDB.entitlements, no more and no fewer.
+# (Signing the app must not have touched the extension's: still exactly its own.)
+[ "$(entitlements_of "$QUICKLOOK")" = "$QL_SIGNED" ] || fail "the Quick Look extension's entitlements changed when the app was signed"
 APP_ENTITLEMENTS="$(entitlements_of "$APP")"
 WANTED_ENTITLEMENTS="$(plutil -convert json -o - "$ENTITLEMENTS")"
 [ "$APP_ENTITLEMENTS" = "$WANTED_ENTITLEMENTS" ] ||
@@ -136,3 +163,4 @@ done
 echo "Team ID $TEAM, hardened runtime and secure timestamp on the app and ${#NESTED[@]} nested code items"
 echo "CLI entitlements kept: $CLI_ENTITLEMENTS_BEFORE"
 echo "app entitlements: $APP_ENTITLEMENTS"
+echo "Quick Look extension entitlements: $QL_SIGNED"

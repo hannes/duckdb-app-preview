@@ -263,12 +263,25 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
 
     /// Stops the transfer of this model, if there is one, and returns when its file is closed.
     private func stopTransfer(_ id: String) async -> Bool {
-        let transfer = lock.withLock { transfers.removeValue(forKey: id) }
-        guard let transfer else { return false }
+        let (transfer, underWay): ((download: LlamaModelDownload, task: Task<Void, Never>)?, Task<Void, Never>?) = lock.withLock {
+            let transfer = transfers.removeValue(forKey: id)
+            let underWay = stopping[id]
+            if let transfer { stopping[id] = transfer.task }
+            return (transfer, underWay)
+        }
+        guard let transfer else {
+            // Somebody else is stopping it this moment (a pause, and a removal right behind it): its file is
+            // closed when that is done, and not before.
+            await underWay?.value
+            return false
+        }
         transfer.download.cancel()
         await transfer.task.value
+        lock.withLock { if stopping[id] == transfer.task { stopping[id] = nil } }
         return true
     }
+    /// The transfers that are being stopped: taken out of `transfers`, their files not yet closed.
+    private var stopping: [String: Task<Void, Never>] = [:]
 
     /// Stops transferring; the partial file stays, and `download` goes on from its end.
     public func pause(_ id: String) async {
@@ -278,6 +291,9 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         scan()
         publish(id, await state(of: id))
     }
+
+    /// For tests: a transfer of this model is under way that nobody has begun to stop.
+    func hasTransfer(_ id: String) -> Bool { lock.withLock { transfers[id] != nil } }
 
     /// For tests: the download of this model has ended one way or the other.
     func waitForDownload(_ id: String) async {
@@ -292,7 +308,18 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         // (A transfer that was past its last look at a cancel has ended ready, and nobody looked since: its file is there.)
         scan()
         if let model = catalogue.first(where: { $0.entry.id == id }) {
-            try? FileManager.default.removeItem(at: LlamaModelDownload.partialFile(of: model, in: directory))
+            let partial = LlamaModelDownload.partialFile(of: model, in: directory)
+            // This copy's own download has stopped: a lock that is still held is another copy's, which is writing the file.
+            let descriptor = open(partial.path, O_WRONLY | O_CLOEXEC)
+            if descriptor >= 0 {
+                defer { close(descriptor) }
+                guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                    throw ModelFailure.other("Another copy of \(AppName.display) is downloading this model.")
+                }
+                try? FileManager.default.removeItem(at: partial)
+            } else {
+                try? FileManager.default.removeItem(at: partial)
+            }
         }
         let file = lock.withLock { found[id] }
         if let file {
@@ -321,24 +348,31 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         let known = catalogue.first { $0.file == file.lastPathComponent && $0.entry.downloadBytes == size }
         let id = known?.entry.id ?? Self.importedID(file)
         if let known {
-            publish(id, .verifying, transient: true)
+            // (A model that is installed and ready stays so while another file of its name is looked at, and when
+            // that file turns out to be something else: nothing of the installed one was checked or removed.)
+            let installed = lock.withLock { found[id] != nil }
+            if !installed { publish(id, .verifying, transient: true) }
             let digest = await Task.detached(priority: .utility) { Self.sha256(of: file) }.value
             guard digest == known.sha256 else {
-                publish(id, .failed(.verification, received: 0), transient: true)
+                if !installed { publish(id, .failed(.verification, received: 0), transient: true) }
                 throw ModelFailure.unreadable("it is named like \(known.entry.name) but its contents are different (the checksum does not match).")
             }
         }
         let target = directory.appendingPathComponent(file.lastPathComponent)
+        let partial = directory.appendingPathComponent("." + file.lastPathComponent + ".importing")
         if target.standardizedFileURL.resolvingSymlinksInPath() != file.standardizedFileURL.resolvingSymlinksInPath() {
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-                try FileManager.default.copyItem(at: file, to: target)
-            } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-                publish(id, .notDownloaded)
-                throw ModelFailure.diskFull
+                // Copied under a name no model has (a hidden one, which the folder is never searched for), and given
+                // its name when all of it is there: a copy that is cut short, by a full disk or by the app's end,
+                // is never taken for a model, and the file that was installed before stays until the new one is whole.
+                try? FileManager.default.removeItem(at: partial)
+                try FileManager.default.copyItem(at: file, to: partial)
+                guard rename(partial.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
             } catch {
-                publish(id, .notDownloaded)
+                try? FileManager.default.removeItem(at: partial)
+                publish(id, FileManager.default.fileExists(atPath: target.path) ? .ready : .notDownloaded)
+                if let error = error as? CocoaError, error.code == .fileWriteOutOfSpace { throw ModelFailure.diskFull }
                 throw ModelFailure.other("The file could not be copied: \(error.localizedDescription)")
             }
         }

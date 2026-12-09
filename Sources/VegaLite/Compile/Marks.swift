@@ -164,7 +164,7 @@ struct MarkBuilder {
     }
 
     /// "day: Mon; orders: 31": the fields a mark shows, for the readout and for accessibility.
-    func describe(_ row: DataRow) -> String {
+    func describe(_ row: DataRow) -> [String] {
         var parts: [String] = []
         var seen = Set<String>()
         let shown = unit.tooltips.isEmpty
@@ -180,7 +180,7 @@ struct MarkBuilder {
                 parts.append("\(title): \(text(r, row[r.field]))")
             }
         }
-        return parts.joined(separator: "; ")
+        return parts
     }
 
     // MARK: the marks
@@ -220,7 +220,7 @@ struct MarkBuilder {
             item.height = abs(ys.1 - ys.0)
             style(&item, row)
             item.datum = row
-            item.description = describe(row)
+            item.say(describe(row))
             items.append(item)
         }
         return SceneMark(type: .rect, role: "mark", name: unit.name, items: items)
@@ -239,10 +239,10 @@ struct MarkBuilder {
             } else { item.size = unit.mark.size ?? 30 }
             if let s = unit[.shape] {
                 if let v = s.def.value { item.shape = v.text }
-                else if let scale = shape, let i = scale.domain.firstIndex(of: row[s.field] ?? .null) { item.shape = scale.outputs[i % scale.outputs.count] }
+                else if let scale = shape, let i = scale.place(of: row[s.field] ?? .null) { item.shape = scale.outputs[i % scale.outputs.count] }
             } else { item.shape = fixedShape ?? "circle" }
             item.datum = row
-            item.description = describe(row)
+            item.say(describe(row))
             items.append(item)
         }
         return SceneMark(type: .symbol, role: "mark", name: unit.name, items: items)
@@ -267,7 +267,7 @@ struct MarkBuilder {
             style(&item, row)
             if let s = unit.mark.size, unit.mark.strokeWidth == nil { item.strokeWidth = s }
             item.datum = row
-            item.description = describe(row)
+            item.say(describe(row))
             items.append(item)
         }
         return SceneMark(type: .rule, role: "mark", name: unit.name, items: items)
@@ -297,7 +297,7 @@ struct MarkBuilder {
             } else { item.fontSize = mark.fontSize ?? mark.size ?? 11 }
             item.fontWeight = mark.fontWeight
             item.datum = row
-            item.description = describe(row)
+            item.say(describe(row))
             items.append(item)
         }
         return SceneMark(type: .text, role: "mark", name: unit.name, items: items)
@@ -351,7 +351,7 @@ struct MarkBuilder {
                 if let i = unit.mark.interpolate { item.interpolate = i.rawValue }
                 item.defined = defined
                 item.datum = row
-                item.description = describe(row)
+                item.say(describe(row))
                 items.append(item)
             }
             // The points of a path go along its dimension (a stable sort, as JavaScript's), unless an order is given.

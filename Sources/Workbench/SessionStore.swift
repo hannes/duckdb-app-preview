@@ -377,6 +377,9 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
             case newerVersion(Int)
             /// Restoring crashed the app twice: started clean, the state is in this file.
             case setAside(String)
+            /// The file was read, but a conversation in it not whole (a part of it was of another kind than it
+            /// should be): what could be read is used, and the file as it was is kept (`damagedFile`).
+            case partlyRead
         }
         public var snapshot: SessionSnapshot?
         public var source: Source
@@ -391,6 +394,8 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
             case .damaged(true): return "The saved session could not be read; the copy from just before it was used."
             case .damaged(false):
                 return "The saved session could not be read. Windows and tabs from last time could not be restored." + (damagedFile.map { " The file is kept as \($0)." } ?? "")
+            case .partlyRead:
+                return "A conversation of the saved session could not be read whole; what could be read of it is back." + (damagedFile.map { " The file as it was is kept as \($0)." } ?? "")
             case .newerVersion: return "The saved session is from a newer version of DuckDB and was left untouched. This version starts with a new window."
             case .setAside(let file): return "Restoring the last session did not work twice in a row, so DuckDB started with a new window. The old session is kept in \(file)."
             }
@@ -435,7 +440,8 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
 
     // MARK: reading
 
-    private enum Read { case missing, damaged, newer(Int), good(SessionSnapshot) }
+    /// `losses`: how many parts of conversations could not be read and were left out.
+    private enum Read { case missing, damaged, newer(Int), good(SessionSnapshot, losses: Int) }
 
     private static func read(_ url: URL) -> Read {
         guard let data = try? Data(contentsOf: url) else { return .missing }
@@ -443,8 +449,11 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
         struct Header: Decodable { var version: Int }
         guard let header = try? JSONDecoder.session.decode(Header.self, from: data) else { return .damaged }
         if header.version > SessionSnapshot.currentVersion { return .newer(header.version) }
-        guard let snapshot = try? JSONDecoder.session.decode(SessionSnapshot.self, from: data) else { return .damaged }
-        return .good(snapshot)
+        let decoder = JSONDecoder.session
+        let losses = ReadLosses()
+        decoder.userInfo[ReadLosses.key] = losses
+        guard let snapshot = try? decoder.decode(SessionSnapshot.self, from: data) else { return .damaged }
+        return .good(snapshot, losses: losses.count)
     }
 
     /// Reads the state of the last run. Call once, before anything is written.
@@ -472,10 +481,18 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
             try? FileManager.default.removeItem(at: url(Self.markerName))
         } else {
             switch Self.read(url(writeName)) {
-            case .good(let found):
+            case .good(let found, let losses):
                 loaded.snapshot = found
                 loaded.source = .primary
                 primaryIsGood = true
+                if losses > 0 {
+                    // A copy out of the way of this run's writes: what was not read is still in it.
+                    let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+                    var aside = "session.damaged-\(stamp).json", number = 2
+                    while FileManager.default.fileExists(atPath: url(aside).path) { aside = "session.damaged-\(stamp)-\(number).json"; number += 1 }
+                    if (try? FileManager.default.copyItem(at: url(writeName), to: url(aside))) != nil { loaded.damagedFile = url(aside).path }
+                    if loaded.notice == nil { loaded.notice = .partlyRead }
+                }
             case .damaged, .missing, .newer:
                 let wasDamaged: Bool
                 if case .damaged = Self.read(url(writeName)) { wasDamaged = true } else { wasDamaged = false }
@@ -487,7 +504,7 @@ public final class SessionStore: WorkspaceBacking, @unchecked Sendable {
                     if (try? FileManager.default.moveItem(at: url(writeName), to: url(aside))) != nil { loaded.damagedFile = url(aside).path }
                 }
                 // (The backup belongs to the usual file only.)
-                if writeName == Self.fileName, case .good(let found) = Self.read(url(Self.backupName)) {
+                if writeName == Self.fileName, case .good(let found, _) = Self.read(url(Self.backupName)) {
                     loaded.snapshot = found
                     loaded.source = .backup
                     if wasDamaged { loaded.notice = .damaged(recovered: true) }
@@ -655,6 +672,23 @@ extension JSONEncoder {
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
+    }
+}
+
+/// What a reading of kept state left out because it could not be read: counted by the types that read
+/// leniently (a conversation, its parts), for whoever started the reading to say so.
+final class ReadLosses: @unchecked Sendable {
+    static let key = CodingUserInfoKey(rawValue: "org.duckdb.DuckDB.readLosses")!
+    private let lock = NSLock()
+    private var losses = 0
+    var count: Int { lock.withLock { losses } }
+    func note() { lock.withLock { losses += 1 } }
+    /// The value, or `nil` and a loss noted when it is there and cannot be read.
+    static func lenient<T>(_ decoder: Decoder, _ read: () throws -> T?) -> T? {
+        do { return try read() } catch {
+            (decoder.userInfo[key] as? ReadLosses)?.note()
+            return nil
+        }
     }
 }
 
