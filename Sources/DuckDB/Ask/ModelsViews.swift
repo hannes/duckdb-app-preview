@@ -17,7 +17,7 @@ final class ModelRowView: NSView {
     private let facts = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let origin = WorkbenchTheme.label(size: 12, color: .tertiaryLabelColor)
     private let status = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Download of the model")
     private lazy var primary = NSButton(title: "", target: self, action: #selector(primaryAction(_:)))
     private lazy var secondary = NSButton(title: "", target: self, action: #selector(secondaryAction(_:)))
     private let prominent: Bool

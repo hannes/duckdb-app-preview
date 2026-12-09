@@ -221,7 +221,7 @@ final class AskProposalView: NSView {
     private let status = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private lazy var run = NSButton(title: "Run This", target: self, action: #selector(runIt(_:)))
     private lazy var dismiss = NSButton(title: "Dismiss", target: self, action: #selector(dismissIt(_:)))
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Answering")
 
     init(_ proposal: AskProposal, actions: AskActions) {
         self.proposal = proposal

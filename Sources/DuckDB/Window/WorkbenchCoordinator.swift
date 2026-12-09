@@ -86,9 +86,10 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
             // The state of the last run is read before anything can be written over it.
             loadedSession = made.sessionStore?.load()
             sessionLoaded = made.sessionStore != nil
-            // Result stores of databases that were not opened for a month are removed, off the main thread.
-            let engine = made.engine
-            Task.detached(priority: .utility) { await engine.removeResultStores(unusedForDays: 30) }
+            // Result stores of databases that were not opened for a month are removed, off the main thread; all
+            // of them when results are not kept between launches.
+            let engine = made.engine, days = KeptResults.sweepAtLaunch(keepsBetweenLaunches: settings.keepResultsBetweenLaunches)
+            Task.detached(priority: .utility) { await engine.removeResultStores(unusedForDays: days) }
             return made
         } catch {
             engineFailure = (error as? EngineError)?.description ?? error.localizedDescription
@@ -265,6 +266,9 @@ final class WorkbenchCoordinator: NSObject, NSMenuItemValidation, NSMenuDelegate
         controller.onStateChange = { [weak self] _, urgency in self?.syncWindows(urgency) }
         controller.canRelocate = { [weak self] controller, file in self?.window(for: file).map { $0 === controller } ?? true }
         controller.onSavedAs = { [weak self] _, file in self?.settings.noteOpened(file) }
+        controller.onInstanceChange = { [weak self] controller in
+            if let extensions = self?.extensionsWindow, extensions.owner === controller { extensions.attach(controller) }
+        }
         controller.onOpenFiles = { [weak self] in self?.openFiles(nil) }
         controller.surfaces.askArea?.recentPaths = { [weak self] in self?.settings.recentDatabases ?? [] }
         controller.surfaces.askArea?.onOpenRecent = { [weak self] path in self?.open([URL(fileURLWithPath: path)]) }

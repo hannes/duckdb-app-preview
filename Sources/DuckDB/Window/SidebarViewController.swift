@@ -180,7 +180,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let isEmpty = phase == .idle && notices.isEmpty && remote.isEmpty
         restoreStack.edgeInsets = isEmpty ? NSEdgeInsets() : NSEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
         if phase == .restoring {
-            let spinner = NSProgressIndicator()
+            let spinner = WorkbenchTheme.progress("Restoring the session")
             spinner.style = .spinning
             spinner.controlSize = .small
             spinner.startAnimation(nil)

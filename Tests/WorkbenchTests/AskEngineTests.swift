@@ -447,6 +447,34 @@ private func call(_ name: String, _ arguments: [String: String] = [:]) -> ToolCa
         await window.close()
     }
 
+    /// A later answer names a result of an earlier one. Asking the later question again takes the later turn away
+    /// and not the rows the earlier one still shows: not from the window and not from the store.
+    @Test func askingALaterQuestionAgainLeavesTheRowsOfAnEarlierAnswer() async throws {
+        let scratch = try QAScratch()
+        let file = scratch.file("shop.duckdb")
+        let window = try await shop(scratch, .file(file), persistent: true)
+        let ask = conversation(window, DemoScripts.revenueByCountry)
+        ask.ask("revenue by country")
+        await ask.waitUntilIdle()
+        let first = try #require(ask.turns.first)
+        let kept = Set(first.dataBlocks.compactMap(\.keptID))
+        #expect(kept.count == 2 && ask.slot(for: "r2") != nil)
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.say("The same again:\n\n{{result:r2}}")]))
+        ask.model = { MockModelLibrary.catalogue[1] }
+        ask.ask("and again")
+        await ask.waitUntilIdle()
+        let second = try #require(ask.turns.last)
+        #expect(ask.turns.count == 2 && second.dataBlocks.map(\.id) == ["r2"], "\(second.blocks)")
+        ask.assistant = MockAssistant(library: MockModelLibrary(ready: ["slide-rule-12b"]), fallback: MockScript([.say("Nothing to show.")]))
+        ask.reask(second.id, "never mind")
+        await ask.waitUntilIdle()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(ask.turns.count == 2 && ask.turns.first == first)
+        #expect(ask.slot(for: "r2") != nil)
+        #expect(Set(try await #require(window.instance).persistedResults().map(\.id.uuidString)) == kept)
+        await window.close()
+    }
+
     @Test func aDroppedFileIsSomethingToAskAbout() async throws {
         let scratch = try QAScratch()
         let window = try await scratch.window()

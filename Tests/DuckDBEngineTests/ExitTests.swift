@@ -84,6 +84,11 @@ import Testing
     /// database is being opened and the sessions are made. Before start-up work was known to
     /// the exit handler, 6 of 62 such processes crashed (exits spread over the first half
     /// second, on a busy machine), all in the first 80 ms.
+    ///
+    /// The helper makes its engine on its main thread, as the app does, and the clock runs from there: an exit
+    /// while another thread makes the process's first database is not something the engine can make safe
+    /// (`LocalEngine.init` says why), and for as long as the helper did that this test passed or failed by where
+    /// its twenty moments fell against those few milliseconds.
     @Test(.enabled(if: KeptResults.helper != nil)) func anExitWhileTheEngineStartsUpIsSafeAndTheNextLaunchFindsItsFilesInOrder() async throws {
         let scratch = try Scratch()
         let helper = scratch.file("duckdb-engine-exit-check")
@@ -167,6 +172,33 @@ import Testing
         let again = try await scratch.open(.file(file))
         #expect(try await scalar(try again.newSession(), "SELECT count(*) FROM t") == "2")
         await again.close()
+    }
+
+    /// A connection of the engine's own that is made on first use (for restoring a session's state, for installing
+    /// an extension) was still made for an instance that was closing, when a window was closed the moment it had
+    /// opened. The close knew nothing of it: the database stayed open behind it, and its file with it, until that
+    /// connection went, which on Windows kept the file from being opened again.
+    @Test func noConnectionIsMadeForAnInstanceThatIsClosing() async throws {
+        let scratch = try Scratch()
+        let file = scratch.file("closing.duckdb")
+        let instance = try #require(try await scratch.open(.file(file)) as? LocalInstance)
+        let session = try #require(try instance.newSession() as? LocalSession)
+        #expect(await session.run("CREATE TABLE t AS SELECT 1 AS i", onProgress: nil).error == nil)
+        // The close is held up by something of the session's that takes its time to end.
+        let entered = DispatchSemaphore(value: 0)
+        let work = Task { await session.enqueue("") { _ in entered.signal(); Thread.sleep(forTimeInterval: 0.5) } }
+        await withCheckedContinuation { continuation in DispatchQueue.global().async { entered.wait(); continuation.resume() } }
+        let closing = Task { await instance.close() }
+        for _ in 0..<Int(TestTiming.patience * 100) where !instance.isClosed { try await Task.sleep(nanoseconds: 10_000_000) }
+        var late: Worker?
+        #expect(throws: EngineError.self) { late = try instance.makeWorker(label: "late") }
+        await closing.value
+        await work.value
+        // Closed is closed, whoever asked for a connection meanwhile: the file is free.
+        let again = try await scratch.open(.file(file))
+        #expect(try await scalar(try again.newSession(), "SELECT count(*) FROM t") == "1")
+        await again.close()
+        _ = late
     }
 
     @Test func shutdownClosesEveryInstanceAndWhatIsAskedAfterwardsSaysSo() async throws {

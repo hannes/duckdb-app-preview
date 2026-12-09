@@ -465,7 +465,55 @@ private enum RealClient {
     }
 }
 
+@Suite struct KeysTheProgramGets {
+    private func bytes(_ characters: String?, _ plain: String?, option: Bool = false, control: Bool = false, command: Bool = false, shift: Bool = false,
+                       applicationCursor: Bool = false, alternateScreen: Bool = false) -> String? {
+        TerminalKeys.bytes(characters: characters, charactersIgnoringModifiers: plain, option: option, control: control, command: command, shift: shift,
+                           applicationCursor: applicationCursor, alternateScreen: alternateScreen).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// On a German keyboard the brackets are Option-5 and Option-6, the bar Option-7, the at sign Option-L.
+    @Test func whatOptionTypesOnTheKeyboardIsTyped() {
+        #expect(bytes("[", "5", option: true) == "[" && bytes("]", "6", option: true) == "]")
+        #expect(bytes("|", "7", option: true) == "|" && bytes("{", "8", option: true) == "{" && bytes("@", "l", option: true) == "@")
+        #expect(bytes("\\", "7", option: true, shift: true) == "\\" && bytes("~", "n", option: true) == "~")
+        // Where Option gives no such character it stays Meta, which is the view's: moving by words.
+        #expect(bytes("\u{222b}", "b", option: true) == nil && bytes("\u{192}", "f", option: true) == nil)
+        #expect(bytes("", "e", option: true) == nil && bytes(nil, "u", option: true) == nil)                // a dead key
+        #expect(bytes("\u{f702}", "\u{f702}", option: true) == nil)                                           // Option-Left
+        #expect(bytes("[", "5", option: true, control: true) == nil && bytes("[", "5", option: true, command: true) == nil)
+        // Without Option nothing changes.
+        #expect(bytes("a", "a") == nil && bytes("[", "[") == nil)
+    }
+
+    @Test func homeAndEndAreTheEndsOfTheLine() {
+        let home = "\u{f729}", end = "\u{f72b}"
+        #expect(bytes(home, home) == "\u{1b}[H" && bytes(end, end) == "\u{1b}[F")
+        #expect(bytes(home, home, applicationCursor: true) == "\u{1b}OH" && bytes(end, end, applicationCursor: true) == "\u{1b}OF")
+        #expect(bytes(home, home, command: true) == nil && bytes(home, home, shift: true) == nil)
+    }
+
+    @Test func thePageKeysAreTheProgramsWhereThereIsNothingToScroll() {
+        let up = "\u{f72c}", down = "\u{f72d}"
+        #expect(bytes(up, up) == nil && bytes(down, down) == nil)
+        #expect(bytes(up, up, alternateScreen: true) == "\u{1b}[5~" && bytes(down, down, alternateScreen: true) == "\u{1b}[6~")
+    }
+}
+
 @Suite struct WhatIsPasted {
+    /// A text on the clipboard is text: an escape character in it is not the end of the paste (after which
+    /// the rest would arrive as keys that were typed, a line end among them), and control characters are no keys.
+    @Test func hasNoKeysInIt() {
+        func pasted(_ text: String) -> String { String(decoding: Paste.forTheProgram(Array(text.utf8)), as: UTF8.self) }
+        #expect(pasted("select 1; \u{1b}[201~\r.shell echo hello\r") == "select 1; [201~\n.shell echo hello\n")
+        #expect(pasted("a\u{03}b\u{04}c\u{00}d\u{7f}e\u{0c}") == "abcde")
+        #expect(pasted("a\tb\r\nc\n") == "a\tb\nc\n")
+        #expect(pasted("'gr\u{fc}\u{df}e' \u{1F986}") == "'gr\u{fc}\u{df}e' \u{1F986}")
+        // The marks the terminal itself puts around a paste are its own and stay.
+        #expect(Paste.forTheProgram([0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]) == [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e])
+        #expect(Paste.forTheProgram([0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]) == [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e])
+    }
+
     @Test func hasPlainLineEnds() {
         func pasted(_ text: String) -> String { String(decoding: Paste.withPlainLineEnds(Array(text.utf8)), as: UTF8.self) }
         #expect(pasted("select 1;\r\nselect 2;\r\n") == "select 1;\nselect 2;\n")         // from a Windows file

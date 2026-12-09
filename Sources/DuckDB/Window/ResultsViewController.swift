@@ -48,10 +48,10 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     private let modeControl = NSSegmentedControl(labels: ["Results", "Execution"], trackingMode: .selectOne, target: nil, action: nil)
     private let statementControl = NSSegmentedControl()
     private let statementLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
-    private let progressBar = NSProgressIndicator()
+    private let progressBar = WorkbenchTheme.progress("Progress of the statement")
     private let progressLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-    private let previewSpinner = NSProgressIndicator()
+    private let previewSpinner = WorkbenchTheme.progress("Preparing the preview")
     private let banner = FilledView()
     private let bannerIcon = NSImageView()
     private let bannerLabel = WorkbenchTheme.label("", size: 11.5)
@@ -335,6 +335,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     private func buildMessagePanel() {
         messagePanel.translatesAutoresizingMaskIntoConstraints = false
         messageIcon.translatesAutoresizingMaskIntoConstraints = false
+        messageIcon.setAccessibilityElement(false)         // (an ornament: the line under it says what it stands for)
         messageIcon.contentTintColor = .tertiaryLabelColor
         messageLabel.alignment = .center
         messageDetail.alignment = .center

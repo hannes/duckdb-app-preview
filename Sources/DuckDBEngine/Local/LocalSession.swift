@@ -50,7 +50,9 @@ final class LocalSession: Session, @unchecked Sendable {
         let generation = instance.catalogGeneration
         if let rulesCache, rulesCache.generation == generation { return rulesCache.rules }
         let rules = PreviewRules.read(worker.connection, syntax: instance.syntax)
-        rulesCache = (generation, rules)
+        // (Rules that could not be read were kept, and with them every table function was unknown until the catalog
+        // changed: after an interrupt at that moment no query with range() or read_csv() was previewed or run read-only.)
+        if rules.isRead { rulesCache = (generation, rules) }
         return rules
     }
 
@@ -226,7 +228,7 @@ final class LocalSession: Session, @unchecked Sendable {
             }
         }
     }
-    private var wasInterrupted: Bool { lock.lock(); defer { lock.unlock() }; return interruptRequested }
+    var wasInterrupted: Bool { lock.lock(); defer { lock.unlock() }; return interruptRequested }
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed || instance.isClosed }
 
     /// The most a text value of a preview has (1 MiB): see `toStore`.
@@ -399,7 +401,7 @@ final class LocalSession: Session, @unchecked Sendable {
         // the names and types of the columns are the statement's own.
         let prepared: NativePrepared
         do { prepared = try worker.connection.prepare(statement.text) } catch let error as NativeError {
-            // (Interrupted while it was prepared, where a file it names is opened and looked into: no error of the statement's.)
+            // (Interrupted while it was prepared, where a file it names is opened and looked into: an interrupt, not a failure that says "Interrupted!".)
             if wasInterrupted || SQLErrorParser.isInterrupt(error.text) { return .interrupted }
             return .failed(sqlError(error.text, statement: statement))
         } catch { return .failed(LocalSession.closedError) }
@@ -445,11 +447,9 @@ final class LocalSession: Session, @unchecked Sendable {
         // of order even when the statement says ORDER BY (2,995,904 of 3,000,000 rows out of
         // place; a result that is collected first is in order). For the time of a query the
         // setting is on, and put back afterwards.
-        var restoreOrder = false
-        if prepared != nil, (try? worker.connection.execute("SELECT current_setting('preserve_insertion_order')::VARCHAR"))?.cells.first == "false" {
-            restoreOrder = (try? worker.connection.execute("SET preserve_insertion_order = true")) != nil
-        }
-        defer { if restoreOrder { _ = try? worker.connection.execute("SET preserve_insertion_order = false") } }
+        // (Counted by the instance: two tabs may run at once, and the first to end must not put it back under the other.)
+        let restoreOrder = prepared != nil && instance.holdInsertionOrder(on: worker.connection)
+        defer { if restoreOrder { instance.releaseInsertionOrder(on: worker.connection) } }
         let table = instance.newStoreTable()
         var created = false
         var appender: NativeAppender?
@@ -644,7 +644,10 @@ final class LocalSession: Session, @unchecked Sendable {
             guard !isClosed else { return .failed(LocalSession.closedError) }
             if isInTransaction { return .notPreviewable(.openTransaction) }
             if let foreign = foreignDatabase(usedBy: statement.text) { return .notPreviewable(.foreignDatabase(foreign)) }
-            if let refusal = previewRules().refusal(of: statement.text, policy: policy, syntax: instance.syntax) { return .notPreviewable(refusal) }
+            let rules = previewRules()
+            // (Not read: an interrupt came first, or the session is closing.)
+            guard rules.isRead else { return wasInterrupted ? .interrupted : .failed(LocalSession.closedError) }
+            if let refusal = rules.refusal(of: statement.text, policy: policy, syntax: instance.syntax) { return .notPreviewable(refusal) }
             let started = monotonicSeconds()
             // Remote files need the network's time; local data does not get it.
             let remote = !policy.remoteSources(in: statement.text, syntax: instance.syntax).isEmpty

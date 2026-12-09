@@ -147,10 +147,59 @@ enum Shots {
         return unsafeBitCast(symbol, to: WindowImage.self)
     }()
 
+    /// The controls of a window that say nothing of themselves to somebody who cannot see them: a button, a
+    /// switch, a menu, a field to type in, a progress indicator or a picture that is in the accessibility tree and
+    /// has no label, title, value or help. Each as the classes on the way to it; empty when every one has a name.
+    static func unnamedControls(in window: NSWindow) -> [String] {
+        var found: [String] = []
+        func said(_ texts: String?...) -> Bool { texts.contains { !($0 ?? "").trimmingCharacters(in: .whitespaces).isEmpty } }
+        func visit(_ view: NSView, _ path: String) {
+            guard !view.isHidden else { return }
+            let here = path + "/" + String(describing: type(of: view))
+            let common = said(view.accessibilityLabel(), view.accessibilityTitle(), view.accessibilityValue() as? String, view.toolTip, view.accessibilityHelp())
+            if view.isAccessibilityElement() {
+                switch view {
+                case let segments as NSSegmentedControl:
+                    for segment in 0..<segments.segmentCount where !common {
+                        let cell = segments.cell as? NSSegmentedCell
+                        if !said(segments.label(forSegment: segment), segments.image(forSegment: segment)?.accessibilityDescription, cell?.toolTip(forSegment: segment)) {
+                            found.append(here + " segment \(segment)")
+                        }
+                    }
+                case let button as NSButton:
+                    if !common, !said(button.title, button.image?.accessibilityDescription) { found.append(here) }
+                case let field as NSTextField:
+                    if field.isEditable, !common, !said(field.placeholderString) { found.append(here) }
+                case let picture as NSImageView:
+                    if !common, !said(picture.image?.accessibilityDescription) { found.append(here) }
+                case is NSProgressIndicator, is NSSlider, is NSPopUpButton, is NSComboBox:
+                    if !common { found.append(here) }
+                case let card as ColumnCardView:
+                    // (A click on it shows its column: it is a button to somebody who has no mouse as well.)
+                    if !common { found.append(here) }
+                    if card.accessibilityRole() != .button { found.append(here + " is pressed and is no button") }
+                case let cell as GridCellView:
+                    if cell.content == .filler { found.append(here + " is the room behind the last column and is in the tree") }
+                    if cell.isSelected != cell.isAccessibilitySelected() { found.append(here + " does not say that it is selected") }
+                default:
+                    break
+                }
+            }
+            for child in view.subviews { visit(child, here) }
+        }
+        if let root = window.contentView?.superview ?? window.contentView { visit(root, "") }
+        return found
+    }
+
     static func capture(_ window: NSWindow, _ name: String, in options: Options) throws {
         window.displayIfNeeded()
         CATransaction.flush()
         RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let unnamed = unnamedControls(in: window)
+        if !unnamed.isEmpty {
+            let kinds = Dictionary(grouping: unnamed) { $0 }.map { "\($0.value.count) × \($0.key)" }.sorted()
+            throw Failure(description: "in \(name), controls that say nothing of themselves to VoiceOver: " + kinds.joined(separator: "; "))
+        }
         // .optionIncludingWindow (1 << 3) of this one window, .boundsIgnoreFraming (1 << 0): without its shadow.
         guard let image = windowImage?(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue() else {
             throw Failure(description: "no picture of the window for \(name)")

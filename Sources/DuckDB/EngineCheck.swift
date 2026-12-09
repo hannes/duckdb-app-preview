@@ -67,10 +67,22 @@ enum EngineCheck {
                 _exit(70)
             }
         }
+        // The engine is made here, on the main thread, as the app makes its own (WorkbenchCoordinator, on the main
+        // actor). That is part of what makes an exit safe: the first database DuckDB makes in a process starts
+        // the cryptography library it carries, which registers its own clean-up for exit() and then goes on
+        // starting for some milliseconds. An exit from another thread in those milliseconds runs that clean-up
+        // under the thread that is starting it (measured: 14 of 120 processes that made the engine on another
+        // thread and left 8 to 17 ms after launch). The thread that leaves cannot be the one that is making the engine.
+        let root = URL(fileURLWithPath: directory)
+        let engine: LocalEngine
+        do {
+            engine = try LocalEngine(configuration: .init(resultStoreDirectory: root.appendingPathComponent("results")))
+        } catch {
+            print("failed: \(error)")
+            exit(1)
+        }
         Task.detached {
             do {
-                let root = URL(fileURLWithPath: directory)
-                let engine = try LocalEngine(configuration: .init(resultStoreDirectory: root.appendingPathComponent("results")))
                 var options = InstanceOptions()
                 options.autoinstallExtensions = false
                 options.extensionDirectory = root.appendingPathComponent("extensions")

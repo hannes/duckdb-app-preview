@@ -104,6 +104,13 @@ Terminal Window (⌥⌘N) opens one directly. When the window is on a database f
 terminal opens that file, and switching back hands it to the editor again; the editor's text
 and tabs stay, its results do not.
 
+### In the Finder
+
+Select a Parquet file or a SQL file in the Finder and press Space: Quick Look shows the first
+1,000 rows of the Parquet file as a table, with the columns' names and types and the number
+of rows in the file, and the SQL file laid out as Format SQL lays it out, in the editor's
+colours. The preview only reads the file. A SQL file's statements are shown and never run.
+
 ### Settings
 
 DuckDB > Settings… (⌘,) has four panes: General (appearance, font, what opens at launch,
@@ -137,6 +144,10 @@ What does go over the network, and when:
 | The documentation | When you choose DuckDB Documentation or The Command Line Client in the Help menu | Your browser opens `duckdb.org` |
 
 The documentation the model looks things up in is inside the app and is not fetched.
+
+The previews in the Finder run in a part of the app that the system keeps in a sandbox: it
+can read the file it is shown and nothing else on the Mac, and it has no access to the
+network.
 
 The DuckDB in the terminal is the official command line client, unchanged. What you type
 there is DuckDB's own business: it reads and writes what your statements say.

@@ -53,6 +53,67 @@ import Testing
         await model.close()
     }
 
+    /// One launch has the window's file read-only (it was in use), and beside a read-only database DuckDB
+    /// attaches the others read-only as well. That is that launch's: the next one, on a file that can be written,
+    /// attaches them as the person had attached them.
+    @Test func oneLaunchReadOnlyDoesNotMakeTheAttachedDatabasesReadOnlyForGood() async throws {
+        let sandbox = try Sandbox()
+        let store = TabStore(directory: sandbox.directory.appendingPathComponent("tabs"))
+        let file = sandbox.directory.appendingPathComponent("w.duckdb")
+        let side = sandbox.directory.resolvingSymlinksInPath().appendingPathComponent("side.duckdb")
+        do {
+            let model = DatabaseWindowModel(engine: sandbox.engine, location: .file(file), options: sandbox.options, store: store)
+            try await model.open()
+            await model.waitForRestore()
+            await qaRun(model, "ATTACH '\(side.path)' AS side; CREATE TABLE side.eggs AS SELECT 7 AS egg; CREATE TABLE own AS SELECT 1 AS i;")
+            await model.waitForRestore()
+            #expect(model.instanceState?.attachments.map(\.readOnly) == [false])
+            await model.close()
+        }
+        do {
+            let model = DatabaseWindowModel(engine: sandbox.engine, location: .file(file), options: sandbox.options, store: store)
+            try await model.open(readOnly: true)
+            await model.waitForRestore()
+            await model.waitForCatalog()
+            #expect(model.catalog.databases.map(\.name).contains("side"))
+            await qaRun(model, "SELECT * FROM side.eggs")
+            await model.waitForRestore()
+            #expect(model.instanceState?.attachments.map(\.readOnly) == [false], "the read-only launch made the attachment read-only")
+            await model.close()
+        }
+        #expect(store.load(TabStore.key(forFile: file))?.instanceState?.attachments.map(\.readOnly) == [false])
+        let model = DatabaseWindowModel(engine: sandbox.engine, location: .file(file), options: sandbox.options, store: store)
+        try await model.open()
+        await model.waitForRestore()
+        await qaRun(model, "INSERT INTO side.eggs VALUES (8)")
+        if case .failed(let message) = try #require(model.selectedTab?.runs.first).outcome { Issue.record("the attached database cannot be written: \(message)") }
+        await model.close()
+    }
+
+    /// Attach Database… gives no name: DuckDB takes the file's. A file called as the window's own, as one that is
+    /// attached already, or as a database DuckDB has itself, is attached under a name that is free.
+    @Test func aFileWhoseNameIsTakenIsAttachedUnderAFreeOne() async throws {
+        let sandbox = try Sandbox()
+        let store = TabStore(directory: sandbox.directory.appendingPathComponent("tabs"))
+        let folder = sandbox.directory.resolvingSymlinksInPath().appendingPathComponent("backup")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let model = DatabaseWindowModel(engine: sandbox.engine, location: .file(sandbox.directory.appendingPathComponent("sales.duckdb")), options: sandbox.options, store: store)
+        try await model.open()
+        await model.waitForRestore()
+        await model.waitForCatalog()
+        #expect(DatabaseWindowModel.attachName(for: folder.appendingPathComponent("sales.duckdb"), taken: ["sales", "temp", "system"]) == "sales_2")
+        #expect(DatabaseWindowModel.attachName(for: folder.appendingPathComponent("Sales.duckdb"), taken: ["sales", "sales_2"]) == "Sales_3")
+        #expect(DatabaseWindowModel.attachName(for: folder.appendingPathComponent("other.duckdb"), taken: ["sales"]) == nil)
+        try await model.attach(folder.appendingPathComponent("sales.duckdb"))
+        try await model.attach(folder.appendingPathComponent("temp.duckdb"))
+        try await model.attach(folder.appendingPathComponent("other.duckdb"))
+        await model.waitForCatalog()
+        #expect(Set(model.catalog.databases.map(\.name)).isSuperset(of: ["sales", "sales_2", "temp_2", "other"]), "\(model.catalog.databases.map(\.name))")
+        // The same file once more is still refused.
+        await #expect(throws: (any Error).self) { try await model.attach(folder.appendingPathComponent("other.duckdb")) }
+        await model.close()
+    }
+
     @Test func remoteDatabasesAreAskedAboutAndAFailedOneIsANotice() async throws {
         let directory = temporaryDirectory()
         let store = TabStore(directory: directory)

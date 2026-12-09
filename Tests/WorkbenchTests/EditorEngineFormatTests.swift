@@ -44,6 +44,32 @@ private func standIn(_ statement: String, _ options: SQLFormatOptions) -> String
         return (result.text as NSString).replacingCharacters(in: NSRange(location: result.caret, length: 0), with: "|")
     }
 
+    /// Backspace at `|`: where the cursor goes instead of a character being deleted, in the
+    /// same notation; `nil` for a plain Backspace.
+    private func backspace(_ marked: String) -> String? {
+        let cursor = (marked as NSString).range(of: "|").location
+        let text = marked.replacingOccurrences(of: "|", with: "")
+        let target = EditorCommands.backspaceMove(from: cursor, in: SyntaxSnapshot(text: text, syntax: editorSyntax)) { statement in
+            formatter.guards(for: statement.text).isEmpty && formatter.format(statement.text, options: options) == statement.text
+        }
+        return target.map { (text as NSString).replacingCharacters(in: NSRange(location: $0, length: 0), with: "|") }
+    }
+
+    @Test func backspaceAtTheBeginningOfALineDeletesTheBreakUnlessTheFormatterWroteIt() {
+        // A statement as the formatter writes it: the break would come back, so the key
+        // goes to the end of the word before.
+        #expect(backspace("SELECT a\n|FROM t") == "SELECT a|\nFROM t")
+        #expect(backspace("SELECT a\nFROM t\n|WHERE b") == "SELECT a\nFROM t|\nWHERE b")
+        // Lines of the person's own in a statement the formatter has not laid out (here one
+        // that does not parse, with an empty line): the break is deleted like any character.
+        #expect(backspace("SELECT 3\n\n|2;\nFROM duckdb_extension_repositories();") == nil)
+        #expect(backspace("SELECT 3\n|\n2;") == nil)
+        #expect(backspace("select a\n|from t") == nil)
+        // Behind a statement and before the first one it always was a plain Backspace.
+        #expect(backspace("SELECT a\nFROM t;\n|") == nil)
+        #expect(backspace("\n|SELECT 1") == nil)
+    }
+
     @Test func whatWasTypedInFrontOfTheCursorStays() {
         #expect(live("select a from t |") == "SELECT a\nFROM t |")
         #expect(live("select a from t\n|") == "SELECT a\nFROM t\n|")
@@ -233,6 +259,20 @@ private func standIn(_ statement: String, _ options: SQLFormatOptions) -> String
         #expect(type("select a, {'k': ") == "SELECT a, {'k': ")
         let once = format("select {'k': 1}, b from t")!
         #expect(format(once) == once)
+    }
+
+    /// A long statement with a letter outside ASCII in it takes about as long as the same without: not the square of its length.
+    @Test func aLongStatementWithOtherLettersInItIsFormattedInItsTime() {
+        func seconds(_ sql: String) -> Double {
+            let started = Date()
+            let formatted: String? = formatter.format(sql, options: .standard)
+            _ = formatted
+            return Date().timeIntervalSince(started)
+        }
+        let numbers = (1...20_000).map(String.init).joined(separator: ", ")
+        let plain = seconds("select 'e', " + numbers), other = seconds("select 'é', " + numbers)
+        print("format timing: plain \(plain) s, with another letter \(other) s")
+        #expect(other < max(1, plain * 5), "plain \(plain) s, with another letter \(other) s")
     }
 
     @Test func theWindowClauseGetsALineOfItsOwn() {

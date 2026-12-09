@@ -291,6 +291,29 @@ import Testing
         await rig.close()
     }
 
+    /// One helper, one model: a question for another model (another window, after "Use" on another model) waits
+    /// for the answer that is being given, and does not end the helper under it.
+    @Test func anotherModelWaitsForTheAnswerThatIsBeingGiven() async throws {
+        let rig = try Rig()
+        let helper = rig.helper, model = rig.modelFile
+        await helper.begin()
+        _ = try await helper.ready(model: model, context: 16_384, holding: true)
+        let pid = try #require(helper.processIdentifier)
+        let other = Task { () throws -> LlamaEndpoint in
+            await helper.begin()
+            return try await helper.ready(model: model, context: 8_192, holding: true)
+        }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        #expect(isAlive(pid) && helper.processIdentifier == pid, "the helper was ended under the answer")
+        #expect(await helper.starts == 1)
+        // The first answer is over: the helper is the other question's now.
+        await helper.end()
+        _ = try await other.value
+        #expect(await helper.starts == 2 && helper.processIdentifier != pid)
+        await helper.end()
+        await rig.close()
+    }
+
     @Test func aSlowLoadIsWaitedFor() async throws {
         let rig = try Rig(mode: "slow")
         #expect(await rig.events(request()).last == .statement("SELECT 42 AS answer"))

@@ -743,6 +743,44 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         await instance.close()
     }
 
+    /// An interrupt that arrives in the first moment of a run, while the read-only transaction is opened or the
+    /// statement is prepared, is an interrupt like any other: it was told as a failure, "Interrupted!" (Ask's turn
+    /// then ended as failed and not as cancelled).
+    @Test func anInterruptInTheFirstMomentOfARunIsAnInterrupt() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        final class Asking: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            var isDone: Bool { lock.withLock { done } }
+            func finish() { lock.withLock { done = true } }
+        }
+        var failures: [String] = []
+        for round in 0..<150 {
+            // Asked for without a pause from before the statement starts: the first interrupt that counts is the earliest there can be.
+            let asking = Asking()
+            let stopped = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                while !asking.isDone { session.interrupt() }
+                stopped.signal()
+            }
+            // (Read-only every other time: a transaction of its own is opened first.)
+            let endless = "SELECT count(*) AS pairs FROM range(4000000000000) a, range(1000) b WHERE a.range % 7 = b.range % 7"
+            let outcome = await session.run(endless, options: round % 2 == 0 ? .readOnly : .standard, onProgress: nil)
+            asking.finish()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in DispatchQueue.global().async { stopped.wait(); continuation.resume() } }
+            if !outcome.isInterrupted { failures.append("\(outcome.status)") }
+        }
+        #expect(failures.isEmpty, "\(failures.count) of 150 runs did not end as interrupted: \(failures.first ?? "")")
+        // And what the session knows of the database's functions is not what an interrupted question left of it.
+        let after = await session.run("SELECT count(*) FROM range(10)", options: .readOnly, onProgress: nil)
+        #expect(after.error == nil, "\(String(describing: after.error))")
+        guard case .result = await session.preview("SELECT count(*) FROM range(10)", policy: .patient) else { Issue.record("no preview of a table function after the interrupts"); return }
+        #expect(try await scalar(session, "SELECT 1") == "1")
+        await instance.close()
+    }
+
     @Test func aNewerKeystrokeInterruptsTheOlderPreview() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()
@@ -751,7 +789,8 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         for _ in 0..<Int(TestTiming.patience * 50) where !session.isBusy { try await Task.sleep(nanoseconds: 20_000_000) }
         try await Task.sleep(nanoseconds: 200_000_000)
         session.interrupt()
-        guard case .interrupted = await old else { Issue.record("the old preview was not interrupted"); return }
+        let outcome = await old
+        guard case .interrupted = outcome else { Issue.record("the old preview was not interrupted: \(outcome)"); return }
         guard case .result(let fresh) = await session.preview("SELECT 1 AS one", policy: .patient) else { Issue.record("no new preview"); return }
         #expect(fresh.rowCount == 1)
         await instance.close()

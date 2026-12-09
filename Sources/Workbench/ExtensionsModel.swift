@@ -85,6 +85,11 @@ public final class ExtensionsModel {
         if extensions != nil { reload() }
     }
 
+    /// Whether these are the extensions the list is of. (An instance that was closed and opened again has others.)
+    public func shows(_ extensions: Extensions?) -> Bool {
+        extensions != nil && extensions === self.extensions
+    }
+
     public func reload() {
         guard let extensions, !isBusy else { return }
         if rows.isEmpty { phase = .loading; onChange?() }
@@ -191,6 +196,8 @@ public final class ExtensionsModel {
             do { updates = try await extensions.updateAll() } catch is CancellationError { failure = "Cancelled" } catch { failure = self?.describe(error) }
             guard let self, extensions === self.extensions else { return }
             await self.list(extensions)
+            // (Where the list could not be read the rows are the old ones, still marked as being looked at.)
+            for index in self.rows.indices where self.rows[index].activity == .updating { self.rows[index].activity = .none }
             for update in updates {
                 if let index = self.index(update.name) { self.rows[index].note = ExtensionsModel.note(for: update) }
             }

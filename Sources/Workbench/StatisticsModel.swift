@@ -14,11 +14,25 @@ public struct ColumnCard: Equatable, Sendable {
     /// "min – max" where the type has an order, with the mean for numbers.
     public var rangeText: String? {
         guard let minimum = minimumText, let maximum = maximumText else { return nil }
-        return minimum == maximum ? minimum : "\(minimum) – \(maximum)"
+        return summary?.minimum == summary?.maximum ? minimum : "\(minimum) – \(maximum)"
     }
-    /// The smallest and the largest value, numbers in the card's one format (`Words.bound`).
-    public var minimumText: String? { summary?.minimum.map { Words.bound($0, of: column) } }
-    public var maximumText: String? { summary?.maximum.map { Words.bound($0, of: column) } }
+    /// The smallest and the largest value, numbers in the card's one format (`Words.bound`). Of a text only its
+    /// beginning: the card has a line for it, and a text of megabytes was laid out whole each time the card was drawn.
+    public var minimumText: String? { summary?.minimum.map { Words.bound(CellText.oneLine($0, limit: Self.boundLimit), of: column) } }
+    public var maximumText: String? { summary?.maximum.map { Words.bound(CellText.oneLine($0, limit: Self.boundLimit), of: column) } }
+    /// What stands under the two ends of the histogram: the column's smallest and largest value. Where one of them is
+    /// infinite or no number the histogram is of the values between, and its own ends stand there.
+    public var histogramEnds: [String] {
+        let last = histogram?.bins.last.map { Words.bound($0.label, of: column) }
+        guard let low = histogram?.lowLabel, let last, [summary?.minimum, summary?.maximum].contains(where: { $0.map(Self.hasNoPlace) ?? false }) else {
+            return [minimumText ?? "", maximumText ?? last ?? ""]
+        }
+        return [Words.bound(low, of: column), last]
+    }
+    /// A value that is in no bin of a histogram: infinite, or no number.
+    static func hasNoPlace(_ value: String) -> Bool { ["inf", "-inf", "nan", "-nan", "infinity", "-infinity"].contains(value.lowercased()) }
+    /// The most characters of a smallest or largest value that a card shows.
+    public static let boundLimit = 200
 }
 
 @MainActor
@@ -106,6 +120,18 @@ public final class StatisticsModel {
         statistics?.cancel()
         statistics = nil
         if case .loading = phase { phase = .idle; onChange?() }
+        // (What failed is asked again when the explorer is next on screen.)
+        if case .failed = phase { phase = .idle; histogramColumns = []; stageSeconds = []; onChange?() }
+    }
+
+    /// Something of the cards is there: counts and ranges, whatever came after them.
+    public var hasSummaries: Bool { cards.contains { $0.summary != nil } }
+
+    /// After a failure: asks again, from the beginning. What was computed stays on the cards until it is computed anew.
+    public func retry() {
+        guard case .failed = phase else { return }
+        stop()
+        if isActive { start() }
     }
 
     private func start() {

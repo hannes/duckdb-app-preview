@@ -272,10 +272,22 @@ public struct SyntaxSnapshot: @unchecked Sendable {
         guard token.kind == .string, offset > token.range.lowerBound else { return nil }
         if offset < token.range.upperBound { return token }
         // At the end: inside only when the string is not closed yet.
-        let lexeme = lexeme(token) as NSString
-        let quote = lexeme.character(at: 0)
-        let closed = lexeme.length >= 2 && lexeme.character(at: lexeme.length - 1) == quote && (quote == 0x27 || quote == 0x22)
+        let lexeme = lexeme(token)
+        let quote = (lexeme as NSString).character(at: 0)
+        let closed = quote == 0x27 || quote == 0x22 ? Self.isClosed(quoted: lexeme) : false
         return closed ? nil : token
+    }
+
+    /// Whether a string or a quoted name, given from its opening quote, has its closing quote. A quote written
+    /// twice is a quote of the text: the text is closed when the quotes at its end, the opening one aside, are
+    /// an odd number.
+    public static func isClosed(quoted lexeme: String) -> Bool {
+        let text = lexeme as NSString
+        guard text.length >= 2 else { return false }
+        let quote = text.character(at: 0)
+        var count = 0, index = text.length - 1
+        while index >= 1, text.character(at: index) == quote { count += 1; index -= 1 }
+        return count % 2 == 1
     }
 }
 

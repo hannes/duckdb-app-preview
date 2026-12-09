@@ -68,6 +68,31 @@ func runClient(_ client: URL, in directory: URL, arguments: [String]) throws -> 
         await instance.close()
     }
 
+    /// While a query runs, the engine has insertion order on for the whole instance (its rows are read as they are
+    /// produced), also when the person has switched it off. A state that is captured in another tab meanwhile says
+    /// what the person chose, not what the engine has for the moment: otherwise the next launch has forgotten it.
+    @Test func aStateCapturedWhileAnotherTabRunsSaysWhatWasChosenForTheInstance() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let running = try instance.newSession(), other = try instance.newSession()
+        #expect(await running.run("SET preserve_insertion_order = false", onProgress: nil).error == nil)
+        let quiet = try await other.captureState()
+        #expect(quiet.globalSettings.contains(.init(name: "preserve_insertion_order", value: "false")) && quiet.settings.isEmpty, "\(quiet.globalSettings)")
+        async let slow = running.run("SELECT count(*) FROM range(100000000000) t(i) WHERE i % 7 = 3", onProgress: nil)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let during = try await other.captureState()
+        #expect(during.globalSettings.contains(.init(name: "preserve_insertion_order", value: "false")), "\(during.globalSettings)")
+        #expect(during.settings.isEmpty, "\(during.settings)")
+        // A query in the other tab that begins and ends meanwhile does not put the setting back under the one that still runs.
+        #expect(await other.run("SELECT 1", onProgress: nil).error == nil)
+        #expect((instance as? LocalInstance)?.insertionOrderHold.isHeld == true)
+        running.interrupt()
+        _ = await slow
+        #expect(try await other.captureState() == quiet)
+        #expect((instance as? LocalInstance)?.insertionOrderHold.isHeld == false)
+        await instance.close()
+    }
+
     @Test func itIsCapturedAndSaysWhatItLeavesOut() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()
@@ -457,6 +482,12 @@ func runClient(_ client: URL, in directory: URL, arguments: [String]) throws -> 
 
         // A copy first (the scratch database stays), over a file that was there.
         try Data("old".utf8).write(to: destination)
+        // (A save that fails at its last step leaves the file that was there, and the scratch database.)
+        SavedFile.failRename(onto: destination, true)
+        await #expect(throws: EngineError.self) { try await engine.saveScratchDatabase(file, to: destination, keepingScratch: false) }
+        SavedFile.failRename(onto: destination, false)
+        let old = try Data(contentsOf: destination)
+        #expect(old == Data("old".utf8) && FileManager.default.fileExists(atPath: file.path))
         #expect(try await engine.saveScratchDatabase(file, to: destination, keepingScratch: true) == destination)
         #expect(engine.openInstance(at: file) == nil)                       // the instance was closed for it
         #expect(await session.run("SELECT 1", onProgress: nil).error != nil)

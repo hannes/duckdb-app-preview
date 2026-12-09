@@ -31,7 +31,8 @@ let testSettings: [SwiftSetting] =
 // same version as the bundled CLI, fetched into build/duckdb/<version>/engine by
 // scripts/fetch-duckdb.sh (build/engine points at the version fetched last). CDuckDB is the C
 // module over the headers and carries the link flags, so that whatever depends on it links the
-// same engine and nothing else has to know where it is.
+// same engine and nothing else has to know where it is. (On the Mac the archives are linked
+// once, into a dynamic library: see below.)
 let engineDir = Context.packageDirectory + "/build/engine"
 // The engine, the extensions the official CLI links as well, and what INSTALL and LOAD need.
 // httpfs_extension, ssl and crypto are not DuckDB's download: scripts/build-httpfs.sh builds
@@ -50,11 +51,20 @@ if !engineMissing.isEmpty {
 }
 let engineInclude = ["-I", engineDir + "/include"]
 #if os(macOS)
-let engineLink: [LinkerSetting] = [.unsafeFlags(["-L" + engineDir + "/lib"])] + engineLibraries.map { .linkedLibrary($0) } + [
-    // httpfs makes its requests with libcurl: the system's (certificates are checked against the system's trust).
-    .linkedLibrary("curl"),
-    .linkedFramework("CoreFoundation"), .linkedFramework("Security"),
-    .linkedLibrary("c++"),
+// On the Mac those archives are linked once, into one dynamic library
+// (scripts/build-duckdb-dylib.sh, which scripts/fetch-duckdb.sh runs at its end:
+// build/engine/lib/libduckdb-app.dylib; it exports the C API only and links the system's
+// libcurl, with which httpfs makes its requests), and everything links against that: the
+// bundle holds DuckDB once, in Contents/Frameworks, for the app and for its Quick Look
+// extension. Its install name is @rpath/libduckdb-app.dylib; what is built here finds it in
+// build/engine/lib (the rpath below, which scripts/build-app.sh takes out of what goes into
+// the bundle).
+if engineMissing.isEmpty, !FileManager.default.fileExists(atPath: engineDir + "/lib/libduckdb-app.dylib") {
+    FileHandle.standardError.write(Data("DuckDB.app: build/engine/lib/libduckdb-app.dylib is missing. Run scripts/build-duckdb-dylib.sh first.\n".utf8))
+}
+let engineLink: [LinkerSetting] = [
+    .unsafeFlags(["-L" + engineDir + "/lib", "-Xlinker", "-rpath", "-Xlinker", engineDir + "/lib"]),
+    .linkedLibrary("duckdb-app"),
 ]
 #else
 // Linux (scripts/build-linux.sh puts the same libraries into build/engine): the archives as one
@@ -175,11 +185,48 @@ let appTargets: [Target] = [
         path: "Sources/DuckDB",
         swiftSettings: engineSwift,
         linkerSettings: [.unsafeFlags([
-            // DuckDB is a large archive; only what is reachable stays in the binary.
+            // Only what is reachable stays in the binary.
             "-Xlinker", "-dead_strip",
-            // The app bundle: Contents/MacOS/DuckDB -> Contents/Frameworks/Sparkle.framework
+            // The app bundle: Contents/MacOS/DuckDB -> Contents/Frameworks (Sparkle.framework, DuckDB's library)
             "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
         ])]),
+    // Quick Look: what the Finder shows for a Parquet file and for a SQL file when Space is
+    // pressed. The files are somebody else's, so each preview has a small reader of its own
+    // that opens DuckDB locked down. PreviewSupport and SQLPreview are the only targets besides
+    // DuckDBEngine that import CDuckDB:
+    //   PreviewSupport   which built-in extensions the extension's process registers, a
+    //                    connection for fixed statements with bound values, the time limit
+    //   ParquetPreview   the first rows of one Parquet file, by three fixed statements
+    //   SQLPreview       a SQL file formatted and coloured as the editor does it (Workbench's
+    //                    formatter and colouring over a syntax object of its own); the file's
+    //                    text is tokenized and parsed, never run
+    //   QuickLookViews   the table and the text view (AppKit)
+    //   QuickLookPreview the extension's executable: scripts/build-app.sh makes
+    //                    Contents/PlugIns/QuickLook.appex around it. An app extension has no
+    //                    main(): its entry point is Foundation's NSExtensionMain, and it may
+    //                    only use API that is safe in one.
+    //   quicklook-check  the same reading as a program, for the build's checks and for pictures
+    .target(name: "PreviewSupport", dependencies: ["CDuckDB"], path: "Sources/PreviewSupport", swiftSettings: engineSwift),
+    .target(name: "ParquetPreview", dependencies: ["PreviewSupport"], path: "Sources/ParquetPreview", swiftSettings: engineSwift),
+    .target(name: "SQLPreview", dependencies: ["CDuckDB", "PreviewSupport", "DuckDBEngine", "Workbench"], path: "Sources/SQLPreview", swiftSettings: engineSwift),
+    .target(name: "QuickLookViews", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "Workbench", "LauncherCore"], path: "Sources/QuickLookViews",
+            swiftSettings: engineSwift),
+    .executableTarget(
+        name: "QuickLookPreview",
+        dependencies: ["QuickLookViews", "ParquetPreview", "SQLPreview"],
+        path: "Sources/QuickLookPreview",
+        swiftSettings: engineSwift + [.unsafeFlags(["-application-extension", "-parse-as-library"])],
+        linkerSettings: [.unsafeFlags([
+            "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+            "-Xlinker", "-application_extension",
+            "-Xlinker", "-dead_strip",
+            // Contents/PlugIns/QuickLook.appex/Contents/MacOS/QuickLook -> Contents/Frameworks (DuckDB's library)
+            "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../../../Frameworks",
+        ])]),
+    .executableTarget(name: "quicklook-check", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "QuickLookViews"], path: "Sources/QuickLookCheck",
+                      swiftSettings: engineSwift),
+    .testTarget(name: "QuickLookTests", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "QuickLookViews", "DuckDBEngine", "Workbench", "LauncherCore"],
+                path: "Tests/QuickLookTests", exclude: ["Fixtures"], swiftSettings: testSettings + engineSwift),
     // The app itself, imported by its tests: the built-in help held against the real menus,
     // settings and constants (Tests/AppTests/HelpTests.swift).
     .testTarget(name: "AppTests", dependencies: ["DuckDB", "Workbench", "LauncherCore", "AssistantLlama", "Assistant", "DuckDBEngine"], path: "Tests/AppTests",

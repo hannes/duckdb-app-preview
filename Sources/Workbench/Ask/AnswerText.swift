@@ -53,7 +53,9 @@ public enum AnswerText {
     /// The answer as prose and results, in order. While the answer is still arriving
     /// (`streaming`), a marker that has begun and not ended is held back, so that half a
     /// marker is never on screen.
-    public static func pieces(of raw: String, streaming: Bool = false) -> [Piece] {
+    /// `isWhole`: false for an answer that stopped before its end (cancelled, failed); a marker it stopped in is
+    /// not shown then either.
+    public static func pieces(of raw: String, streaming: Bool = false, isWhole: Bool = true) -> [Piece] {
         var pieces: [Piece] = []
         var prose = ""
         // (A table that is still arriving is held back until it has a row; then it grows by whole rows.)
@@ -67,7 +69,7 @@ public enum AnswerText {
             prose += rest[..<open.lowerBound]
             guard let close = rest.range(of: "}}", range: open.upperBound..<rest.endIndex) else {
                 // Not ended: shown as it is once the answer is complete, held back until then.
-                rest = streaming ? "" : rest[open.lowerBound...]
+                rest = streaming || !isWhole ? "" : rest[open.lowerBound...]
                 prose += rest
                 rest = ""
                 break
@@ -185,18 +187,23 @@ public enum AnswerText {
             let raw = lines[index]
             let line = raw.drop { $0 == " " || $0 == "\t" }
             index += 1
-            if line.hasPrefix("```") {
+            if let code = TypedTables.oneLineCode(line) {
+                // Begun and ended on one line: the code is on it, and what follows is prose again.
+                endParagraph(); endList()
+                blocks.append(.code(language: code.language, text: code.text))
+            } else if line.hasPrefix("```") {
                 endParagraph(); endList()
                 let language = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
                 var code: [Substring] = []
-                while index < lines.count, !lines[index].drop(while: { $0 == " " }).hasPrefix("```") { code.append(lines[index]); index += 1 }
+                while index < lines.count, !TypedTables.isFence(lines[index]) { code.append(lines[index]); index += 1 }
                 index += 1          // the closing fence (or the end, while it is still arriving)
                 blocks.append(.code(language: language.isEmpty ? nil : language, text: code.joined(separator: "\n")))
             } else if line.isEmpty {
                 endParagraph(); endList()
-            } else if line.hasPrefix("#") {
+            } else if line.hasPrefix("#"), case let level = line.prefix(while: { $0 == "#" }).count, level <= 6,
+                      line.count == level || line.dropFirst(level).first == " " {
+                // (Number signs and a space: "#1 customer" is a sentence.)
                 endParagraph(); endList()
-                let level = line.prefix { $0 == "#" }.count
                 blocks.append(.heading(level: min(level, 3), inlines(line.dropFirst(level).trimmingCharacters(in: .whitespaces), citations: citations)))
             } else if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ") {
                 endParagraph()

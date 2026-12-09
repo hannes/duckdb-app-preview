@@ -147,6 +147,22 @@ import Testing
         await instance.close()
     }
 
+    /// A table function with an alias that names its columns, however it is written, is the table function it is.
+    @Test func anAliasWithAColumnListIsNoCall() async throws {
+        let scratch = try Scratch()
+        let (instance, session) = try await prepared(scratch)
+        for sql in ["SELECT sum(i) FROM range(5) t(i)", "SELECT sum(i) FROM range(5) AS t(i)", "SELECT sum(i) FROM range(5)t(i)", "select sum(i) from range(5) T (i)",
+                    "SELECT sum(i) FROM range(5) \"t\"(i)", "SELECT sum(t.i + u.j) FROM range(5) t(i) JOIN range(5) u(j) ON i = j", "SELECT sum(i) FROM (SELECT * FROM range(5)) t(i)",
+                    "SELECT sum(i) FROM generate_series(1, 4) AS t(i), range(2) u(j)", "SELECT sum(i) FROM range(5) t(i) WHERE i IN (SELECT j FROM range(3) u(j))",
+                    "WITH c(i) AS (SELECT * FROM range(5) t(i)) SELECT sum(i) FROM c", "SELECT sum(i) FROM unnest([1, 2, 3]) t(i)", "SELECT sum(i) FROM range(5) t(i), LATERAL (SELECT i + 1) u(k)",
+                    "FROM range(5) t(i) SELECT sum(i)", "SELECT sum(i) FROM t x(i)", "SELECT sum(i) FROM (VALUES (1), (2)) w(i)"] {
+            let outcome = await session.run(sql, options: .readOnly, onProgress: nil)
+            #expect(outcome.error == nil, "\(sql): \(outcome.error?.description ?? "")")
+            guard case .result = await session.preview(sql, policy: .patient) else { Issue.record("no preview of \(sql)"); continue }
+        }
+        await instance.close()
+    }
+
     @Test func aResultOfAReadOnlyRunIsKeptLikeAnyOther() async throws {
         let scratch = try Scratch()
         var options = scratch.options()
