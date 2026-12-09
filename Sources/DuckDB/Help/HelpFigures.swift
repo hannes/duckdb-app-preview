@@ -119,6 +119,16 @@ enum HelpFigures {
             "update.where": (info["SUFeedURL"] as? String).flatMap { URL(string: $0)?.host }.map { "The app's update feed, on \($0)" }
                 ?? "The app's update feed (this copy was built without one and does not look)",
         ]
+        // The larger models, each with the memory from which a Mac is offered it instead:
+        // "Qwen3.5 27B from 32 GB (a download of 16.7 GB, about 21.0 GB of memory)".
+        var larger: [String] = []
+        var offeredBefore = model?.id
+        for tier in MemoryTier.allCases where tier > ModelChoice.minimumTier {
+            guard let offered = ModelChoice.recommended(among: entries, physicalMemory: UInt64(tier.rawValue) << 30), offered.id != offeredBefore else { continue }
+            offeredBefore = offered.id
+            larger.append("\(offered.name) from \(tier.title) (a download of \(ByteText.size(offered.downloadBytes)), about \(ByteText.size(offered.memoryBytes)) of memory)")
+        }
+        if !larger.isEmpty { values["model.larger"] = larger.count > 2 ? larger.dropLast().joined(separator: ", ") + " and " + larger[larger.count - 1] : larger.joined(separator: " and ") }
         if let small {
             values["model.small.name"] = small.name
             values["model.small.download"] = ByteText.size(small.downloadBytes)

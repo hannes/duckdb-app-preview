@@ -10,8 +10,11 @@
 // (a write that waits for "Run This"), running (a run in flight), failure (out of memory),
 // docs (an answer from the documentation alone, with its sources), tabs (one conversation:
 // no strip; then three as tabs, one at work, one waiting for it, one with an unseen answer).
+// Only by name (`--only tiers`): the real catalogue as Macs with 16, 32, 48 and 64 GB are
+// shown it, on the start page of Ask and in the list of models.
 import AppKit
 import Assistant
+import AssistantLlama
 import DuckDBEngine
 import LauncherCore
 import Workbench
@@ -128,6 +131,45 @@ enum AskShots {
         await Shots.pause(0.25)
     }
 
+    /// "Columns" under a result: its Column Explorer opens, the statistics of the result are computed, and every card
+    /// carries its numbers (how many values are different, the smallest and the largest, a histogram for numbers); closed,
+    /// it computes nothing any more. With a name, a picture of the open explorer.
+    static func columns(of view: AskDataView, _ what: String, picture: String? = nil, in options: Shots.Options) async throws {
+        view.showStatisticsForShots()
+        await Shots.pause(0.3)
+        guard let explorer = view.explorerForShots else { throw Shots.Failure(description: "Columns under \(what) opened no Column Explorer") }
+        let model = explorer.model
+        func state() -> String { "\(model.phase), \(model.cards.filter { $0.summary != nil }.count) of \(model.cards.count) cards with numbers" }
+        do {
+            try await Shots.wait("the statistics") { model.phase == .complete }
+        } catch {
+            throw Shots.Failure(description: "Columns under \(what): the statistics did not arrive (\(state()))")
+        }
+        guard !model.cards.isEmpty, !model.basis.isEmpty else { throw Shots.Failure(description: "Columns under \(what): \(model.cards.count) cards, computed from \"\(model.basis)\"") }
+        for card in model.cards {
+            guard let summary = card.summary, summary.rowCount > 0, summary.approximateDistinctCount > 0 || summary.nullCount == summary.rowCount else {
+                throw Shots.Failure(description: "Columns under \(what): the card of \(card.column.name) has no counts (\(state()))")
+            }
+            let ordered = card.column.typeClass == .number || card.column.typeClass == .temporal || card.column.typeClass == .text
+            if ordered, summary.nullCount < summary.rowCount, card.rangeText == nil {
+                throw Shots.Failure(description: "Columns under \(what): the card of \(card.column.name) has no smallest and largest value")
+            }
+            if card.column.typeClass == .number, summary.nullCount < summary.rowCount, summary.mean == nil || card.histogram == nil {
+                throw Shots.Failure(description: "Columns under \(what): the card of the number \(card.column.name) has no mean or no histogram")
+            }
+        }
+        // What the cards on screen say: the numbers, not the grey line of a card that waits.
+        func told(_ said: [String]) -> Bool { !said.isEmpty && said.allSatisfy { $0.contains("distinct values") } }
+        try? await Shots.wait("the cards on screen", timeout: 5) { told(explorer.cardTextsForShots) }
+        let said = explorer.cardTextsForShots
+        guard told(said) else { throw Shots.Failure(description: "Columns under \(what): the cards on screen say \(said)") }
+        print("columns shots: \(what): \(model.basis): " + said.joined(separator: " | "))
+        if let picture { try Shots.capture(of: explorer, picture, in: options) }
+        view.closeStatisticsForShots()
+        try? await Shots.wait("the popover to close", timeout: 3) { view.explorerForShots == nil }
+        guard view.explorerForShots == nil, !model.isActive else { throw Shots.Failure(description: "Columns under \(what): closed, the Column Explorer is still \(view.explorerForShots == nil ? "gone" : "there") and \(model.isActive ? "at work" : "at rest")") }
+    }
+
     // MARK: the session check (SessionCheck.swift): a conversation that has to come back
 
     /// The stand-in of the session check: two models ready, an answer about the check's own table.
@@ -237,6 +279,31 @@ enum AskShots {
             let environment = try Shots.environment(options, appSettings: appSettings)
             func ready() -> MockAssistant { MockAssistant.demo() }
 
+            // Only when asked for by name: what a Mac of each memory size is offered of the real catalogue (no model is
+            // downloaded: the library is the stand-in, with the catalogue's entries and a memory size of its own).
+            if options.only.contains("tiers") {
+                let catalogue = LlamaCatalogue.models.map(\.entry)
+                for gigabytes: UInt64 in [16, 32, 48, 64] {
+                    let memory = gigabytes << 30
+                    let library = MockModelLibrary(physicalMemory: memory, entries: ModelChoice.listed(catalogue, physicalMemory: memory))
+                    let controller = try await window(environment, assistant: MockAssistant.demo(library: library), surface: nil)
+                    let offered = controller.surfaces.services.setup?.offer?.id
+                    guard let offered, offered == ModelChoice.recommended(among: catalogue, physicalMemory: memory)?.id else {
+                        throw Shots.Failure(description: "a Mac with \(gigabytes) GB is offered \(offered ?? "nothing")")
+                    }
+                    controller.surfaces.show(.ask)
+                    await Shots.pause(0.2)
+                    try Shots.capture(controller.window, "tiers-\(gigabytes)gb-start" + suffix, in: options)
+                    controller.showModels()
+                    await Shots.pause(0.6)
+                    guard let sheet = controller.window.attachedSheet else { throw Shots.Failure(description: "the list of models did not open") }
+                    try Shots.capture(sheet, "tiers-\(gigabytes)gb-models" + suffix, in: options)
+                    print("tiers: \(gigabytes) GB is offered \(offered) and listed \(await library.entries().map(\.id).joined(separator: ", "))")
+                    await close(controller)
+                }
+                if options.only.count == 1 { continue }
+            }
+
             // Only when asked for by name: the start page (AskStartPage.swift) at two window sizes, and that nothing of it is cut off.
             if options.only.contains("start") {
                 let controller = try await window(environment, assistant: ready(), tables: false)
@@ -251,6 +318,9 @@ enum AskShots {
             if options.only.contains("views") {
                 let controller = try await window(environment, assistant: ready(), tables: false)
                 let conversation = controller.model.ask
+                // Nothing in the catalog yet: no sidebar. What has the keyboard now has it afterwards.
+                guard controller.chromeState.sidebarCollapsed, !controller.model.fileViewsReveal.isDone else { throw Shots.Failure(description: "a window with nothing in it shows its sidebar: \(controller.sidebarRule)") }
+                let focus = controller.window.firstResponder
                 let name: String
                 if let sample = AskSample.penguins(resources: Bundle.main.resourceURL) {
                     guard conversation.trySample(sample) != nil else { throw Shots.Failure(description: "the sample could not be tried") }
@@ -270,8 +340,34 @@ enum AskShots {
                 guard let files = controller.model.catalog.databases.first(where: AskFileViews.holdsViews), files.schemas.flatMap(\.tables).contains(where: { $0.name == name }) else {
                     throw Shots.Failure(description: "the files' views are not in the window's catalog: \(controller.model.catalog.databases.map(\.name))")
                 }
-                await Shots.pause(0.4)
+                // The sidebar came by itself, with the database of the views open and its views listed: nothing was clicked,
+                // nothing is selected, and the keyboard is where it was.
+                try await Shots.wait("the sidebar to come") { !controller.chromeState.sidebarCollapsed }
+                await Shots.pause(0.6)
+                let sidebar = controller.sidebar
+                guard !controller.sidebarRule.userDecided, controller.model.fileViewsReveal.isDone, sidebar.isOpenForShots(path: [files.name]), sidebar.rowsForShots.contains("1 \(name)") else {
+                    throw Shots.Failure(description: "the first view did not open \(files.name) in the sidebar: \(sidebar.rowsForShots), \(controller.sidebarRule)")
+                }
+                guard !sidebar.hasSelectionForShots, controller.window.firstResponder === focus, controller.surfaces.surface == .ask else {
+                    throw Shots.Failure(description: "opening \(files.name) in the sidebar took the selection or the keyboard")
+                }
+                controller.settleSidebarForShots()
+                await Shots.pause(0.3)
                 try Shots.capture(controller.window, "views-ask" + suffix, in: options)
+                print("shots: views: the sidebar while asking: " + sidebar.rowsForShots.joined(separator: ", "))
+                // Folded shut by the person: it stays shut when another file is given and its view is made, and is kept so.
+                sidebar.collapseForShots(path: [files.name])
+                let later = options.home.appendingPathComponent("later.csv")
+                try "id,seen\n1,12\n2,9\n".write(to: later, atomically: true, encoding: .utf8)
+                guard conversation.investigate([later]) != nil else { throw Shots.Failure(description: "the second file could not be dropped") }
+                await conversation.waitUntilIdle()
+                await conversation.waitForFileViews()
+                await controller.model.waitForCatalog()
+                await Shots.pause(0.4)
+                guard controller.model.catalog.databases.first(where: AskFileViews.holdsViews)?.schemas.flatMap(\.tables).contains(where: { $0.name == "later" }) == true else { throw Shots.Failure(description: "the second file has no view") }
+                guard !sidebar.isOpenForShots(path: [files.name]), !sidebar.rowsForShots.contains("1 later"), sidebar.stateToKeep?.expanded.contains([files.name]) == false else {
+                    throw Shots.Failure(description: "\(files.name) was folded shut and a later view opened it again: \(sidebar.rowsForShots)")
+                }
                 controller.surfaces.show(.sql)
                 await Shots.pause(0.3)
                 controller.sidebar.expand(path: [files.name, "main", name])
@@ -347,6 +443,53 @@ enum AskShots {
                 if options.only.count == 1 { continue }
             }
 
+            // Only when asked for by name: "Columns" under the results of answers, on DuckDB itself. An answer that shows the
+            // result of an earlier step as well as its last one, then a second answer: the Column Explorer of each of them,
+            // the earlier turn's included, gets its numbers; one that is closed, or whose answer goes, computes nothing more.
+            if options.only.contains("columns") {
+                let customers = "SELECT customer_id, customer_name, country, signup_date, is_active FROM customers"
+                let revenue = "FROM orders JOIN customers USING (customer_id)\nSELECT country, count(*) AS orders, sum(order_total) AS revenue\nGROUP BY ALL\nORDER BY revenue DESC"
+                let assistant = ready()
+                assistant.setFallback(MockScript([.call(ToolName.runQuery, ["sql": customers]), .call(ToolName.runQuery, ["sql": revenue]),
+                                                  .say("The customers, to begin with:\n\n{{result:$1}}\n\nAnd what each country brings in:\n\n{{result:$2}}")]))
+                let controller = try await window(environment, assistant: assistant)
+                let conversation = controller.model.ask
+                conversation.usesToolSession = true
+                let first = try await ask(controller, "Who are our customers, and where does the money come from?")
+                guard first.state == .finished, first.dataBlocks.count == 2 else { throw Shots.Failure(description: "the answer with the result of an earlier step is \(first)") }
+                func view(_ turn: AskTurn, _ index: Int) throws -> AskDataView {
+                    guard let view = controller.surfaces.ask?.turnView(turn.id)?.dataView(turn.dataBlocks[index].id) else { throw Shots.Failure(description: "no view of result \(index) of \(turn.question)") }
+                    return view
+                }
+                try await columns(of: view(first, 0), "the result of an earlier step", picture: "columns-step" + suffix, in: options)
+                try await columns(of: view(first, 1), "the last result of an answer", picture: "columns-last" + suffix, in: options)
+                // A second answer; then the first one's results again: an earlier turn's.
+                assistant.setFallback(MockScript([.call(ToolName.runQuery, ["sql": "SELECT order_id, order_total, ordered_at FROM orders ORDER BY order_total DESC LIMIT 200"]), .say("The largest orders:\n\n{{result:$last}}")]))
+                let second = try await ask(controller, "Which orders were the largest?")
+                guard second.state == .finished, second.dataBlocks.count == 1 else { throw Shots.Failure(description: "the second answer is \(second)") }
+                try await columns(of: view(second, 0), "the result of a second answer", in: options)
+                try await columns(of: view(first, 0), "the result of an earlier turn's step", in: options)
+                try await columns(of: view(first, 1), "the result of an earlier turn", in: options)
+                // Closed while it computes: nothing goes on for it; opened again, the numbers come.
+                let again = try view(second, 0)
+                again.showStatisticsForShots()
+                guard let early = again.explorerForShots else { throw Shots.Failure(description: "Columns opened no Column Explorer the second time") }
+                again.closeStatisticsForShots()
+                try? await Shots.wait("the popover to close", timeout: 3) { again.explorerForShots == nil }
+                guard again.explorerForShots == nil, !early.model.isActive, early.model.phase != .loading(stage: 1) else { throw Shots.Failure(description: "closed at once, the Column Explorer is \(early.model.phase)") }
+                try await columns(of: again, "a result whose explorer was closed at once", in: options)
+                // The answer goes while its explorer is open (the question is asked again): the explorer goes with it.
+                again.showStatisticsForShots()
+                guard let last = again.explorerForShots else { throw Shots.Failure(description: "Columns opened no Column Explorer the third time") }
+                assistant.setFallback(MockScript([.say("Nothing to show.")]))
+                _ = conversation.reask(second.id, "Never mind")
+                await conversation.waitUntilIdle()
+                await Shots.pause(0.5)
+                guard again.explorerForShots == nil, !last.model.isActive, last.view.window?.isVisible != true else { throw Shots.Failure(description: "the answer went and its Column Explorer stayed (\(last.model.phase))") }
+                await close(controller)
+                if options.only.count == 1 { continue }
+            }
+
             // Only when asked for by name: where the charts meet the tables the model types. A chart that was asked for whose rows
             // the model typed as well (the chart, once, where the result is cited); a result that stands where its rows were
             // typed, with its "Chart" switch on; a table of the model's own. Under a result both "Chart" and "Columns" are there.
@@ -365,11 +508,8 @@ enum AskShots {
                 }
                 func buttons(_ view: AskDataView, _ what: String) async throws {
                     guard view.buttonsForShots == ["Chart", "Columns"] else { throw Shots.Failure(description: "under \(what) the buttons are \(view.buttonsForShots)") }
-                    // "Columns": the Column Explorer of the result, with its columns.
-                    view.showStatistics(nil)
-                    await Shots.pause(0.3)
-                    guard view.explorerForShots != nil else { throw Shots.Failure(description: "Columns under \(what) opened no Column Explorer") }
-                    view.explorerForShots?.dismiss(nil)
+                    // "Columns": the Column Explorer of the result, with the numbers of its columns.
+                    try await columns(of: view, what, in: options)
                 }
 
                 // 1. Plotted, cited and typed.

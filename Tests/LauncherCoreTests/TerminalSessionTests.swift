@@ -1056,6 +1056,22 @@ struct TheRealDuckDBOnThePseudoTerminal {
         #expect(session.waitForEnd() == .exited(0))
     }
 
+    /// The bytes the window sends for Home and End are the ones DuckDB's line editor takes for them.
+    @Test func homeAndEndMoveToTheEndsOfTheLine() throws {
+        let home = try Folder()
+        let session = try BundledCLI.start(home: home)
+        let mark = session.mark
+        func key(_ text: String) -> String { String(decoding: TerminalKeys.bytes(characters: text, charactersIgnoringModifiers: text, option: false, control: false, command: false, shift: false, applicationCursor: false, alternateScreen: false) ?? [], as: UTF8.self) }
+        session.type("4000 + 44 as")
+        usleep(200_000)
+        session.type(key("\u{f729}") + "select ")
+        usleep(200_000)
+        session.type(key("\u{f72b}") + " moved;\r")
+        #expect(session.expect("4044", since: mark) && session.expect("moved", since: mark), "\(session.output(since: mark).debugDescription)")
+        session.type(".quit\r")
+        #expect(session.waitForEnd() == .exited(0))
+    }
+
     @Test func aHangUpEndsIt() throws {
         let home = try Folder()
         let session = try BundledCLI.start(home: home)

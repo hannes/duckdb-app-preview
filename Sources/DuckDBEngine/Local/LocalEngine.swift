@@ -80,6 +80,11 @@ public final class LocalEngine: Engine, @unchecked Sendable {
     private var instances: [String: WeakInstance] = [:]
     private struct WeakInstance { weak var instance: LocalInstance? }
 
+    /// To be made on the thread that may call exit(), which for an app is the main thread: the first database
+    /// that DuckDB makes in a process (the syntax object's, here) starts the cryptography library it carries,
+    /// and that registers its clean-up for exit() before it has finished starting. No handler of the engine's
+    /// can be registered in between, so an exit from another thread in those milliseconds takes the library
+    /// apart under this one. A thread that is in here cannot be leaving.
     public init(configuration: Configuration = .standard) throws {
         self.configuration = configuration
         localSyntax = try ExitGuard.shared.during { try LocalSyntax() }
@@ -152,8 +157,25 @@ public final class LocalEngine: Engine, @unchecked Sendable {
 
     public func openInstance(at file: URL) -> Instance? {
         lock.lock(); defer { lock.unlock() }
-        let key = LocalEngine.key(file)
-        return instances[key]?.instance ?? attached[key]?.instance
+        return holders(of: LocalEngine.key(file)).first
+    }
+
+    /// Which file a path is on its volume, whatever it is called: a file has one of these and may have several
+    /// names (hard links). `nil` for a file that is not there.
+    static func identity(of path: String) -> String? {
+        var status = stat()
+        guard stat(path, &status) == 0 else { return nil }
+        return "\(status.st_dev):\(status.st_ino)"
+    }
+
+    /// The instances that have the file, as their own database or attached: under this path, or under another
+    /// name of the same file. (With the lock held.)
+    private func holders(of path: String) -> [LocalInstance] {
+        var found = [instances[path]?.instance, attached[path]?.instance].compactMap { $0 }
+        guard found.isEmpty, let identity = LocalEngine.identity(of: path) else { return found }
+        for (other, holder) in instances where other != path { if let instance = holder.instance, LocalEngine.identity(of: other) == identity { found.append(instance) } }
+        for (other, holder) in attached where other != path { if let instance = holder.instance, LocalEngine.identity(of: other) == identity { found.append(instance) } }
+        return found
     }
 
     /// The files that instances have attached (ATTACH), by resolved path: a file is in one
@@ -163,10 +185,7 @@ public final class LocalEngine: Engine, @unchecked Sendable {
     /// The instance other than `asker` that has the file, as its own database or attached.
     func holder(of path: String, otherThan asker: LocalInstance?) -> LocalInstance? {
         lock.withLock {
-            for candidate in [instances[path]?.instance, attached[path]?.instance] {
-                if let candidate, candidate !== asker { return candidate }
-            }
-            return nil
+            holders(of: path).first { $0 !== asker }
         }
     }
     func setAttached(_ paths: Set<String>, of instance: LocalInstance) {
@@ -183,7 +202,9 @@ public final class LocalEngine: Engine, @unchecked Sendable {
             key = path
             // The place is taken before the file is opened, so that two opens at once cannot both win.
             let taken: Bool = lock.withLock {
-                if instances[path]?.instance != nil || attached[path]?.instance != nil || reserved.contains(path) { return true }
+                if !holders(of: path).isEmpty || reserved.contains(path) { return true }
+                // (One that is being opened this moment under another name of the file.)
+                if let identity = LocalEngine.identity(of: path), reserved.contains(where: { LocalEngine.identity(of: $0) == identity }) { return true }
                 reserved.insert(path)
                 return false
             }
@@ -274,6 +295,37 @@ final class LocalInstance: Instance, @unchecked Sendable {
     private var keptTables: [String: WeakTable] = [:]
     private struct WeakTable { weak var table: StoreTable? }
     let lock = NSLock()
+    // Insertion order, on for as long as a query runs (LocalSession.run): a setting of the whole instance, so
+    // counted here. The first query that finds it off switches it on, the last one to end switches it off again;
+    // each for itself, one that ended put it back under another that was still being read.
+    private let orderLock = NSLock()
+    private var orderHolds = 0
+    private var orderHoldsBegun = 0
+
+    /// True when the person has insertion order off and it is now on for this query: to be released.
+    func holdInsertionOrder(on connection: NativeConnection) -> Bool {
+        orderLock.withLock {
+            if orderHolds == 0 {
+                guard (try? connection.execute("SELECT current_setting('preserve_insertion_order')::VARCHAR"))?.cells.first == "false",
+                      (try? connection.execute("SET preserve_insertion_order = true")) != nil else { return false }
+                orderHoldsBegun += 1
+            }
+            orderHolds += 1
+            return true
+        }
+    }
+
+    func releaseInsertionOrder(on connection: NativeConnection) {
+        orderLock.withLock {
+            orderHolds -= 1
+            if orderHolds == 0 { _ = try? connection.execute("SET preserve_insertion_order = false") }
+        }
+    }
+
+    /// Whether it is on for a query right now, and how often that began: what is read of the setting between
+    /// two looks that differ, or while it is held, is the engine's value for the moment and not the person's.
+    var insertionOrderHold: (isHeld: Bool, begun: Int) { orderLock.withLock { (orderHolds > 0, orderHoldsBegun) } }
+
     // Putting a state back (LocalSessionState.swift).
     var restoresRunning = 0
     var restoreListeners: [UUID: AsyncStream<RestoreEvent>.Continuation] = [:]
@@ -313,7 +365,17 @@ final class LocalInstance: Instance, @unchecked Sendable {
             do { _ = try worker.connection.execute("SET errors_as_json = true") } catch let error as NativeError {
                 throw EngineError.failed(SQLErrorParser.parse(error.text, sql: "").description)
             }
-            lock.withLock { extraWorkers.append(worker) }
+            // (Not for an instance that is closed or closing: `close` closes the connections it knows, and one made
+            // behind its back kept the database, and its file, open after the close had returned.)
+            let late: Bool = lock.withLock {
+                if closed { return true }
+                extraWorkers.append(worker)
+                return false
+            }
+            if late {
+                worker.connection.close()
+                throw EngineError.closed
+            }
             return worker
         }
     }
@@ -388,7 +450,8 @@ final class LocalInstance: Instance, @unchecked Sendable {
         sorter = Worker(try storeDatabase.connect(), label: "sorter")
         extensionWatcher = ExtensionWatcher(meta: meta)
 
-        try FileManager.default.createDirectory(at: configuration.resultStoreDirectory, withIntermediateDirectories: true)
+        // (A folder that cannot be made is found out below, where the store is attached.)
+        try? FileManager.default.createDirectory(at: configuration.resultStoreDirectory, withIntermediateDirectories: true)
         storeFile = ResultStoreFiles.ephemeralFile(in: configuration.resultStoreDirectory)
         do {
             for connection in [meta.connection, storeMeta.connection, reader.connection, analysis.connection, janitor.connection, sorter.connection] { _ = try connection.execute("SET errors_as_json = true") }
@@ -466,7 +529,18 @@ final class LocalInstance: Instance, @unchecked Sendable {
                 }
             }
         }
-        try attach(storeFile)
+        do {
+            try attach(storeFile)
+        } catch let error as NativeError {
+            // No place on disk for results: they are held in memory, as the rows of a database in memory are.
+            // (Only where the folder is the trouble: any other failure is the open's.)
+            let directory = configuration.resultStoreDirectory.path
+            var isDirectory: ObjCBool = false
+            let usable = FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory) && isDirectory.boolValue && FileManager.default.isWritableFile(atPath: directory)
+            guard !usable else { throw error }
+            _ = try storeMeta.connection.execute("ATTACH ':memory:' AS \(LocalInstance.storeName)")
+            resultStoreState = .inMemory(reason: SQLErrorParser.parse(error.text, sql: "").description)
+        }
     }
 
     func remoteCacheStatistics() async -> RemoteCacheStatistics {

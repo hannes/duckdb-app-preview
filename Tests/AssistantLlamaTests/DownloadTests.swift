@@ -53,13 +53,13 @@ private final class Scene: @unchecked Sendable {
     }
 
     /// The library of a launch: the scratch folder, the test's server, no waiting between tries.
-    func library(free: Int64? = nil, retries: Int = 0) -> LlamaModelLibrary {
+    func library(free: Int64? = nil, retries: Int = 0, retryDelay: Double = 0) -> LlamaModelLibrary {
         var settings = LlamaDownloadSettings()
         let port = server.port
         settings.address = { URL(string: "http://127.0.0.1:\(port)/\($0.repository)/resolve/\($0.commit)/\($0.file)")! }
         settings.freeSpace = { _ in free }
         settings.retries = retries
-        settings.retryDelay = 0
+        settings.retryDelay = retryDelay
         settings.progressInterval = 0
         settings.userAgent = "DuckDB.app/1.2.3"
         return LlamaModelLibrary(directory: folder, catalogue: [model], downloadSettings: settings)
@@ -110,7 +110,8 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
     #expect(arrived)
 }
 
-// One at a time: `everyDownloadStopsAtOnceWhenTheAppQuits` stops all downloads of the process.
+// One at a time. (What a test counts and stops are the downloads into its own folder: other tests of this
+// process download beside it.)
 @Suite(.serialized) struct DownloadingAModel {
     @Test func aDownloadIsCheckedAndBecomesReady() async throws {
         let scene = try await Scene()
@@ -139,7 +140,7 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         // Asking again for what is ready asks nobody.
         await library.download(Scene.id)
         await library.waitForDownload(Scene.id)
-        #expect(scene.server.requests.count == 2 && LlamaDownloads.count == 0)
+        #expect(scene.server.requests.count == 2 && LlamaDownloads.count(in: scene.folder) == 0)
     }
 
     @Test func theRealCatalogueIsFetchedFromItsPinnedAddressAndSaysTheAppsName() {
@@ -163,7 +164,7 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         await library.pause(Scene.id)
         #expect(await statesToTheEnd(changes) == [.downloading(received: 200_000, total: total, isPaused: true)])
         #expect(await library.state(of: Scene.id) == .downloading(received: 200_000, total: total, isPaused: true))
-        #expect(scene.partialBytes == 200_000 && !scene.hasFile && LlamaDownloads.count == 0)
+        #expect(scene.partialBytes == 200_000 && !scene.hasFile && LlamaDownloads.count(in: scene.folder) == 0)
         // Resume: from the byte after the last one on disk, through the redirect too.
         let states = await download(library)
         #expect(states.first == .downloading(received: 200_000, total: total, isPaused: false) && states.last == .ready)
@@ -207,6 +208,24 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         #expect(text.contains("503") && scene.server.requests.count == 3 && scene.partialBytes == 100_000)
     }
 
+    /// The connection broke and the next try is some seconds away: a pause does not wait for it, and the download
+    /// can be taken up again at once.
+    @Test func aPauseBetweenTwoTriesDoesNotWaitForTheNextOne() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        scene.server.set { $0.status = 503 }
+        let library = scene.library(retries: 3, retryDelay: 20)
+        await library.download(Scene.id)
+        for _ in 0..<400 where scene.server.requests.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let started = Date()
+        await library.pause(Scene.id)
+        #expect(Date().timeIntervalSince(started) < 5, "the pause waited for the next try")
+        #expect(LlamaDownloads.count(in: scene.folder) == 0)
+        scene.server.set { $0.status = nil }
+        #expect(await download(library).last == .ready)
+    }
+
     @Test func aServerWithoutRangesStartsOver() async throws {
         let scene = try await Scene()
         defer { scene.close() }
@@ -218,6 +237,30 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         // Asked for the rest, given the whole: the file is the file, not the file after its own first part.
         #expect(scene.ranges == [nil, "bytes=200000-"])
         #expect(states.last == .ready)
+        #expect(try Data(contentsOf: scene.file) == scene.body && !scene.hasPartial)
+    }
+
+    /// The rest was asked for and something else came whole: a page that says why not, from whatever stands
+    /// between here and the server. What was downloaded is not given up for it.
+    @Test func anAnswerThatIsNotTheFileLeavesWhatWasDownloaded() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        try FileManager.default.createDirectory(at: scene.folder, withIntermediateDirectories: true)
+        try scene.body.prefix(100_000).write(to: scene.partial)
+        scene.server.set { $0.honoursRanges = false; $0.body = Data(repeating: 0x3C, count: 5_000) }
+        let library = scene.library()
+        let states = await download(library)
+        guard case .failed(.network, received: 100_000) = states.last else { Issue.record("\(String(describing: states.last))"); return }
+        #expect(scene.partialBytes == 100_000)
+        #expect(try Data(contentsOf: scene.partial) == scene.body.prefix(100_000))
+        // And the same for a part of a file of another length.
+        scene.server.set { $0.honoursRanges = true; $0.body = Data(repeating: 0x3C, count: 300_000) }
+        let again = await download(library)
+        guard case .failed(.network, received: 100_000) = again.last else { Issue.record("\(String(describing: again.last))"); return }
+        #expect(scene.partialBytes == 100_000)
+        // The server is itself again: the rest.
+        scene.server.set { $0.body = scene.body }
+        #expect(await download(library).last == .ready)
         #expect(try Data(contentsOf: scene.file) == scene.body && !scene.hasPartial)
     }
 
@@ -283,6 +326,50 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         #expect(await download(scene.library(free: 400_000 + margin)).last == .ready)
     }
 
+    /// The larger models are files of 17 and 22 GB. Nothing is fetched here: the room that is asked for and what is
+    /// said of a download that waits are counted for the largest file of the catalogue (the part that is "there" is a
+    /// file with a hole: 15 GB long, and no room taken on the disk).
+    @Test func aFileOfOverTwentyGigabytesIsCountedLikeASmallOne() async throws {
+        let model = try #require(LlamaCatalogue.models.max { $0.entry.downloadBytes < $1.entry.downloadBytes })
+        let total = model.entry.downloadBytes
+        #expect(total > 20_000_000_000)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("assistant-llama-large-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let margin = LlamaDownloadSettings().margin
+        func library(free: Int64) -> LlamaModelLibrary {
+            var settings = LlamaDownloadSettings()
+            // (Nobody listens there: a request would fail, and none is made.)
+            settings.address = { _ in URL(string: "http://127.0.0.1:9/never")! }
+            settings.freeSpace = { _ in free }
+            settings.retries = 0
+            settings.progressInterval = 0
+            return LlamaModelLibrary(directory: folder, physicalMemory: 64 << 30, catalogue: [model], downloadSettings: settings)
+        }
+        func download(_ library: LlamaModelLibrary) async -> [ModelState] {
+            let changes = library.changes()
+            await library.download(model.entry.id)
+            return await statesToTheEnd(changes)
+        }
+        // A disk with 10 GB free: refused before anything is asked, with the sizes in words.
+        var states = await download(library(free: 10_000_000_000))
+        #expect(states == [.failed(.noRoom(needed: total + margin, available: 10_000_000_000), received: 0)])
+        #expect(ModelFailure.noRoom(needed: total + margin, available: 10_000_000_000).message == "There is not enough room on the disk: the download needs 23.0 GB free, and 10.0 GB are.")
+        #expect(!FileManager.default.fileExists(atPath: LlamaModelDownload.partialFile(of: model, in: folder).path))
+        // 15 GB of it are there from before: a download that waits, and only the rest needs room.
+        let partial = LlamaModelDownload.partialFile(of: model, in: folder)
+        #expect(FileManager.default.createFile(atPath: partial.path, contents: nil))
+        #expect(truncate(partial.path, 15_000_000_000) == 0)
+        let waiting = library(free: total - 15_000_000_000 + margin - 1)
+        #expect(await waiting.state(of: model.entry.id) == .downloading(received: 15_000_000_000, total: total, isPaused: true))
+        #expect(ModelState.downloading(received: 15_000_000_000, total: total, isPaused: true).fraction.map { ($0 * 100).rounded() } == 68)
+        states = await download(waiting)
+        #expect(states.last == .failed(.noRoom(needed: total - 15_000_000_000 + margin, available: total - 15_000_000_000 + margin - 1), received: 15_000_000_000))
+        #expect(LlamaModelDownload.size(of: partial) == 15_000_000_000)
+        try await waiting.delete(model.entry.id)
+        #expect(!FileManager.default.fileExists(atPath: partial.path))
+    }
+
     @Test func removeTakesAFileThatArrivedSinceTheFolderWasLookedAt() async throws {
         let scene = try await Scene()
         defer { scene.close() }
@@ -306,7 +393,7 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         let changes = library.changes()
         try await library.delete(Scene.id)
         #expect(await statesToTheEnd(changes) == [.notDownloaded])
-        #expect(!scene.hasPartial && !scene.hasFile && LlamaDownloads.count == 0)
+        #expect(!scene.hasPartial && !scene.hasFile && LlamaDownloads.count(in: scene.folder) == 0)
         #expect(await library.state(of: Scene.id) == .notDownloaded)
         // Paused: the same.
         await downloadUpTo(100_000, scene, library)
@@ -329,7 +416,7 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         do {
             let earlier = scene.library()
             await downloadUpTo(300_000, scene, earlier)
-            LlamaDownloads.cancelAllForExit()
+            LlamaDownloads.cancelAll(in: scene.folder)
             await earlier.waitForDownload(Scene.id)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: scene.folder.path) == ["Small-1B-Q4_K_M.gguf.partial"] && scene.partialBytes == 300_000)
@@ -354,17 +441,112 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         #expect(states.suffix(2) == [.verifying, .ready] && scene.server.requests.isEmpty && scene.hasFile && !scene.hasPartial)
     }
 
+    @Test func aDownloadBesideThisOneIsNeitherCountedNorStoppedHere() async throws {
+        let scene = try await Scene(), other = try await Scene()
+        defer { scene.close(); other.close() }
+        let beside = other.library()
+        await downloadUpTo(200_000, other, beside)
+        #expect(LlamaDownloads.count(in: scene.folder) == 0 && LlamaDownloads.count(in: other.folder) == 1 && LlamaDownloads.count >= 1)
+        LlamaDownloads.cancelAll(in: scene.folder)
+        #expect(await beside.state(of: Scene.id) == .downloading(received: 200_000, total: Int64(other.body.count), isPaused: false))
+        LlamaDownloads.cancelAll(in: other.folder)
+        await beside.waitForDownload(Scene.id)
+        #expect(LlamaDownloads.count(in: other.folder) == 0)
+    }
+
     @Test func everyDownloadStopsAtOnceWhenTheAppQuits() async throws {
         let scene = try await Scene()
         defer { scene.close() }
         let library = scene.library()
         await downloadUpTo(200_000, scene, library)
-        #expect(LlamaDownloads.count == 1)
+        #expect(LlamaDownloads.count(in: scene.folder) == 1)
         // What the app calls on its way out: it returns without waiting for anything.
-        LlamaDownloads.cancelAllForExit()
+        LlamaDownloads.cancelAll(in: scene.folder)
         await library.waitForDownload(Scene.id)
-        #expect(LlamaDownloads.count == 0 && scene.partialBytes == 200_000 && !scene.hasFile)
+        #expect(LlamaDownloads.count(in: scene.folder) == 0 && scene.partialBytes == 200_000 && !scene.hasFile)
         #expect(await library.state(of: Scene.id) == .downloading(received: 200_000, total: Int64(scene.body.count), isPaused: true))
+    }
+
+    /// A second copy of the app with the same folder removes the model while the first is downloading it: the
+    /// file the first is writing is not taken from under it.
+    @Test func removingInAnotherCopyLeavesTheDownloadOfTheFirstAlone() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        let library = scene.library()
+        await downloadUpTo(200_000, scene, library)
+        let other = scene.library()
+        do {
+            try await other.delete(Scene.id)
+            Issue.record("the other copy removed a download that is under way")
+        } catch let failure as ModelFailure {
+            #expect(failure.message.contains("Another copy"))
+        }
+        #expect(scene.hasPartial && scene.partialBytes == 200_000)
+        scene.server.set { $0.stallAt = nil }
+        // Its own download it removes as ever.
+        try await library.delete(Scene.id)
+        #expect(!scene.hasPartial && !scene.hasFile)
+    }
+
+    @Test func aPartThatIsRemovedWhileItIsWrittenIsSaidAndNotCalledDamaged() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        let library = scene.library()
+        await downloadUpTo(200_000, scene, library)
+        let changes = library.changes()
+        // Put in the Trash, as far as the download can tell: the file is elsewhere under another name.
+        try FileManager.default.moveItem(at: scene.partial, to: scene.root.appendingPathComponent("in the trash"))
+        scene.server.goOn()
+        let states = await statesToTheEnd(changes)
+        guard case .failed(.other(let text), received: 0) = states.last else { Issue.record("\(String(describing: states.last))"); return }
+        #expect(text.contains("removed"))
+        #expect(!states.contains(.verifying) && !scene.hasFile && !scene.hasPartial)
+        // The next start is a new download, and a whole one.
+        let again = await download(library)
+        #expect(again.last == .ready && scene.ranges.last == .some(nil))
+        #expect(try Data(contentsOf: scene.file) == scene.body)
+    }
+
+    @Test func aResumeAsksForTheRestOfTheVersionItHasTheBeginningOf() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        scene.server.set { $0.validator = "first"; $0.dropAt = 150_000 }
+        let states = await download(scene.library(retries: 2))
+        #expect(states.last == .ready)
+        #expect(scene.server.requests.map { $0.headers["if-range"] } == [nil, "\"first\""])
+    }
+
+    @Test func aResumeInALaterRunOfAnotherVersionOnTheServerBeginsAgain() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        scene.server.set { $0.validator = "first" }
+        let library = scene.library()
+        await downloadUpTo(200_000, scene, library)
+        await library.pause(Scene.id)
+        // The server's file is another version now (here: called another one); a new launch takes the download up.
+        scene.server.set { $0.validator = "second" }
+        let states = await download(scene.library())
+        #expect(states.last == .ready)
+        #expect(scene.server.requests.last?.headers["if-range"] == "\"first\"" && scene.server.requests.last?.range == "bytes=200000-")
+        // The whole file came, from its first byte.
+        #expect(states.contains { if case .downloading(let received, _, _) = $0 { return received < 200_000 } else { return false } })
+        #expect(try Data(contentsOf: scene.file) == scene.body)
+    }
+
+    @Test func aRemovalRightBehindAPauseWaitsForTheDownloadToLetGo() async throws {
+        // (Pause, and Remove while the pause is still stopping the transfer: several times, for the moment is short.)
+        for _ in 0..<25 {
+            let scene = try await Scene()
+            defer { scene.close() }
+            let library = scene.library()
+            await downloadUpTo(200_000, scene, library)
+            let pausing = Task { await library.pause(Scene.id) }
+            while library.hasTransfer(Scene.id) { await Task.yield() }
+            do { try await library.delete(Scene.id) } catch { Issue.record("the removal failed: \((error as? ModelFailure)?.message ?? "\(error)")") }
+            await pausing.value
+            #expect(!scene.hasPartial && !scene.hasFile)
+            #expect(await library.state(of: Scene.id) == .notDownloaded)
+        }
     }
 
     @Test func twoDownloadsOfOneModelAreOne() async throws {

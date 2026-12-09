@@ -5,6 +5,9 @@ import Foundation
 final class LocalSession: Session, @unchecked Sendable {
     let instance: LocalInstance
     let worker: Worker
+    /// A transaction of a read-only run or a preview could not be ended (interrupts kept coming): the next
+    /// statement ends it first. The worker's thread only.
+    var guardLeftOpen = false
     /// This session's connection of the result store's instance: its results are written with it, on the session's queue.
     let store: NativeConnection
     let lock = NSLock()
@@ -50,7 +53,9 @@ final class LocalSession: Session, @unchecked Sendable {
         let generation = instance.catalogGeneration
         if let rulesCache, rulesCache.generation == generation { return rulesCache.rules }
         let rules = PreviewRules.read(worker.connection, syntax: instance.syntax)
-        rulesCache = (generation, rules)
+        // (Rules that could not be read were kept, and with them every table function was unknown until the catalog
+        // changed: after an interrupt at that moment no query with range() or read_csv() was previewed or run read-only.)
+        if rules.isRead { rulesCache = (generation, rules) }
         return rules
     }
 
@@ -216,6 +221,7 @@ final class LocalSession: Session, @unchecked Sendable {
                 }
                 running = true; runningJob = job; interruptRequested = false; currentStatement = statement
                 lock.unlock()
+                if guardLeftOpen { endGuard() }
                 let value = body(job)
                 ExitGuard.shared.used()
                 lock.lock(); running = false; pending -= 1; let statement = currentStatement; currentStatement = nil; lock.unlock()
@@ -226,7 +232,35 @@ final class LocalSession: Session, @unchecked Sendable {
             }
         }
     }
-    private var wasInterrupted: Bool { lock.lock(); defer { lock.unlock() }; return interruptRequested }
+    var wasInterrupted: Bool { lock.lock(); defer { lock.unlock() }; return interruptRequested }
+
+    /// Ends the transaction a read-only run or a preview ran in (or tried to open: a BEGIN that an interrupt
+    /// ended can have begun). An interrupt can end the ROLLBACK as well, and one after the other while
+    /// interrupts keep coming: it is asked again, and what is still open then is ended before the next
+    /// statement of this session, so that the session is never left inside a transaction nobody asked for.
+    /// On the worker's thread only.
+    /// Opens the transaction a read-only run or a preview runs in. `nil`: it is open. An interrupt that ends
+    /// the BEGIN can leave a transaction begun: that one is to be ended like one that was opened.
+    func beginGuard() -> NativeError? {
+        do { _ = try worker.connection.execute("BEGIN TRANSACTION READ ONLY"); return nil } catch let error as NativeError {
+            if SQLErrorParser.isInterrupt(error.text) { guardLeftOpen = true }
+            return error
+        } catch { return NativeError(text: "") }
+    }
+
+    func endGuard() {
+        for _ in 0..<8 {
+            do {
+                _ = try worker.connection.execute("ROLLBACK")
+                guardLeftOpen = false
+                return
+            } catch let error as NativeError {
+                // (None open, or the connection is gone: nothing to end.)
+                guard SQLErrorParser.isInterrupt(error.text) else { guardLeftOpen = false; return }
+            } catch { guardLeftOpen = false; return }
+        }
+        guardLeftOpen = true
+    }
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed || instance.isClosed }
 
     /// The most a text value of a preview has (1 MiB): see `toStore`.
@@ -242,6 +276,11 @@ final class LocalSession: Session, @unchecked Sendable {
     }
 
     static let closedError = SQLError(kind: .other, type: "", message: "The database connection is closed.")
+    /// With less free than is to stay free, a result may still add this much to the result store: a count and a
+    /// page of rows are kept on a disk that is nearly full, a result that grows is not.
+    static let resultBytesWhenLow = 16 << 20
+    private static let noRoomError = SQLError(kind: .resources, type: "Out of Disk Space",
+                                              message: "There is too little free space on the disk to keep a result. Free some space, or write the result to a file on another disk with COPY.")
     private static let diskError = SQLError(kind: .resources, type: "Out of Disk Space",
                                             message: "The result was stopped: keeping it would leave too little free space on the disk. Add a LIMIT, aggregate, or write it to a file with COPY.")
 
@@ -357,7 +396,11 @@ final class LocalSession: Session, @unchecked Sendable {
             // What the result store holds before the statement, to say how much its result adds;
             // and the free space on its volume, which a result must not use up.
             let storeBefore = kind == .select ? instance.storeFileBytes : 0
-            var lowOnDisk = kind == .select && instance.freeDiskSpace < instance.configuration.minimumFreeDiskSpace
+            // (Less free than is to stay free before it begins: the result may be a small one. Next to nothing free:
+            // not begun, for the store itself cannot be written to the end then.)
+            let floor = instance.configuration.minimumFreeDiskSpace
+            let noRoom = kind == .select && instance.freeDiskSpace < floor / 8
+            var lowOnDisk = false
             let tick: () -> Bool = { [self] in
                 if wasInterrupted { return false }
                 let now = monotonicSeconds()
@@ -366,7 +409,8 @@ final class LocalSession: Session, @unchecked Sendable {
                     var added = 0
                     if kind == .select {
                         added = max(0, instance.storeFileBytes - storeBefore)
-                        if instance.freeDiskSpace < instance.configuration.minimumFreeDiskSpace { lowOnDisk = true; return false }
+                        let free = instance.freeDiskSpace
+                        if free < floor / 8 || (free < floor && added > LocalSession.resultBytesWhenLow) { lowOnDisk = true; return false }
                     }
                     if let onProgress {
                         let (percentage, done, total) = worker.connection.progress()
@@ -377,10 +421,10 @@ final class LocalSession: Session, @unchecked Sendable {
             }
             var status: RunOutcome.Status
             if options.readOnly {
-                status = lowOnDisk ? .failed(LocalSession.diskError) : readOnly(statement, kind: kind, options: options, tick: tick)
+                status = noRoom ? .failed(LocalSession.noRoomError) : readOnly(statement, kind: kind, options: options, tick: tick)
                 if lowOnDisk, case .interrupted = status { status = .failed(LocalSession.diskError) }
             } else if kind == .select {
-                status = lowOnDisk ? .failed(LocalSession.diskError) : query(statement, limit: nil, tick: tick)
+                status = noRoom ? .failed(LocalSession.noRoomError) : query(statement, limit: nil, tick: tick)
                 if lowOnDisk, case .interrupted = status { status = .failed(LocalSession.diskError) }
             } else if kind == .attach, let taken = attachedElsewhere(statement) {
                 status = .failed(taken)
@@ -399,7 +443,7 @@ final class LocalSession: Session, @unchecked Sendable {
         // the names and types of the columns are the statement's own.
         let prepared: NativePrepared
         do { prepared = try worker.connection.prepare(statement.text) } catch let error as NativeError {
-            // (Interrupted while it was prepared, where a file it names is opened and looked into: no error of the statement's.)
+            // (Interrupted while it was prepared, where a file it names is opened and looked into: an interrupt, not a failure that says "Interrupted!".)
             if wasInterrupted || SQLErrorParser.isInterrupt(error.text) { return .interrupted }
             return .failed(sqlError(error.text, statement: statement))
         } catch { return .failed(LocalSession.closedError) }
@@ -445,11 +489,9 @@ final class LocalSession: Session, @unchecked Sendable {
         // of order even when the statement says ORDER BY (2,995,904 of 3,000,000 rows out of
         // place; a result that is collected first is in order). For the time of a query the
         // setting is on, and put back afterwards.
-        var restoreOrder = false
-        if prepared != nil, (try? worker.connection.execute("SELECT current_setting('preserve_insertion_order')::VARCHAR"))?.cells.first == "false" {
-            restoreOrder = (try? worker.connection.execute("SET preserve_insertion_order = true")) != nil
-        }
-        defer { if restoreOrder { _ = try? worker.connection.execute("SET preserve_insertion_order = false") } }
+        // (Counted by the instance: two tabs may run at once, and the first to end must not put it back under the other.)
+        let restoreOrder = prepared != nil && instance.holdInsertionOrder(on: worker.connection)
+        defer { if restoreOrder { instance.releaseInsertionOrder(on: worker.connection) } }
         let table = instance.newStoreTable()
         var created = false
         var appender: NativeAppender?
@@ -644,7 +686,10 @@ final class LocalSession: Session, @unchecked Sendable {
             guard !isClosed else { return .failed(LocalSession.closedError) }
             if isInTransaction { return .notPreviewable(.openTransaction) }
             if let foreign = foreignDatabase(usedBy: statement.text) { return .notPreviewable(.foreignDatabase(foreign)) }
-            if let refusal = previewRules().refusal(of: statement.text, policy: policy, syntax: instance.syntax) { return .notPreviewable(refusal) }
+            let rules = previewRules()
+            // (Not read: an interrupt came first, or the session is closing.)
+            guard rules.isRead else { return wasInterrupted ? .interrupted : .failed(LocalSession.closedError) }
+            if let refusal = rules.refusal(of: statement.text, policy: policy, syntax: instance.syntax) { return .notPreviewable(refusal) }
             let started = monotonicSeconds()
             // Remote files need the network's time; local data does not get it.
             let remote = !policy.remoteSources(in: statement.text, syntax: instance.syntax).isEmpty
@@ -663,8 +708,8 @@ final class LocalSession: Session, @unchecked Sendable {
             // In a transaction that cannot write: whatever the statement reaches through a view
             // or a macro (a sequence, most of all), the database is as it was afterwards.
             // (Files are another matter, which is why only queries are previewed at all.)
-            let guarded = (try? worker.connection.execute("BEGIN TRANSACTION READ ONLY")) != nil
-            defer { if guarded { _ = try? worker.connection.execute("ROLLBACK") } }
+            let guarded = beginGuard() == nil
+            defer { if guarded || guardLeftOpen { endGuard() } }
             switch query(statement, limit: policy.rowLimit, tick: tick, giveUp: { [self] in overBudget || wasInterrupted || monotonicSeconds() - started > budget }) {
             case .result(let handle): return .result(handle)
             case .failed(let error):

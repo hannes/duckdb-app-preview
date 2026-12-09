@@ -33,7 +33,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     var history: (() -> ResultHistory?)?
     /// The pinned results alone are over the budget: the stack says so.
     var pinsExceedBudget = false { didSet { if pinsExceedBudget != oldValue, isViewLoaded { render() } } }
-    private let stack = ResultStackView()
+    let stack = ResultStackView()
     private var headerHeight: NSLayoutConstraint!
     /// What the pane shows, in a word, while there is no strip of results to say it.
     private let paneLabel = WorkbenchTheme.label("", size: 11, weight: .medium, color: .secondaryLabelColor)
@@ -48,10 +48,10 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     private let modeControl = NSSegmentedControl(labels: ["Results", "Execution"], trackingMode: .selectOne, target: nil, action: nil)
     private let statementControl = NSSegmentedControl()
     private let statementLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
-    private let progressBar = NSProgressIndicator()
+    private let progressBar = WorkbenchTheme.progress("Progress of the statement")
     private let progressLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-    private let previewSpinner = NSProgressIndicator()
+    private let previewSpinner = WorkbenchTheme.progress("Preparing the preview")
     private let banner = FilledView()
     private let bannerIcon = NSImageView()
     private let bannerLabel = WorkbenchTheme.label("", size: 11.5)
@@ -335,6 +335,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     private func buildMessagePanel() {
         messagePanel.translatesAutoresizingMaskIntoConstraints = false
         messageIcon.translatesAutoresizingMaskIntoConstraints = false
+        messageIcon.setAccessibilityElement(false)         // (an ornament: the line under it says what it stands for)
         messageIcon.contentTintColor = .tertiaryLabelColor
         messageLabel.alignment = .center
         messageDetail.alignment = .center
@@ -495,7 +496,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
         stack.isHidden = entries.isEmpty
         paneLabel.isHidden = !entries.isEmpty
         paneLabel.stringValue = state.paneTitle
-        stack.show(entries, viewed: past?.viewed, hasNewerPreview: past?.hasNewerPreview ?? false, pinsExceedBudget: pinsExceedBudget)
+        stack.show(entries, rows: past?.listRows() ?? [], viewed: past?.viewed, hasNewerPreview: past?.hasNewerPreview ?? false, pinsExceedBudget: pinsExceedBudget)
         var isPreviewGrid = false
         if case .grid = state.body, state.source == .preview { isPreviewGrid = true }
         previewBadge.stringValue = isPreviewGrid ? "PREVIEW" : ""

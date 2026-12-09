@@ -48,6 +48,17 @@ final class DuckTerminalView: TerminalView {
         appearanceChanged?()
     }
 
+    /// The bytes of a key that are not the ones the view would send (TerminalKeys says which and why); `nil`
+    /// for every other key, and while an input method is composing. (The view's own handling of keys cannot
+    /// be overridden: the window's key monitor asks here first.)
+    func ownBytes(for event: NSEvent) -> [UInt8]? {
+        guard event.type == .keyDown, !hasMarkedText() else { return nil }
+        let flags = event.modifierFlags, terminal = getTerminal()
+        return TerminalKeys.bytes(characters: event.characters, charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                                  option: flags.contains(.option), control: flags.contains(.control), command: flags.contains(.command), shift: flags.contains(.shift),
+                                  applicationCursor: terminal.applicationCursor, alternateScreen: terminal.isCurrentBufferAlternate)
+    }
+
     private var pacing = DisplayPacing()
 
     /// To be called when output has been fed to the view: output that follows a pause is
@@ -247,6 +258,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
                SessionEnd.keyCountsAsInput(withCommand: event.modifierFlags.contains(.command)) {
                 self.hadInput = true
             }
+            if let self, let window = event.window, window.firstResponder === self.terminalView, let bytes = self.terminalView.ownBytes(for: event) {
+                self.terminalView.send(bytes)
+                return nil
+            }
             return event
         }
         terminalView.appearanceChanged = { [weak self] in self?.applyTheme() }
@@ -266,6 +281,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
     /// For checks: the client's process, and typing to it.
     var childForChecks: pid_t? { process.flatMap { $0.isRunning ? $0.pid : nil } }
     func writeForChecks(_ text: String) { process?.write(Array(text.utf8)) }
+    var terminalForChecks: Terminal { terminalView.getTerminal() }
+    /// Everything, selected and as Copy would give it.
+    func selectAllForChecks() -> String {
+        terminalView.selectAll(nil)
+        defer { terminalView.selectNone() }
+        return terminalView.getSelection() ?? ""
+    }
 
     func show() {
         window.makeKeyAndOrderFront(nil)
@@ -414,8 +436,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
     /// Lines of the app's own, under whatever the program printed last; the cursor is hidden,
     /// the window stays until it is closed.
     private func show(message: String) {
-        let lines = (message + "\n" + SessionEnd.howToClose).replacingOccurrences(of: "\n", with: "\r\n")
-        terminalView.feed(text: "\u{1b}[0m\r\n\u{1b}[1m" + lines + "\u{1b}[0m\r\n\u{1b}[?25l")
+        terminalView.feed(text: SessionEnd.shown(message: message, alternateScreen: terminalView.getTerminal().isCurrentBufferAlternate))
         sessionHasEnded = true
         updateTitle()
     }
@@ -755,15 +776,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
         process?.resize(to: terminalSize)
     }
 
-    /// Forgets everything above and on the screen. DuckDB is asked to draw its prompt again
-    /// (Ctrl-L, which its line editor answers by clearing the screen).
+    /// Forgets everything above and on the screen (PtyProcess.clear: at the prompt DuckDB is asked to draw it again).
     @objc func clearTerminal(_ sender: Any?) {
-        if let process, process.isRunning {
-            terminalView.feed(text: "\u{1b}[3J")              // the lines above the screen
-            process.write([0x0c])
-        } else {
-            terminalView.feed(text: "\u{1b}[3J\u{1b}[2J\u{1b}[H")
-        }
+        let clear = PtyProcess.clear(isRunning: process?.isRunning ?? false, readsKeysItself: process?.readsKeysItself ?? false)
+        terminalView.feed(text: clear.fed)
+        process?.write(clear.typed)
     }
 
     /// Paste chosen with the mouse (the context menu): input without a key.
@@ -805,7 +822,7 @@ extension TerminalWindowController: TerminalViewDelegate {
     /// why this is not where "something was typed" is noted.
     nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
         let bytes = Array(data)
-        MainActor.assumeIsolated { process?.write(terminalView.isPasting ? Paste.withPlainLineEnds(bytes) : bytes) }
+        MainActor.assumeIsolated { process?.write(terminalView.isPasting ? Paste.forTheProgram(bytes) : bytes) }
     }
 
     /// A program asks for a window title (OSC 0/2). The window stays "DuckDB".

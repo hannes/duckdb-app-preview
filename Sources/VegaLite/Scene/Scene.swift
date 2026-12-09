@@ -133,8 +133,15 @@ public struct SceneItem: Equatable, Sendable {
     public var datum: DataRow?
     /// What the item says about itself to someone who cannot see it ("day: Mon; orders: 31").
     public var description: String?
+    /// The parts of `description`, each a line of the readout (a value can have "; " in it).
+    public var descriptionLines: [String]?
 
     public init() {}
+
+    public mutating func say(_ parts: [String]) {
+        description = parts.joined(separator: "; ")
+        descriptionLines = parts
+    }
     public init(x: Double, y: Double) { self.x = x; self.y = y }
 }
 
@@ -207,7 +214,9 @@ public protocol TextMeasurer: Sendable {
 public struct EstimatedTextMeasurer: TextMeasurer {
     public init() {}
     public func width(of text: String, fontSize: Double, bold: Bool) -> Double {
-        Double(Int(0.8 * Double(text.utf16.count) * fontSize))
+        // (A size that is no number, or beyond every number: no width, and no conversion that cannot be made.)
+        let width = 0.8 * Double(text.utf16.count) * fontSize
+        return width.isFinite && abs(width) < 1e15 ? Double(Int(width)) : 0
     }
 }
 

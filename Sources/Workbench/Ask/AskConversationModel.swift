@@ -565,7 +565,7 @@ public final class AskConversationModel {
     @discardableResult
     public func reask(_ id: UUID, _ question: String) -> UUID? {
         guard !isRunning, let index = turns.firstIndex(where: { $0.id == id }) else { return nil }
-        for turn in turns[index...] { release(turn) }
+        for turn in turns[index...] { release(turn, staying: turns[..<index]) }
         turns.removeSubrange(index...)
         return begin(question)
     }
@@ -598,10 +598,13 @@ public final class AskConversationModel {
         }
     }
 
-    private func release(_ turn: AskTurn) {
+    /// The rows of a turn that goes. A result that a turn which stays shows too (a later answer named it again) is
+    /// that turn's still: its rows stay, here and in the store.
+    private func release(_ turn: AskTurn, staying: ArraySlice<AskTurn> = []) {
+        let shown = staying.flatMap(\.dataBlocks)
         for block in turn.dataBlocks {
-            slots.removeValue(forKey: block.id)?.dispose()
-            if let kept = block.keptID { persistence?.discard(kept) }
+            if !shown.contains(where: { $0.id == block.id }) { slots.removeValue(forKey: block.id)?.dispose() }
+            if let kept = block.keptID, !shown.contains(where: { $0.keptID == kept }) { persistence?.discard(kept) }
         }
     }
 
@@ -891,14 +894,14 @@ public final class AskConversationModel {
     /// Results of earlier turns that a later answer may show again (set while a turn settles).
     private var reusable: [String: AskDataBlock] = [:]
 
-    private func layOut(_ turn: inout AskTurn, streaming: Bool) {
+    private func layOut(_ turn: inout AskTurn, streaming: Bool, isWhole: Bool = true) {
         let proposals = turn.blocks.filter { if case .proposal = $0 { return true } else { return false } }
         let before = Dictionary(turn.dataBlocks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var blocks: [AskBlock] = []
         // While it arrives, a table the model types out of one of this turn's results is that result already, at its
         // place (the answer itself is changed when the turn settles): no table of typed rows first and the result's after.
         let answer = streaming && turn.answer.contains("|") ? AskResults.withTablesForTypedRows(in: turn.answer, known: knownWhileArriving(turn), streaming: true) : turn.answer
-        for piece in AnswerText.pieces(of: answer, streaming: streaming) {
+        for piece in AnswerText.pieces(of: answer, streaming: streaming, isWhole: isWhole) {
             switch piece {
             case .prose(let text): blocks.append(.prose(text))
             case .result(let id, let style):
@@ -983,7 +986,8 @@ public final class AskConversationModel {
                 let tabled = AskResults.withTablesForTypedRows(in: turn.answer, known: known)
                 if tabled != turn.answer { turn.answer = tabled }
             }
-            self.layOut(&turn, streaming: false)
+            // (Stopped or failed half-way: what there is of the answer, without a marker it stopped in.)
+            self.layOut(&turn, streaming: false, isWhole: state == .finished)
             // A chart that was asked for and drawn is shown, also when the answer does not name its result.
             if state == .finished, let drawn = turn.steps.last(where: { $0.chart != nil && !$0.isError })?.resultID, tools.chart(drawn) != nil,
                !turn.dataBlocks.contains(where: { $0.id == drawn }) {

@@ -9,7 +9,9 @@
 # the app links for its own windows (section 5: static libraries and C headers, in
 # <dest>/engine, with build/engine pointing at them). Two more are built for that engine, which
 # needs cmake and ninja: httpfs (section 6, scripts/build-httpfs.sh) and full-text search
-# (section 7, scripts/build-fts.sh).
+# (section 7, scripts/build-fts.sh). At the end all of the engine's libraries are linked into
+# the one dynamic library the app and its Quick Look extension load (section 8,
+# scripts/build-duckdb-dylib.sh; a few seconds, nothing is compiled).
 #
 # Which version: $DUCKDB_VERSION when set (a leading "v" is dropped), else the latest stable
 # release named by https://duckdb.org/data/latest_stable_version.txt. Only releases (X.Y.Z).
@@ -374,4 +376,11 @@ cp "$DEST/fts/licenses/"*.txt "$ENGINE/licenses/"
 cp "$DEST/fts/fts-source.json" "$ENGINE/fts-source.json"
 link_engine
 say "  -> build/engine points at $ENGINE"
+
+# ---- 8. the engine as one dynamic library
+#
+# What the package links on the Mac (Package.swift) and what the bundle carries in
+# Contents/Frameworks: every library above, linked whole into build/engine/lib/libduckdb-app.dylib.
+# Does nothing when the library is newer than the archives.
+"$ROOT/scripts/build-duckdb-dylib.sh" >&2 || fail "the engine's dynamic library could not be built (scripts/build-duckdb-dylib.sh)"
 echo "$DEST"

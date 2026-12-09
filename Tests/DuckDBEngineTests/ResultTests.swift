@@ -148,6 +148,50 @@ import Testing
         await instance.close()
     }
 
+    /// A column with infinite values and values that are no number: its histogram is of the values that can be
+    /// placed, and says where it begins and ends. (The column's smallest and largest value, -inf and nan, stood under it.)
+    @Test func aHistogramSaysWhereItBeginsAndEndsWhenTheColumnHasInfiniteValues() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let result = try #require(await session.run("SELECT x, d FROM (VALUES ('-inf'::DOUBLE, '-infinity'::DATE), (2.5, '2024-01-01'), (4, '2024-03-01'), (10, '2024-12-31'), ('inf', 'infinity'), ('nan', NULL)) v(x, d)", onProgress: nil).result)
+        let summary = try await result.statistics.summary()
+        #expect(summary[0].minimum == "-inf" && summary[0].maximum == "nan")
+        let histograms = try await result.statistics.histograms(binCount: 5)
+        let numbers = try #require(histograms.first { $0.column == 0 })
+        #expect(numbers.lowLabel == "2.5" && numbers.bins.last?.label == "10")
+        #expect(numbers.bins.reduce(0) { $0 + $1.count } == 3)
+        let days = try #require(histograms.first { $0.column == 1 })
+        #expect(days.lowLabel == "2024-01-01" && days.bins.last?.label == "2024-12-31")
+        await instance.close()
+    }
+
+    /// The ends of a histogram of days are the days DuckDB writes: in its calendar, which
+    /// has no days left out in 1582, and with its mark for the years before the year 1.
+    @Test func theEndsOfAHistogramOfOldDaysAreTheDaysDuckDBWrites() async throws {
+        #expect(LocalStatistics.dateText(seconds: 0, withTime: false) == "1970-01-01")
+        #expect(LocalStatistics.dateText(seconds: 1_709_302_745, withTime: true) == "2024-03-01 14:19:05")
+        #expect(LocalStatistics.dateText(seconds: -1, withTime: true) == "1969-12-31 23:59:59")
+        #expect(LocalStatistics.dateText(seconds: 86_400.0 * 2_932_896, withTime: false) == "9999-12-31")
+        #expect(LocalStatistics.dateText(seconds: .infinity, withTime: false) == "inf" && LocalStatistics.dateText(seconds: 1e300, withTime: true) == "1e+300")
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let result = try #require(await session.run("""
+            SELECT d, b, t FROM (VALUES ('-infinity'::DATE, '-infinity'::DATE, '-infinity'::TIMESTAMP),
+              ('1400-01-01', '0045-03-15 (BC)', '1500-06-15 12:30:00'), ('1500-06-15', '0001-01-01', '1500-06-16 01:02:03'), ('1582-10-14', '0001-12-31 (BC)', '1500-06-17 00:00:00'),
+              ('infinity', 'infinity', 'infinity')) v(d, b, t)
+            """, onProgress: nil).result)
+        let histograms = try await result.statistics.histograms(binCount: 4)
+        let days = try #require(histograms.first { $0.column == 0 })
+        #expect(days.lowLabel == "1400-01-01" && days.bins.last?.label == "1582-10-14")
+        let before = try #require(histograms.first { $0.column == 1 })
+        #expect(before.lowLabel == "0045-03-15 (BC)" && before.bins.last?.label == "0001-01-01")
+        let moments = try #require(histograms.first { $0.column == 2 })
+        #expect(moments.lowLabel == "1500-06-15 12:30:00" && moments.bins.last?.label == "1500-06-17 00:00:00")
+        await instance.close()
+    }
+
     @Test func aPreviewSaysThatItIsAboutTheFirstRows() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()

@@ -134,7 +134,7 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
 
     private let scroll = NSScrollView()
     private let document = AskFlippedView()
-    private let column = AskTheme.stack(spacing: 30)
+    private let column = AskTurnColumn(spacing: 30)
     private var turnViews: [UUID: AskTurnView] = [:]
     private let empty = AskTheme.stack(spacing: 14, alignment: .centerX)
     private let setupBox = AskTheme.stack(spacing: 10, alignment: .centerX)
@@ -162,7 +162,14 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
     private lazy var newButton = AskTheme.smallButton("New Conversation", symbol: "plus.bubble", target: self, action: #selector(newConversation(_:)))
     private var editing: AskTurn?
     private var citationPopover: NSPopover?
-    private var followsEnd = true
+    /// Whether an answer that arrives is followed to its end: not while the person has scrolled away from it.
+    private var following = EndFollowing()
+    private var followsEnd: Bool {
+        get { following.follows }
+        set { if newValue { following.followAgain() } }
+    }
+    private var scrollsItself = false
+    private var scrollObserver: NSObjectProtocol?
     private var setupToken: UUID?
     private var emptyKey = ""
     private var offerView: ModelOfferView?
@@ -184,6 +191,8 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         logObserver = nil
         if let recentsObserver { NotificationCenter.default.removeObserver(recentsObserver) }
         recentsObserver = nil
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+        scrollObserver = nil
         citationPopover?.close()
     }
 
@@ -353,6 +362,25 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         actions.showCitation = { [weak self] citation, view in self?.show(citation, from: view) }
 
         conversation.onChange = { [weak self] change in self?.changed(change) }
+        // Turns above what shows that turn out higher or lower than they were taken to be: what shows stays what it is.
+        column.onChangeAbove = { [weak self] change in
+            guard let self else { return }
+            let before = self.scrollsItself
+            self.scrollsItself = true
+            self.scroll.contentView.scroll(to: NSPoint(x: 0, y: self.scroll.contentView.bounds.origin.y + change))
+            self.scroll.reflectScrolledClipView(self.scroll.contentView)
+            self.scrollsItself = before
+        }
+        scroll.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let furthest = max(0, self.document.frame.height - self.scroll.contentView.bounds.height + self.scroll.contentInsets.bottom)
+                self.following.scrolled(to: self.scroll.contentView.bounds.origin.y, furthest: furthest, byItself: self.scrollsItself)
+                // (Other turns are near what shows now: the column sees to their views.)
+                self.column.needsLayout = true
+            }
+        }
         setupToken = services.setup?.observe { [weak self] in self?.reviewState() }
         input.string = conversation.draft
         rebuild()
@@ -366,56 +394,123 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         case .turns: rebuild()
         case .turn(let id):
             guard let turn = conversation.turns.first(where: { $0.id == id }) else { return }
-            turnViews[id]?.update(turn)
-            if followsEnd { scrollToEnd() }
+            // An answer arrives in hundreds of pieces a second, and laying it out takes longer the longer it is:
+            // while it runs it is laid out a few times a second, and what ends a run at once.
+            switch pacers[id, default: UpdatePacer()].change(at: ProcessInfo.processInfo.systemUptime, urgent: turn.state != .running) {
+            case .now: show(id)
+            case .after(let delay): DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.showIfWaiting(id) }
+            case .waiting: break
+            }
         case .subjects: chipDetails.keep(only: [])      // (what the conversation is about has changed, or was unpacked: looked at anew)
         case .progress, .queue: break
         }
         reviewState()
     }
 
+    private var pacers: [UUID: UpdatePacer] = [:]
+    /// The rows each turn's results had when the turns were last gone through (rows that come back change no turn).
+    private var rowsAtRebuild: [UUID: [ObjectIdentifier?]] = [:]
+
+    /// The turn as it is now, laid out.
+    private func show(_ id: UUID) {
+        guard let turn = conversation.turns.first(where: { $0.id == id }), let view = turnViews[id] else { pacers[id] = nil; return }
+        let began = ProcessInfo.processInfo.systemUptime
+        view.update(turn)
+        if followsEnd { scrollToEnd() }
+        pacers[id, default: UpdatePacer()].done(began: began, cost: ProcessInfo.processInfo.systemUptime - began)
+        if turn.state != .running { pacers[id] = nil }
+    }
+
+    private func showIfWaiting(_ id: UUID) {
+        guard pacers[id]?.isWaiting == true else { return }
+        show(id)
+        reviewState()
+    }
+
+    /// The turns there are, in their order. The view of a turn that is still there stays where it is and takes
+    /// what has changed of it; only a turn that is new is laid out from nothing. (Every question is such a
+    /// change: laying all of them out again made a question in a long conversation take longer the longer the
+    /// conversation was.)
     private func rebuild() {
+        pacers = [:]
         let turns = conversation.turns
-        for view in column.arrangedSubviews { column.removeArrangedSubview(view); view.removeFromSuperview() }
+        let standing = column.turnViews.compactMap { ($0 as? AskTurnView)?.turn.id }
+        let stays = AskTurnOrder.kept(shown: standing, now: turns.map(\.id))
+        column.removeViews(from: stays)
         var views: [UUID: AskTurnView] = [:]
-        for turn in turns {
-            let view = turnViews[turn.id] ?? AskTurnView(turn, actions: actions)
-            view.update(turn, force: true)
+        for (index, turn) in turns.enumerated() {
+            let view: AskTurnView
+            let rows = turn.dataBlocks.map { conversation.slot(for: $0.id).map(ObjectIdentifier.init) }
+            defer { rowsAtRebuild[turn.id] = rows }
+            if let existing = turnViews[turn.id] {
+                // (A turn that is as its view has it, with the rows it had, is left alone: its view is not laid out again.)
+                if existing.turn != turn || rowsAtRebuild[turn.id] != rows { existing.update(turn) }
+                view = existing
+            } else {
+                view = AskTurnView(turn, actions: actions)
+            }
             views[turn.id] = view
-            column.addArrangedSubview(view)
-            view.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            guard index >= stays else { continue }
+            column.append(view)
         }
         turnViews = views
+        rowsAtRebuild = rowsAtRebuild.filter { views[$0.key] != nil }
         followsEnd = true
         scrollToEnd()
     }
 
-    func turnView(_ id: UUID) -> AskTurnView? { turnViews[id] }
+    func turnView(_ id: UUID) -> AskTurnView? {
+        showIfWaiting(id)
+        return turnViews[id]
+    }
+
+    /// Scrolls with `place` until the conversation is where that puts it: the turns that come into sight are
+    /// laid out then, and may be higher or lower than they were taken to be.
+    private func scroll(to place: () -> CGFloat) {
+        scrollsItself = true
+        defer { scrollsItself = false }
+        for _ in 0..<6 {
+            view.layoutSubtreeIfNeeded()
+            let height = document.frame.height
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: place()))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            column.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            if document.frame.height == height { break }
+        }
+    }
 
     private func scrollToEnd() {
-        view.layoutSubtreeIfNeeded()
-        let visible = scroll.contentView.bounds.height
-        let y = max(0, document.frame.height - visible + scroll.contentInsets.bottom)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: y - (y > 0 ? 0 : scroll.contentInsets.top)))
+        scroll {
+            let visible = scroll.contentView.bounds.height
+            let y = max(0, document.frame.height - visible + scroll.contentInsets.bottom)
+            return y - (y > 0 ? 0 : scroll.contentInsets.top)
+        }
+    }
+
+    /// For checks: how far down the conversation is scrolled, how far it can be, and a scroll as the person's wheel makes it.
+    var scrollOffsetForChecks: CGFloat { scroll.contentView.bounds.origin.y }
+    var furthestScrollOffsetForChecks: CGFloat { max(-scroll.contentInsets.top, document.frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom) }
+    var turnsInTheWindowForChecks: Int { column.installedCount }
+    func scrollForChecks(to y: CGFloat) {
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     /// For pictures: the start of the newest turn at the top of the view.
     /// For pictures: the end of the conversation in sight.
     func scrollToEndForShots() {
-        view.layoutSubtreeIfNeeded()
-        let most = max(-scroll.contentInsets.top, document.frame.height - scroll.contentView.bounds.height)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: most))
-        scroll.reflectScrolledClipView(scroll.contentView)
+        scroll { max(-scroll.contentInsets.top, document.frame.height - scroll.contentView.bounds.height) }
     }
 
     func scrollToLastTurn() {
         view.layoutSubtreeIfNeeded()
-        guard let last = column.arrangedSubviews.last else { return }
-        let top = last.convert(last.bounds, to: document).minY - 24 - scroll.contentInsets.top
-        let most = max(-scroll.contentInsets.top, document.frame.height - scroll.contentView.bounds.height)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(-scroll.contentInsets.top, top), most)))
-        scroll.reflectScrolledClipView(scroll.contentView)
+        guard let last = column.turnViews.last else { return }
+        scroll {
+            let top = (column.frame(of: last)?.minY ?? 0) + column.frame.minY - 24 - scroll.contentInsets.top
+            let most = max(-scroll.contentInsets.top, document.frame.height - scroll.contentView.bounds.height)
+            return min(max(-scroll.contentInsets.top, top), most)
+        }
     }
 
     /// What the chips say, kept for a moment: this runs with every key that is typed.

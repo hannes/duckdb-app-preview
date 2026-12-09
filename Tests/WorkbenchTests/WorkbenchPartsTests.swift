@@ -102,6 +102,52 @@ import DuckDBEngineMock
         #expect(ResultExport.literal("it's", text) == "'it''s'")
     }
 
+    /// A column of very long texts: the card shows the beginning of the smallest and the largest, not megabytes.
+    @Test func aCardShowsTheBeginningOfAVeryLongSmallestAndLargestValue() {
+        let column = ResultColumn(name: "big", typeName: "VARCHAR", typeClass: .text)
+        let long = String(repeating: "x", count: 3_000_000)
+        var summary = ColumnSummary(column: 0, rowCount: 2, nullCount: 0, approximateDistinctCount: 2, minimum: long, maximum: long + "y", mean: nil, isDistinctCountExact: true)
+        var card = ColumnCard(index: 0, column: column, summary: summary)
+        #expect((card.minimumText?.count ?? 0) <= ColumnCard.boundLimit + 1 && card.minimumText?.hasSuffix("…") == true)
+        #expect((card.rangeText?.count ?? 0) <= 2 * ColumnCard.boundLimit + 5 && card.rangeText?.contains(" – ") == true)
+        // One value in all is said once; short ones and numbers are as they were.
+        summary.maximum = long
+        card.summary = summary
+        #expect(card.rangeText == card.minimumText)
+        let number = ColumnCard(index: 0, column: ResultColumn(name: "n", typeName: "BIGINT", typeClass: .number),
+                                summary: ColumnSummary(column: 0, rowCount: 2, nullCount: 0, approximateDistinctCount: 2, minimum: "1000", maximum: "2500000", mean: nil, isDistinctCountExact: true))
+        #expect(number.rangeText == "1,000 – 2,500,000")
+    }
+
+    /// Under a histogram stand its ends. They are the column's smallest and largest value, unless those are infinite
+    /// or no number: the histogram is of the values between, and "-inf" and "nan" stood under bars from 2.5 to 2,500.
+    @Test func theEndsUnderAHistogramAreTheHistogramsWhenTheColumnsAreInfinite() {
+        let column = ResultColumn(name: "x", typeName: "DOUBLE", typeClass: .number)
+        let bins = [ColumnHistogram.Bin(upperBound: 1000, label: "1000", count: 2), ColumnHistogram.Bin(upperBound: 2500, label: "2500", count: 1)]
+        func card(_ minimum: String, _ maximum: String, low: String?) -> ColumnCard {
+            var card = ColumnCard(index: 0, column: column, summary: ColumnSummary(column: 0, rowCount: 5, nullCount: 0, approximateDistinctCount: 5, minimum: minimum, maximum: maximum, mean: nil, isDistinctCountExact: true))
+            card.histogram = ColumnHistogram(column: 0, bins: bins, lowLabel: low)
+            return card
+        }
+        #expect(card("-inf", "nan", low: "2.5").histogramEnds == ["2.5", "2,500"])
+        #expect(card("2.5", "inf", low: "2.5").histogramEnds == ["2.5", "2,500"])
+        #expect(card("-inf", "2500", low: "2.5").histogramEnds == ["2.5", "2,500"])
+        // Finite ends are the column's own, as they were, and so is everything where the histogram does not say its beginning.
+        #expect(card("2.5", "2500.0", low: "2.5").histogramEnds == ["2.5", "2,500"])
+        #expect(card("3", "2499.99", low: "2.5").histogramEnds == ["3", "2,499.99"])
+        #expect(card("-inf", "nan", low: nil).histogramEnds == ["-inf", "nan"])
+        let day = ResultColumn(name: "d", typeName: "DATE", typeClass: .temporal)
+        var days = ColumnCard(index: 0, column: day, summary: ColumnSummary(column: 0, rowCount: 5, nullCount: 0, approximateDistinctCount: 5, minimum: "-infinity", maximum: "infinity", mean: nil, isDistinctCountExact: true))
+        days.histogram = ColumnHistogram(column: 0, bins: [ColumnHistogram.Bin(upperBound: 1, label: "2024-12-31", count: 3)], lowLabel: "2024-01-01")
+        #expect(days.histogramEnds == ["2024-01-01", "2024-12-31"])
+    }
+
+    @Test func theColumnOfRowNumbersHasRoomForTheLargestAsItIsWritten() {
+        // "1,000" is five characters and "10,000,000" ten: the separators count.
+        #expect(GridGutter.width(rowCount: 1_000) == ceil(5 * 7.5 + 22) && GridGutter.width(rowCount: 10_000_000) == ceil(10 * 7.5 + 22))
+        #expect(GridGutter.width(rowCount: 0) == GridGutter.width(rowCount: 999) && GridGutter.width(rowCount: 100_000) > GridGutter.width(rowCount: 1_000))
+    }
+
     @Test func aDragThatBeganOnARowNumberSelectsWholeRows() throws {
         let clicked = try #require(GridSelection.rows(2...2, columnCount: 6))
         // The pointer moves down the row numbers: rows 2 to 5, every column (it was the first column alone).
@@ -174,6 +220,10 @@ import DuckDBEngineMock
         #expect(SelectionAggregate.summary(values: ["170141183460469231731687303715884105727", "1"], numeric: true) == "count 2")
         #expect(SelectionAggregate.summary(values: ["12345678901234567890.1234567890", "0.0000000001"], numeric: true).contains("sum 12345678901234567890.1234567891"))
         #expect(SelectionAggregate.summary(values: ["1", "nan"], numeric: true) == "count 2")
+        // A sum that does not fit exactly is not given rounded, as if it were the sum.
+        #expect(SelectionAggregate.summary(values: Array(repeating: "99999999999999999999999999999999999999", count: 4), numeric: true) == "count 4")
+        #expect(SelectionAggregate.summary(values: ["99999999999999999999999999999999999999", "0.5"], numeric: true) == "count 2")
+        #expect(SelectionAggregate.summary(values: ["99999999999999999999999999999999999998", "1"], numeric: true).contains("sum 99999999999999999999999999999999999999"))
         #expect(SelectionAggregate.summary(values: ["a", nil], numeric: false) == "count 1")
     }
 
@@ -518,6 +568,24 @@ import DuckDBEngineMock
         await instance.close()
     }
 
+    /// The window's database was closed and opened again (the Terminal and back, Save Database As): the list is
+    /// of the instance that is gone, and says so of itself, so that the window lists the new one's.
+    @Test func theExtensionsOfAnInstanceThatIsGoneAreNotTakenForTheWindows() async throws {
+        let engine = MockEngine(); engine.latency = 0
+        let instance = try await engine.open(.memory, options: InstanceOptions())
+        let model = ExtensionsModel()
+        model.attach(instance.extensions)
+        await model.wait()
+        #expect(model.shows(instance.extensions) && !model.shows(nil))
+        await instance.close()
+        let again = try await engine.open(.memory, options: InstanceOptions())
+        #expect(!model.shows(again.extensions))
+        model.attach(again.extensions)
+        await model.wait()
+        #expect(model.shows(again.extensions) && !model.shows(instance.extensions) && model.phase == .ready)
+        await again.close()
+    }
+
     @Test func anAutomaticInstallIsNoticedOnceAndManualOnesAreNot() async throws {
         let engine = MockEngine(); engine.latency = 0
         let instance = try await engine.open(.memory, options: InstanceOptions())
@@ -573,6 +641,43 @@ import DuckDBEngineMock
         #expect(EngineExtensionWatcher.notice(for: ExtensionChange(installed: [], loaded: [], statement: "SELECT 1")) == nil)
         watcher.attach(nil)
         await model.close()
+    }
+
+    /// Update All marks every row it looks at, and takes the marks away with the new list. Where that list could
+    /// not be read (the look was interrupted, the database was closing) the rows stayed at "Checking for an update…".
+    @Test func rowsAreNotLeftCheckingWhenTheListAfterUpdateAllCannotBeRead() async throws {
+        final class Failing: Extensions, @unchecked Sendable {
+            let inner: Extensions
+            private let lock = NSLock()
+            private var failure: Error?
+            init(_ inner: Extensions) { self.inner = inner }
+            func fail(with error: Error?) { lock.withLock { failure = error } }
+            func list() async throws -> [ExtensionInfo] {
+                if let failure = lock.withLock({ failure }) { throw failure }
+                return try await inner.list()
+            }
+            func install(_ name: String) async throws { try await inner.install(name) }
+            func load(_ name: String) async throws { try await inner.load(name) }
+            func update(_ name: String) async throws -> ExtensionUpdate { try await inner.update(name) }
+            func updateAll() async throws -> [ExtensionUpdate] { try await inner.updateAll() }
+            func cancel() { inner.cancel() }
+        }
+        let engine = MockEngine(); engine.latency = 0
+        let instance = try await engine.open(.memory, options: InstanceOptions())
+        for failure in [CancellationError() as Error, EngineError.failed("The database is closed.")] {
+            let extensions = Failing(instance.extensions)
+            let model = ExtensionsModel()
+            model.attach(extensions)
+            await model.wait()
+            #expect(model.rows.contains { $0.canUpdate })
+            extensions.fail(with: failure)
+            model.updateAll()
+            #expect(model.rows.contains { $0.activity == .updating })
+            await model.wait()
+            #expect(!model.isBusy)
+            #expect(model.rows.filter { $0.activity != .none }.map(\.info.name) == [], "\(failure)")
+            #expect(model.rows.contains { $0.canUpdate })
+        }
     }
 
     @Test func previewsCauseAtMostOneLookInAWhile() async throws {
@@ -791,6 +896,15 @@ import DuckDBEngineMock
         await model.waitForCatalog()
         #expect(changes == 1 && model.catalog.databases[0].schemas[1].tables.contains { $0.name == "seen_by_all" })
         await model.close()
+    }
+
+    /// Live Preview and the Column Explorer: switched in Settings, the open windows follow; any other change leaves a window's own switch alone.
+    @Test func aWindowFollowsASettingThatIsChangedAndKeepsItsOwnSwitchOtherwise() {
+        var live = FollowedSetting(true)
+        #expect(live.changed(to: true) == nil)          // another setting changed
+        #expect(live.changed(to: false) == false)       // switched off in Settings
+        #expect(live.changed(to: false) == nil)         // the window's switch has it on again; Settings says nothing new
+        #expect(live.changed(to: true) == true)
     }
 
     /// The Settings window and the database windows each have their object over the one store.

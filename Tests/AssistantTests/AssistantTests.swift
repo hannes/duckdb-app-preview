@@ -31,6 +31,13 @@ func collect(_ stream: AsyncStream<AssistantEvent>) async -> [AssistantEvent] {
         #expect(MemoryTier.tier(forPhysicalMemory: 8 * gigabyte) == .gb8)
         #expect(MemoryTier.tier(forPhysicalMemory: 24 * gigabyte) == .gb16)
         #expect(MemoryTier.tier(forPhysicalMemory: 96 * gigabyte) == .gb64)
+        // Every size Macs are sold with: the step at or below it. (A Mac reports a little less than it is sold as.)
+        let tiers: [(UInt64, MemoryTier)] = [(8, .gb8), (16, .gb16), (18, .gb16), (24, .gb16), (32, .gb32), (36, .gb32), (48, .gb48), (64, .gb64), (128, .gb64)]
+        for (gigabytes, tier) in tiers {
+            #expect(MemoryTier.tier(forPhysicalMemory: gigabytes * gigabyte) == tier, "\(gigabytes) GB")
+            #expect(MemoryTier.tier(forPhysicalMemory: gigabytes * gigabyte - 300_000_000) == tier, "a little less than \(gigabytes) GB")
+        }
+        #expect(MemoryTier.allCases == [.gb8, .gb16, .gb32, .gb48, .gb64] && MemoryTier.gb48.title == "48 GB")
         // Nothing below the 16 GB tier is recommended: the small model was measured too weak.
         #expect(ModelChoice.recommended(among: entries, physicalMemory: 8 * gigabyte) == nil && ModelChoice.isBelowMinimum(entries[0]))
         #expect(ModelChoice.recommended(among: entries, physicalMemory: 16 * gigabyte)?.id == "slide-rule-12b")
@@ -39,6 +46,26 @@ func collect(_ stream: AsyncStream<AssistantEvent>) async -> [AssistantEvent] {
         #expect(ModelChoice.recommended(among: entries, physicalMemory: 4 * gigabyte) == nil)
         #expect(!ModelChoice.fits(entries[2], physicalMemory: 16 * gigabyte))
         #expect(ByteText.size(7_400_000_000) == "7.4 GB" && ByteText.size(640_000_000) == "640 MB")
+    }
+
+    /// The larger models are listed where they can run, and where their file is; the others always.
+    @Test func aLargerModelIsListedOnlyWhereItCanRun() {
+        let gigabyte: UInt64 = 1 << 30
+        func entry(_ id: String, _ tier: MemoryTier, memory: Int64, imported: Bool = false) -> ModelEntry {
+            ModelEntry(id: id, name: id, publisher: "Test", licence: "Apache 2.0", downloadBytes: memory, memoryBytes: memory, recommendedTier: tier, contextTokens: 16_384, isImported: imported)
+        }
+        let entries = [entry("large", .gb48, memory: 24_000_000_000), entry("middle", .gb32, memory: 21_000_000_000), entry("standard", .gb16, memory: 7_500_000_000),
+                       entry("small", .gb8, memory: 4_800_000_000), entry("own", .gb8, memory: 60_000_000_000, imported: true)]
+        func listed(_ gigabytes: UInt64, here: Set<String> = []) -> [String] { ModelChoice.listed(entries, physicalMemory: gigabytes * gigabyte) { here.contains($0.id) }.map(\.id) }
+        // A small Mac sees the standard model it cannot run (and is told so), as before; never the larger ones.
+        #expect(listed(8) == ["standard", "small", "own"] && listed(16) == ["standard", "small", "own"] && listed(24) == ["standard", "small", "own"])
+        #expect(listed(32) == ["large", "middle", "standard", "small", "own"] && listed(48) == listed(32) && listed(64) == listed(32))
+        // A file that is here is listed whatever the Mac: it can be removed.
+        #expect(listed(16, here: ["middle"]) == ["middle", "standard", "small", "own"])
+        #expect(ModelChoice.isLarger(entries[0]) && ModelChoice.isLarger(entries[1]) && !ModelChoice.isLarger(entries[2]) && !ModelChoice.isLarger(entries[3]) && !ModelChoice.isLarger(entries[4]))
+        // What each is offered: the model of its step, and the one before where a step has none.
+        let offered: [(UInt64, String?)] = [(8, nil), (16, "standard"), (24, "standard"), (32, "middle"), (36, "middle"), (48, "large"), (64, "large"), (128, "large")]
+        for (gigabytes, id) in offered { #expect(ModelChoice.recommended(among: entries, physicalMemory: gigabytes * gigabyte)?.id == id, "\(gigabytes) GB") }
     }
 
     @Test func aDownloadGoesThroughItsStatesAndEndsReady() async {

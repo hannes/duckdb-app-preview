@@ -38,6 +38,17 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         #expect(AnswerText.pieces(of: "{{result:}}x") == [.prose("x")])
     }
 
+    /// A name in code inside words in bold is the name in code, and a source cited there is the source: both stood
+    /// there as they were typed, with their marks.
+    @Test func codeAndASourceInsideBoldAreWhatTheyAre() {
+        #expect(AnswerText.blocks(of: "**The `orders` table** has **`o_custkey`** and **more {{doc:csv/options}}**.", citations: ["csv/options"]) == [
+            .paragraph([.bold("The "), .code("orders"), .bold(" table"), .text(" has "), .code("o_custkey"), .text(" and "), .bold("more"), .citation(id: "csv/options", number: 1), .text(".")]),
+        ])
+        #expect(AnswerText.plainText("**the `orders` table**") == "the orders table")
+        // A lone mark inside bold is a character, as it is outside.
+        #expect(AnswerText.blocks(of: "**5` wide**") == [.paragraph([.bold("5` wide")])])
+    }
+
     @Test func proseHasParagraphsListsCodeAndCitations() {
         let blocks = AnswerText.blocks(of: """
             # Reading it
@@ -60,6 +71,57 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         ])
         // A code block that has not ended yet (the answer is arriving) is a code block already.
         #expect(AnswerText.blocks(of: "```sql\nSELECT 1") == [.code(language: "sql", text: "SELECT 1")])
+    }
+
+    /// A fence that begins and ends on one line is that line's code: what follows it is prose again.
+    @Test func aCodeBlockOnOneLineEndsOnThatLine() {
+        #expect(AnswerText.blocks(of: "Run:\n```sql SELECT 1```\nThen read the result.") == [
+            .paragraph([.text("Run:")]), .code(language: "sql", text: "SELECT 1"), .paragraph([.text("Then read the result.")]),
+        ])
+        #expect(AnswerText.blocks(of: "```SELECT 1```\nAfter.") == [.code(language: nil, text: "SELECT 1"), .paragraph([.text("After.")])])
+        // And a table after it is still a table.
+        #expect(AnswerText.blocks(of: "```SELECT 1```\n| a | b |\n|---|---|\n| 1 | 2 |").count == 2)
+        #expect(TypedTables.find(in: ["```SELECT 1```", "| a | b |", "|---|---|", "| 1 | 2 |"]).map(\.lines) == [1..<4])
+    }
+
+    /// A fence inside a list item ends where it is written to end, whether it is indented with spaces or a tab.
+    @Test func aCodeBlockIndentedWithATabEndsAtItsFence() {
+        #expect(AnswerText.blocks(of: "- a\n\t```sql\n\tSELECT 1\n\t```\nAfter") == [
+            .list(ordered: false, items: [[.text("a")]]), .code(language: "sql", text: "\tSELECT 1"), .paragraph([.text("After")]),
+        ])
+    }
+
+    /// A heading is number signs and a space: a line that begins "#1" is a sentence and keeps its sign.
+    @Test func aLineThatBeginsWithANumberSignAndNoSpaceIsNoHeading() {
+        #expect(AnswerText.blocks(of: "#1 customer is ACME") == [.paragraph([.text("#1 customer is ACME")])])
+        #expect(AnswerText.blocks(of: "#hashtag\n## Really") == [.paragraph([.text("#hashtag")]), .heading(level: 2, [.text("Really")])])
+        #expect(AnswerText.blocks(of: "####### seven") == [.paragraph([.text("####### seven")])])
+    }
+
+    /// Inside a table that has its rule, two bars with nothing between them are an empty cell, not the end of it.
+    @Test func anEmptyCellWrittenWithoutASpaceStaysInItsTable() {
+        let found = TypedTables.find(in: ["| a | b | c |", "|---|---|---|", "| 1 || 3 |", "| 4 | 5 | 6 |"])
+        #expect(found.count == 1 && found.first?.lines == 0..<4)
+        #expect(found.first?.table.rows == [["1", "", "3"], ["4", "5", "6"]])
+        // In prose it is still SQL.
+        #expect(TypedTables.find(in: ["a || b | c", "d || e | f", "g || h | i"]).isEmpty)
+    }
+
+    /// An answer that stopped in the middle of a marker (cancelled, or the model failed) is kept as far as it
+    /// came, without the half of the marker: that is no text of the answer's.
+    @Test func anAnswerThatStoppedInAMarkerIsShownWithoutItsHalf() async throws {
+        #expect(AnswerText.pieces(of: "The totals:\n{{result:r", streaming: false, isWhole: false) == [.prose("The totals:")])
+        #expect(AnswerText.pieces(of: "The totals:\n{{result:r", streaming: false) == [.prose("The totals:\n{{result:r")])
+        #expect(AnswerText.pieces(of: "Use {", streaming: false, isWhole: false) == [.prose("Use {")])
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let (ask, _) = conversation(on: window, MockScript([.say("The totals:\n\n{{result:r"), .fail(.outOfMemory)]))
+        ask.ask("the totals")
+        await ask.waitUntilIdle()
+        let turn = try #require(ask.turns.first)
+        #expect(turn.state == .failed)
+        #expect(turn.blocks == [.prose("The totals:")], "\(turn.blocks)")
+        await window.close()
     }
 
     @Test func credentialsAreMaskedInEverythingThatIsKept() {
@@ -393,7 +455,8 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         await setup.reload()
         let offer = try #require(setup.offer)
         #expect(offer.entry.id == "slide-rule-12b" && offer.isRecommended && offer.fits)
-        #expect(offer.facts == "7.4 GB download · needs 10.5 GB of memory · Apache 2.0")
+        // The sizes on one line, which is short enough to be read whole; the licence on the next, never cut off behind them.
+        #expect(offer.facts == "7.4 GB download · needs 10.5 GB of memory" && offer.terms == "Licence: Apache 2.0.")
         #expect(setup.rows.map(\.fits) == [true, true, false] && setup.rows[2].status == "Needs more memory than this Mac has")
         #expect(setup.memoryLine == "This Mac has 16 GB of memory.")
         setup.dismissOffer()
@@ -420,8 +483,14 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         #expect(setup.activeModel?.id == "abacus-4b")
         setup.choose("difference-engine-32b")                              // not downloaded, and too large: not chosen
         #expect(setup.activeModel?.id == "abacus-4b")
+        // A model that cannot be removed says why, and is still there; the next thing that works takes the words away.
+        library.cannotDelete["abacus-4b"] = .other("Another copy of DuckDB is downloading this model.")
+        await setup.delete("abacus-4b")
+        #expect(setup.problem == "Another copy of DuckDB is downloading this model." && setup.activeModel?.id == "abacus-4b" && setup.rows[0].state == .ready)
+        library.cannotDelete = [:]
         // The chosen model is deleted: the other ready one answers from now on.
         await setup.delete("abacus-4b")
+        #expect(setup.problem == nil)
         for _ in 0..<200 where setup.activeModel?.id != "slide-rule-12b" { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(setup.activeModel?.id == "slide-rule-12b")
         // After a relaunch the choice is the same.

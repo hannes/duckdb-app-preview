@@ -121,6 +121,53 @@
 			</dict>
 		</dict>
 	</array>
+	<!-- Neither Parquet nor SQL has a type of the system's (a ".sql" file is of no type at
+	     all until an app says what it is). The app says what each is (imported: the formats
+	     are Apache's and ISO's, not ours, and "org.iso.sql" is the name other apps import SQL
+	     under), so that its Quick Look extension (Contents/PlugIns/QuickLook.appex) can be
+	     their preview. SQL is source code, and with that plain text: every program that
+	     opens text still opens it. Neither declaration makes the app an opener of anything. -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.apache.parquet</string>
+			<key>UTTypeDescription</key>
+			<string>Apache Parquet</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>parquet</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.iso.sql</string>
+			<key>UTTypeDescription</key>
+			<string>SQL</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.source-code</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>sql</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/sql</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

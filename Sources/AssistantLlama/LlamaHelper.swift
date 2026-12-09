@@ -190,6 +190,8 @@ public actor LlamaHelper {
     private var loaded: (model: URL, context: Int)?
     private var starting: Task<LlamaEndpoint, Error>?
     private var inFlight = 0
+    /// Of those in flight: the ones that wait in `ready` for the others to end, before the model is changed.
+    private var waitingHolders = 0
     private var idle: Task<Void, Never>?
     private var generation = 0
     /// Seconds the last start took, from launch to ready.
@@ -212,14 +214,30 @@ public actor LlamaHelper {
     /// The running helper with this model loaded; starts it (or starts it again: another
     /// model, another context size, or it died) when it is not. `onLoading` is called once
     /// when a start is needed, before it begins. Throws `AssistantError`.
-    public func ready(model: URL, context: Int, onLoading: (@Sendable () -> Void)? = nil) async throws -> LlamaEndpoint {
-        // (Whoever comes while a start is under way waits for it, and finds what it started: the start itself notes the
-        // helper, not the one who asked for it, who may come to after those who waited.)
-        while let under = starting {
-            _ = try? await under.value
-            if starting == under { starting = nil }
+    ///
+    /// There is one helper, with one model: when it has another model (or context size) and a question is being
+    /// answered with it, this waits until that question has ended, and does not end the helper under it.
+    /// `holding`: the caller has called `begin()` for its own question.
+    public func ready(model: URL, context: Int, holding: Bool = false, onLoading: (@Sendable () -> Void)? = nil) async throws -> LlamaEndpoint {
+        var waits = false
+        defer { if waits, holding { waitingHolders -= 1 } }
+        while true {
+            // (Whoever comes while a start is under way waits for it, and finds what it started: the start itself notes the
+            // helper, not the one who asked for it, who may come to after those who waited.)
+            while let under = starting {
+                _ = try? await under.value
+                if starting == under { starting = nil }
+            }
+            if let endpoint, let loaded, loaded.model == model, loaded.context == context, box.isRunning { return endpoint }
+            // Questions that are being answered by the helper as it is: all that began, less those that wait here, less the caller's own.
+            let others = inFlight - waitingHolders - (holding && !waits ? 1 : 0)
+            guard loaded != nil, box.isRunning, others > 0 else { break }
+            if !waits {
+                waits = true
+                if holding { waitingHolders += 1 }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
-        if let endpoint, let loaded, loaded.model == model, loaded.context == context, box.isRunning { return endpoint }
         guard FileManager.default.fileExists(atPath: model.path) else { throw AssistantError.noModel }
         guard FileManager.default.isExecutableFile(atPath: configuration.executable.path) else {
             throw AssistantError.runtime("The model's helper program is missing from the app (\(configuration.executable.lastPathComponent)).")
@@ -440,7 +458,10 @@ public actor LlamaHelper {
     private func writePidFile(_ pid: Int32) {
         guard let pidFile else { return }
         try? FileManager.default.createDirectory(at: pidFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Data("\(pid)\n".utf8).write(to: pidFile, options: .atomic)
+        let text = Data("\(pid)\n".utf8)
+        // (Whole or not at all, when that can be had. On Windows the move of the new file into its place was seen to fail
+        // on a machine that wrote many files at once, and there was no pid file: then it is written where it belongs.)
+        do { try text.write(to: pidFile, options: .atomic) } catch { try? text.write(to: pidFile) }
     }
 
     private func removePidFile() {

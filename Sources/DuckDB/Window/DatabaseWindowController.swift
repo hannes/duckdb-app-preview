@@ -87,6 +87,11 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     /// The rule is sliding the sidebar in or out: what moves meanwhile is not the person's doing.
     private var isApplyingSidebarRule = false
     var restoredEditorHeight: CGFloat?
+    /// The editor's height is nobody's choice yet (not restored, not remembered from a divider that was dragged):
+    /// it is its share of the window, taken when the results area opens. (Taken when the window is made, it was
+    /// the share of a height the window does not keep: its toolbar has not taken its room then.)
+    private var editorHeightIsItsShare = false
+    private func editorShare(of height: CGFloat) -> CGFloat { max(150, height * 0.36) }
     /// The scratch database's tables were in memory in the last session: said once.
     var showsLostTables = false
     var restoredPreamble: String?
@@ -107,6 +112,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     /// False when another window has this file (Locate…).
     var canRelocate: ((DatabaseWindowController, URL) -> Bool)?
     var onSavedAs: ((DatabaseWindowController, URL) -> Void)?
+    /// The window's database was opened, closed or handed to the Terminal.
+    var onInstanceChange: ((DatabaseWindowController) -> Void)?
     /// "Open…" on the start page of the conversation: the app's one Open panel (WorkbenchCoordinator.openFiles).
     var onOpenFiles: (() -> Void)?
     var environmentSettings: WorkbenchSettings { environment.settings }
@@ -117,7 +124,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     var sidebarWidth: CGFloat? { sidebarItem.isCollapsed ? restoredSidebarWidth : sidebar.view.frame.width }
     /// (As it was when the results area was last there, while the tab in front has none.)
     var editorHeight: CGFloat? {
-        machine.mode == .editor && editorPane.isViewLoaded && editorPane.view.frame.height > 0 && !resultsItem.isCollapsed && !isAnimatingResultsArea ? editorPane.view.frame.height : restoredEditorHeight
+        machine.mode == .editor && editorPane.isViewLoaded && editorPane.view.frame.height > 0 && !resultsItem.isCollapsed && !isAnimatingResultsArea ? editorPane.view.frame.height
+            : editorHeightIsItsShare ? nil : restoredEditorHeight
     }
     var gate: QuitGate { environment.quitGate }
 
@@ -153,6 +161,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window.close()
     }
     private var isLivePreviewEnabled: Bool
+    private lazy var livePreviewSetting = FollowedSetting(environment.settings.livePreview)
+    private lazy var explorerSetting = FollowedSetting(environment.settings.showColumnExplorer)
     private var settingsObserver: NSObjectProtocol?
     let extensionWatcher: ExtensionChangeWatching = EngineExtensionWatcher()
     /// Called once, when the window has closed.
@@ -208,6 +218,10 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
+        // The way of the keyboard from one part of the window to the next (Tab; Control-Tab out of a text) follows
+        // what the window shows: the editor, the results and the conversation come and go long after the window
+        // was made, and the way that was laid out then knew none of them.
+        window.autorecalculatesKeyViewLoop = true
 
         // The split views: sidebar | (query tabs over results).
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
@@ -287,6 +301,7 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         model.summary.policy = queryArea.previewPolicy
         results.delegate = self
         results.isExplorerWanted = environment.settings.showColumnExplorer
+        _ = (livePreviewSetting, explorerSetting)      // (as the settings are now)
         results.source = { [weak self] in self?.paneState() ?? (ResultPaneState(body: .empty), nil, nil) }
         results.history = { [weak self] in self?.model.selectedTab?.history }
         results.onShowExtensions = { [weak self] in
@@ -299,6 +314,14 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         settingsObserver = NotificationCenter.default.addObserver(forName: WorkbenchSettings.didChange, object: nil, queue: .main) { [weak self] notification in
             MainActor.assumeIsolated {
                 guard let self, self.environment.settings.isChanged(by: notification) else { return }
+                // Live Preview and the Column Explorer were switched in Settings: this window follows (its own switches stand otherwise).
+                if let live = self.livePreviewSetting.changed(to: self.environment.settings.livePreview), live != self.isLivePreviewEnabled {
+                    self.isLivePreviewEnabled = live
+                    self.queryArea.isLivePreviewEnabled = live
+                }
+                if let explorer = self.explorerSetting.changed(to: self.environment.settings.showColumnExplorer), explorer != self.results.isExplorerWanted {
+                    self.results.isExplorerWanted = explorer
+                }
                 self.updateChrome()
             }
         }
@@ -337,7 +360,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         // As high as it was; in a new window as high as the divider was last left; the first
         // time about a third of the height. (Kept by the app, not by the split view's own
         // memory: that would remember the editor of a tab without results, at full height.)
-        let height = restoredEditorHeight ?? remembered ?? max(150, rows.bounds.height * 0.36)
+        editorHeightIsItsShare = restoredEditorHeight == nil && remembered == nil
+        let height = restoredEditorHeight ?? remembered ?? editorShare(of: rows.bounds.height)
         rows.setPosition(min(height, max(queryItemMinimum, rows.bounds.height - resultsItem.minimumThickness - rows.dividerThickness)), ofDividerAt: 0)
         rows.layoutSubtreeIfNeeded()
         restoredEditorHeight = editorPane.view.frame.height
@@ -362,6 +386,7 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
         if notification.object as? NSSplitView === contentSplit.splitView, machine.mode == .editor, !resultsItem.isCollapsed, !isAnimatingResultsArea, editorPane.view.frame.height > 0 {
             restoredEditorHeight = editorPane.view.frame.height
+            editorHeightIsItsShare = false
             // (Dragged by hand: the height the next new window begins with.)
             if notification.userInfo?["NSSplitViewDividerIndex"] != nil, let event = NSApp.currentEvent, event.type == .leftMouseDragged || event.type == .leftMouseUp, event.window === window {
                 UserDefaults.standard.set(Double(editorPane.view.frame.height), forKey: Self.editorHeightKey)
@@ -397,7 +422,7 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         updateChrome()
         // (It comes back as high as it was: the editor has the height it had beside it.)
         let rows = contentSplit.splitView
-        let editorHeight = restoredEditorHeight.map { min($0, max(queryItemMinimum, rows.bounds.height - resultsItem.minimumThickness - rows.dividerThickness)) }
+        let editorHeight = (editorHeightIsItsShare ? editorShare(of: rows.bounds.height) : restoredEditorHeight).map { min($0, max(queryItemMinimum, rows.bounds.height - resultsItem.minimumThickness - rows.dividerThickness)) }
         guard animated, window.isVisible, !vanished, machine.mode == .editor else {
             isAnimatingResultsArea = true
             resultsItem.isCollapsed = collapsed
@@ -502,6 +527,7 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             guard let self else { return }
             self.queryArea.sessionsChanged()
             self.extensionWatcher.attach(self.model.instance)
+            self.onInstanceChange?(self)
             self.results.reload()
             self.syncResultsArea(animated: false)
             self.updateChrome()
@@ -570,7 +596,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     /// The sidebar shows the catalog with the selected tab's database and schema in front.
     private func showCatalog() {
-        sidebar.show(model.catalog, current: model.selectedTab?.current)
+        // (The first view of a conversation's files: its database is opened in the list, once for the window.)
+        sidebar.show(model.catalog, current: model.selectedTab?.current, opening: model.fileViewsToOpen())
     }
 
     // MARK: showing and opening
@@ -589,12 +616,18 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         case .editor:
             try await model.open()
             showCatalog()
+            if let state = model.instance?.resultStoreState, let note = OpenPlan.noteForResults(state, saidBefore: Self.saidResultsAreInMemory) {
+                Self.saidResultsAreInMemory = true
+                showSessionNotice(note)
+            }
         case .terminal:
             applyChrome(for: .terminal)
             startTerminal()
         }
         updateChrome()
     }
+    /// Said by one window of a launch, not by every one.
+    private static var saidResultsAreInMemory = false
 
     /// Tries once more after the database could not be opened (read-only this time, maybe).
     func reopen(readOnly: Bool? = nil) async throws {
@@ -745,6 +778,18 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     var modeSwitchFrameForShots: NSRect { modeControl.convert(modeControl.bounds, to: nil) }
     var editorItemsEnabledForShots: [Bool] { [runItem, liveItem, explorerItem].map { $0?.isEnabled ?? false } }
     /// For checks and pictures: the toolbar's items now (none in Terminal mode, which has no toolbar).
+    /// For pictures: the sidebar stands where its rule has it, without the slide (on a display that sleeps no animation
+    /// runs, and the picture of the window would be of the moment before it).
+    func settleSidebarForShots() {
+        guard chromeMode == .editor else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            sidebarItem.isCollapsed = !sidebarRule.isCollapsed
+            sidebarItem.isCollapsed = sidebarRule.isCollapsed
+        }
+        splitController.splitView.layoutSubtreeIfNeeded()
+    }
     var toolbarItemsForShots: [String] { window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? [] }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -938,6 +983,12 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     @objc func stepResult(_ sender: NSMenuItem) {
         guard let history = model.selectedTab?.history else { return }
         if sender.tag == 0 { history.view(nil) } else { history.step(sender.tag) }
+    }
+
+    /// Query > Earlier Results: one item for each earlier result of the tab in front; none outside the SQL editor.
+    func earlierResultItems() -> [NSMenuItem] {
+        guard machine.mode == .editor, !machine.isSwitching, surfaces.surface == .sql, let history = model.selectedTab?.history else { return [] }
+        return ResultStackView.listItems(for: history.entries, rows: history.listRows()) { [weak history] entry in history?.view(entry) }
     }
 
     /// ⌘D: the preview on screen is kept in the stack, pinned.
@@ -1421,7 +1472,10 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         queryArea.rememberSelection()
         rememberEditorState()
         // Discarded: its kept results go with it (their store has nothing else in it).
-        if reference.isScratch, closeChoice == .discard { for tab in model.tabs { tab.history.discardAll() } }
+        // And when results are not kept between launches (switched off while this window was open): nothing of them stays.
+        if KeptResults.goWithTheWindow(isScratch: reference.isScratch, discarded: closeChoice == .discard, keepsBetweenLaunches: environment.settings.keepResultsBetweenLaunches) {
+            for tab in model.tabs { tab.history.discardAll() }
+        }
         model.saveNow()
         NotificationCenter.default.removeObserver(self, name: NSSplitView.didResizeSubviewsNotification, object: nil)
         extensionWatcher.attach(nil)

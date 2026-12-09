@@ -49,6 +49,14 @@ enum WorkbenchTheme {
         return box
     }
 
+
+    /// A progress indicator that says what it is the progress of to somebody who cannot see it turn.
+    static func progress(_ name: String) -> NSProgressIndicator {
+        let indicator = NSProgressIndicator()
+        indicator.setAccessibilityLabel(name)
+        return indicator
+    }
+
     static func label(_ text: String = "", size: CGFloat = NSFont.systemFontSize, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
         let field = NSTextField(labelWithString: text)
         field.font = .systemFont(ofSize: size, weight: weight)

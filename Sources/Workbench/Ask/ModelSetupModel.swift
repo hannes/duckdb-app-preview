@@ -60,10 +60,19 @@ public final class ModelSetupModel {
             return "Downloaded from \(source), then checked against its published checksum."
         }
 
-        /// "7.4 GB download · needs 10.5 GB of memory · Apache 2.0".
+        /// "7.4 GB download · needs 10.5 GB of memory": short enough to stand whole on one line behind the publisher.
         public var facts: String {
             (entry.isImported ? ByteText.size(entry.downloadBytes) + " on disk" : ByteText.size(entry.downloadBytes) + " download")
-                + " · needs \(ByteText.size(entry.memoryBytes)) of memory · \(entry.licence)"
+                + " · needs \(ByteText.size(entry.memoryBytes)) of memory"
+        }
+
+        /// "Licence: Apache 2.0. Downloaded from huggingface.co/…, then checked against its published checksum.":
+        /// the licence, and where the file comes from while it is not here. On a line of its own that wraps: at the
+        /// end of the line of sizes the licence was the part that was cut off.
+        public var terms: String {
+            // (An imported file's is a phrase, not a name: "as its publisher states".)
+            let licence = entry.isImported ? entry.licence.prefix(1).lowercased() + entry.licence.dropFirst() : entry.licence
+            return "Licence: \(licence)." + (origin.map { " " + $0 } ?? "")
         }
 
         /// What the row says about where the model is.
@@ -198,8 +207,18 @@ public final class ModelSetupModel {
     public func download(_ id: String) { Task { await library.download(id) } }
     public func pause(_ id: String) { Task { await library.pause(id) } }
 
+    /// Why the last removal could not be done, in words; `nil` after the next one that could.
+    public private(set) var problem: String?
+
     public func delete(_ id: String) async {
-        try? await library.delete(id)
+        do {
+            try await library.delete(id)
+            if problem != nil { problem = nil; notify() }
+        } catch {
+            problem = (error as? ModelFailure)?.message ?? error.localizedDescription
+            notify()
+            return
+        }
         if !rows.contains(where: { $0.id == id && $0.entry.isImported }) { return }
         await reload()
     }

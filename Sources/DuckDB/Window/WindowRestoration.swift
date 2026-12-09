@@ -375,7 +375,7 @@ extension DatabaseWindowController {
     /// becomes a file of the user's, and the window goes on on that file with its tabs,
     /// results and what its sessions had set up.
     @objc func saveDatabaseAs(_ sender: Any?) {
-        guard machine.mode == .editor, !machine.isSwitching, model.phase == .open, let instance = model.instance, window.attachedSheet == nil, gate.allows("sheet") else { NSSound.beep(); return }
+        guard machine.mode == .editor, !machine.isSwitching, model.phase == .open, model.instance != nil, window.attachedSheet == nil, gate.allows("sheet") else { NSSound.beep(); return }
         let panel = NSSavePanel()
         panel.message = "Save the database “\(model.title)” as a DuckDB file"
         panel.prompt = "Save"
@@ -386,8 +386,28 @@ extension DatabaseWindowController {
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url, let self else { return }
             // ("Replace" was confirmed in the panel.)
-            self.save(instance, to: url)
+            self.saveDatabase(onto: url)
         }
+    }
+
+    /// The save that the panel ends in. False when it is not begun: the file is another window's. (The engine
+    /// refuses a file that it has open; a window in the Terminal has handed its file to the client there, and
+    /// replaced under it the file would be gone for that window and what the client wrote with it.)
+    @discardableResult
+    func saveDatabase(onto url: URL) -> Bool {
+        guard let instance = model.instance else { return false }
+        if canRelocate?(self, url) == false {
+            guard gate.allows("alert") else { return false }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "The database could not be saved"
+            alert.informativeText = "“\(url.lastPathComponent)” is open in another window. Close that window first, or save under another name."
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: window, completionHandler: nil)
+            return false
+        }
+        save(instance, to: url)
+        return true
     }
 
     private func save(_ instance: Instance, to url: URL) {
@@ -449,7 +469,7 @@ extension DatabaseWindowController {
 @MainActor
 final class SaveProgressSheet: NSObject {
     let window: NSWindow
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Saving the database")
     var onCancel: (() -> Void)?
 
     init(name: String) {

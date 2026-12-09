@@ -30,7 +30,7 @@ final class AskActions {
 
 /// A result in an answer.
 @MainActor
-final class AskDataView: NSView {
+final class AskDataView: NSView, NSPopoverDelegate, ColumnExplorerDelegate {
     private let actions: AskActions
     private var block: AskDataBlock
     private let stack = AskTheme.stack(spacing: 6)
@@ -49,6 +49,8 @@ final class AskDataView: NSView {
     private var showsSQL = false
     private var shownSlot: ResultSlot?
     private var popover: NSPopover?
+    /// The result the open Column Explorer is about.
+    private var explorerSlot: ResultSlot?
 
     init(_ block: AskDataBlock, actions: AskActions) {
         self.block = block
@@ -100,6 +102,16 @@ final class AskDataView: NSView {
             if let slot, slot !== shownSlot { showGrid(slot) }
         }
         shownSlot = slot
+        // The rows the open Column Explorer is about were kept anew (the same result, held by another handle): it is about
+        // those now. They are gone: it closes.
+        if let popover, slot !== explorerSlot {
+            if let slot, let explorer = popover.contentViewController as? ColumnExplorerViewController {
+                explorerSlot = slot
+                explorer.show(slot.base)
+            } else {
+                closeStatistics()
+            }
+        }
         // The result as a chart when its switch is on: above its table, or in its place when the chart was asked for.
         let charted = block.style == .table || block.style == .chart
         let showsChart = charted && block.chart?.isShown == true && slot != nil
@@ -193,21 +205,74 @@ final class AskDataView: NSView {
     var chartBoxForShots: AskChartBox { chartBox }
     /// For pictures and their checks: the buttons under the result that are in sight, and whether its Column Explorer is up.
     var buttonsForShots: [String] { [chartButton, statsButton, rerunButton].filter { !$0.isHidden }.map(\.title) }
-    var explorerForShots: ColumnExplorerViewController? { popover?.contentViewController as? ColumnExplorerViewController }
+    var explorerForShots: ColumnExplorerViewController? { popover?.isShown == true ? popover?.contentViewController as? ColumnExplorerViewController : nil }
+    /// "Columns" is scrolled to (a popover opens on a button that is in sight) and pressed.
+    func showStatisticsForShots() {
+        statsButton.scrollToVisible(statsButton.bounds)
+        showStatistics(nil)
+    }
     var showsRowsForShots: Bool { !card.isHidden }
+    /// For pictures and their checks: the popover of the Column Explorer is closed as a click beside it closes it.
+    /// (Without its animation, which does not end for a window that is on no screen.)
+    func closeStatisticsForShots() {
+        popover?.animates = false
+        popover?.performClose(nil)
+    }
     @objc private func rerun(_ sender: Any?) { actions.rerun(block.id) }
 
-    /// The Column Explorer of this result, in a popover: the statistics of its columns.
+    /// The Column Explorer of this result, in a popover: the statistics of its columns. They are computed while the
+    /// popover is open, and for the result it was opened on; a click on a card shows that column in the result's rows.
     @objc func showStatistics(_ sender: Any?) {
         guard let slot = actions.slot(block.id) else { return }
+        closeStatistics()
         let explorer = ColumnExplorerViewController()
         explorer.preferredContentSize = NSSize(width: 290, height: min(460, CGFloat(110 + slot.base.columns.count * 120)))
+        explorer.delegate = self
         explorer.show(slot.base)
+        // The column that is selected in the rows is the card that is marked, as beside the SQL editor's grid.
+        if !card.isHidden, let selection = grid?.selection, selection.columns.count == 1 { explorer.highlight(column: selection.focus.column) }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = explorer
-        popover.show(relativeTo: statsButton.bounds, of: statsButton, preferredEdge: .maxY)
+        popover.delegate = self
         self.popover = popover
+        explorerSlot = slot
+        popover.show(relativeTo: statsButton.bounds, of: statsButton, preferredEdge: .maxY)
+        // Nothing is computed for an explorer that is not on screen (StatisticsModel): this one is, from here until its popover closes.
+        // (A popover does not open on a button that is out of sight: then there is no explorer either.)
+        guard popover.isShown else { closeStatistics(); return }
+        explorer.model.isActive = true
+    }
+
+    /// The popover goes, however it was closed: its explorer computes nothing more (what runs for it is cancelled).
+    private func closeStatistics() {
+        guard let popover else { return }
+        self.popover = nil
+        explorerSlot = nil
+        (popover.contentViewController as? ColumnExplorerViewController)?.model.isActive = false
+        popover.delegate = nil
+        if popover.isShown { popover.close() }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === popover else { return }
+        closeStatistics()
+    }
+
+    func columnExplorer(_ explorer: ColumnExplorerViewController, didChoose column: Int) {
+        guard !card.isHidden else { return }
+        grid?.reveal(column: column)
+        explorer.highlight(column: column)
+    }
+
+    // The answer goes (asked again, the conversation closed or changed for another) or is hidden with its surface: so does the explorer.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { closeStatistics() }
+    }
+    override func viewDidHide() {
+        super.viewDidHide()
+        closeStatistics()
     }
 }
 
@@ -221,7 +286,7 @@ final class AskProposalView: NSView {
     private let status = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private lazy var run = NSButton(title: "Run This", target: self, action: #selector(runIt(_:)))
     private lazy var dismiss = NSButton(title: "Dismiss", target: self, action: #selector(dismissIt(_:)))
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Answering")
 
     init(_ proposal: AskProposal, actions: AskActions) {
         self.proposal = proposal

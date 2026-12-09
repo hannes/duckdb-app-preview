@@ -168,6 +168,54 @@ import DuckDBEngineMock
         await instance.close()
     }
 
+    /// One cell is read at the bounds of a cell whatever its type: a text of more than they allow comes as its
+    /// beginning, marked, and not as hundreds of megabytes for an inspector to lay out.
+    @Test func aTextLongerThanACellIsReadAtIsCutLikeALeaf() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let bound = NestedBounds.cell.textLength
+        let result = try #require(await session.run("SELECT repeat('x', \(bound + 100)) AS t, repeat('y', 5000) AS s", onProgress: nil).result)
+        guard case .scalar(let text, _) = try await result.cell(row: 0, column: 0) else { Issue.record("no text"); return }
+        #expect(text.utf16.count == bound + 1 && text.hasSuffix("…"))
+        #expect(try await result.cell(row: 0, column: 0).isCut(at: .cell))
+        // One that fits is whole, and a page without a limit still has all of the long one.
+        #expect(try await result.cell(row: 0, column: 1) == .scalar(text: String(repeating: "y", count: 5000), kind: .string))
+        #expect(try await result.page(offset: 0, count: 1, structured: false, textLimit: nil).text(row: 0, column: 0)?.utf16.count == bound + 100)
+        await instance.close()
+    }
+
+    /// The most frequent values of a column are for a line each on a card: of texts of megabytes their beginnings
+    /// are kept, marked, and not five whole ones a column for as long as the result is there.
+    @Test func theMostFrequentValuesOfAColumnOfLongTextsAreKeptAsTheirBeginnings() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let bound = LocalStatistics.topValueLength
+        let result = try #require(await session.run("SELECT repeat(chr(97 + (range % 3)::INTEGER), 2000000) AS t, 'short' AS s FROM range(9)", onProgress: nil).result)
+        let top = try await result.statistics.topValues(limit: 5)
+        let long = try #require(top.first { $0.column == 0 })
+        #expect(long.entries.map(\.count) == [3, 3, 3])
+        #expect(long.entries.allSatisfy { ($0.value ?? "").utf16.count == bound + 1 && ($0.value ?? "").hasSuffix("…") })
+        #expect(long.entries.map { $0.value?.first } == ["a", "b", "c"])
+        #expect(top.first { $0.column == 1 }?.entries == [.init(value: "short", count: 9)])
+        await instance.close()
+    }
+
+    /// A number too large for the arithmetic of the Column Explorer costs its own mean and histogram, not the
+    /// cards of every column.
+    @Test func aNumberBeyondTheRangeOfADoubleDoesNotFailTheStatisticsOfEveryColumn() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let result = try #require(await session.run("SELECT range AS a, ('1' || repeat('0', 400))::BIGNUM AS b FROM range(10)", onProgress: nil).result)
+        let summary = try await result.statistics.summary()
+        #expect(summary.count == 2 && summary[0].mean == 4.5 && summary[1].rowCount == 10 && summary[1].mean == nil, "\(summary)")
+        let histograms = try await result.statistics.histograms(binCount: 5)
+        #expect(histograms.first { $0.column == 0 }?.bins.count == 5)
+        await instance.close()
+    }
+
     @Test func columnHeadersJSONAndResultsInMemory() async throws {
         #expect(ResultColumn(name: "c", typeName: "STRUCT(a INTEGER, b VARCHAR, \"c d\" DECIMAL(12,2)[], e MAP(VARCHAR, INTEGER), f DATE)[]", typeClass: .nested).shortTypeName == "STRUCT(a, b, c d, … 5 fields)[]")
         #expect(ResultColumn(name: "c", typeName: "STRUCT(a INTEGER, b VARCHAR)", typeClass: .nested).shortTypeName == "STRUCT(a, b)")

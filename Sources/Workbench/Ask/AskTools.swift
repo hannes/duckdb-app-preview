@@ -397,7 +397,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
     func viewWords(after handle: ResultHandle, sql: String = "") async -> String {
         // (Without a conversation whose files they would be, nothing is made.)
         guard let instance, let own = viewFiles, let operators = handle.profile?.operators else { return "" }
-        let found = AskFileViews.reads(in: operators, home: homeDirectory)
+        var found = AskFileViews.reads(in: operators, home: homeDirectory)
+        // (A Parquet file that was only counted is in no scan: DuckDB had the answer from its footer.)
+        for read in AskFileViews.footerReads(in: operators, of: sql, home: homeDirectory) where !found.contains(where: { $0.plan.source == read.plan.source }) { found.append(read) }
         guard !found.isEmpty else { return "" }
         let known = AskFileViews.names(in: await snapshot())
         var reads = found.filter { read in known[read.plan.source] == nil && !own.contains { read.plan.source.hasPrefix($0 + "/") } }
@@ -1106,20 +1108,48 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
         return nil
     }
 
-    /// DuckDB's error for the reading part of a proposal (bound, nothing run): a function that does not exist, a column
-    /// that is not there. A proposal that would fail when the person runs it is not shown: the model repairs it first
+    /// Everything of a statement that changes something that DuckDB can bind without running anything: its reading
+    /// part, and, for a statement that works on a table that has to be there already (INSERT INTO, ALTER TABLE, DROP
+    /// TABLE or VIEW without IF EXISTS), a look at that table. (A check of a larger model: asked to save rows as a new
+    /// table, it wrote INSERT INTO that table, and the statement was shown with a Run button that could only fail.)
+    static func readingParts(of statement: String) -> [String] {
+        var text = statement.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix(";") { text = String(text.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let part = readingPart(of: text) { return [part] }
+        func match(_ pattern: String, in text: String) -> [String]? {
+            guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+                  let found = expression.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else { return nil }
+            return (1..<found.numberOfRanges).map { found.range(at: $0).location == NSNotFound ? "" : (text as NSString).substring(with: found.range(at: $0)) }
+        }
+        if let parts = match("^INSERT\\s+(?:OR\\s+(?:REPLACE|IGNORE)\\s+)?INTO\\s+([^\\s(]+)(?:\\s+AS\\s+\\w+)?\\s*(?:\\([^)]*\\)\\s*)?(?:BY\\s+(?:NAME|POSITION)\\s+)?(.*)$", in: text) {
+            var out = ["SELECT 1 FROM " + parts[0]]
+            // What it inserts, when that is a query (without what follows a query only in an INSERT).
+            if match("^(SELECT|FROM|WITH)\\b", in: parts[1]) != nil {
+                out.append(match("^(.*?)\\s+(?:ON\\s+CONFLICT|RETURNING)\\b.*$", in: parts[1])?[0] ?? parts[1])
+            }
+            return out
+        }
+        if let parts = match("^ALTER\\s+TABLE\\s+(?!IF\\s+EXISTS\\b)([^\\s(]+)", in: text) { return ["SELECT 1 FROM " + parts[0]] }
+        if let parts = match("^DROP\\s+(?:TABLE|VIEW)\\s+(?!IF\\s+EXISTS\\b)([^\\s(]+)", in: text) { return ["SELECT 1 FROM " + parts[0]] }
+        return []
+    }
+
+    /// DuckDB's error for the reading parts of a proposal (bound, nothing run): a function that does not exist, a column
+    /// that is not there, a table to insert into that is not there. A proposal that would fail when the person runs it is not shown: the model repairs it first
     /// (evaluation: COPY (SELECT * FROM read_csv_gzip(...)) was offered with a Run button).
     func proposalError(_ statement: String) async -> String? {
-        guard let session, let reading = AskTools.readingPart(of: statement) else { return nil }
-        // DESCRIBE binds the query and runs nothing (of a file it reads the beginning, as any look at it does).
-        let describe = "DESCRIBE " + reading
+        guard let session else { return nil }
         var error: String?
-        switch await session.run(describe, options: RunOptions(readOnly: true), onProgress: nil).status {
-        case .result(let handle): handle.dispose()
-        case .failed(let failure):
-            if failure.isReadOnlyRefusal { error = await unknownFunctionWords(for: failure, session: session) }
-            else { error = AskSQL.words(for: failure, in: describe, shownAs: reading) }
-        default: break
+        for reading in AskTools.readingParts(of: statement) where error == nil {
+            // DESCRIBE binds the query and runs nothing (of a file it reads the beginning, as any look at it does).
+            let describe = "DESCRIBE " + reading
+            switch await session.run(describe, options: RunOptions(readOnly: true), onProgress: nil).status {
+            case .result(let handle): handle.dispose()
+            case .failed(let failure):
+                if failure.isReadOnlyRefusal { error = await unknownFunctionWords(for: failure, session: session) }
+                else { error = AskSQL.words(for: failure, in: describe, shownAs: reading) }
+            default: break
+            }
         }
         guard let error else { return nil }
         return "Not shown to the person: this statement would fail when it is run. DuckDB says about its reading part:\n" + error

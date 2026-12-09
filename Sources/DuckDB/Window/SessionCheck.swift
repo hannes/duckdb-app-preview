@@ -94,6 +94,9 @@ extension Shots {
 
     static func sessionCheck(_ phase: String, _ options: Options) async throws {
         if phase == "behaviours" { return try await behaviourCheck(options) }
+        if phase == "locked-results" { return try await lockedResultsCheck(options) }
+        if phase == "terminal" { return try await terminalCheck(options) }
+        if phase.hasPrefix("long-conversation") { return try await longConversationCheck(Int(phase.split(separator: ":").dropFirst().first ?? "") ?? 300, options) }
         if phase.hasPrefix("quit-timing") { return try await quitTiming(String(phase.split(separator: ":").dropFirst().first ?? ""), options) }
         let expectationFile = options.home.appendingPathComponent("session-check.json")
         let coordinator = try coordinator(options, keepingFrames: phase == "verify" || phase.hasPrefix("quit-at-once"))

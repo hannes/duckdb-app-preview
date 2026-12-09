@@ -418,7 +418,7 @@ struct GuideBuilder {
                 symbol.opacity = plan.opacity?.number(v) ?? plan.symbolOpacity ?? 1
                 symbol.strokeWidth = strokeWidth
                 symbol.size = symbolSize(v)
-                symbol.shape = plan.shape.flatMap { s in s.domain.firstIndex(of: v).map { s.outputs[$0 % s.outputs.count] } } ?? plan.symbolType
+                symbol.shape = plan.shape.flatMap { s in s.place(of: v).map { s.outputs[$0 % s.outputs.count] } } ?? plan.symbolType
                 var label = SceneItem()
                 label.x = offset + 4
                 label.y = size * 0.5

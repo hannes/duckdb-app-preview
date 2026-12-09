@@ -56,6 +56,37 @@ private let counted = MockScript([query("SELECT count(*) AS n FROM orders"), .sa
 }
 
 @Suite @MainActor struct SeveralConversationsInOneWindow {
+    /// A conversation that was kept damaged (a value of another kind where one is expected, by a later build or
+    /// by a hand) does not take the window's query tabs with it: what of it can be read is read.
+    @Test func aConversationThatWasKeptDamagedDoesNotTakeTheQueryTabsWithIt() throws {
+        var turn = AskTurn(question: "How many orders?", askedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        turn.state = .finished
+        var workspace = PersistedTabs(tabs: [PersistedTab(number: 1, text: "SELECT 'kept'")], selected: 0, nextNumber: 2)
+        workspace.ask = PersistedConversation(turns: [turn])
+        workspace.askTabs = [PersistedConversation(turns: [turn]), PersistedConversation(turns: [turn])]
+        workspace.askClosed = [PersistedConversation(turns: [turn])]
+        var keys = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(workspace)) as? [String: Any])
+        var ask = try #require(keys["ask"] as? [String: Any])
+        ask["id"] = "not an id"
+        ask["subjects"] = 7
+        ask["draft"] = ["a", "b"]
+        ask["nextResult"] = "two"
+        ask["queued"] = "waiting"
+        ask["title"] = 3
+        ask["unseen"] = "yes"
+        ask["version"] = "one"
+        keys["ask"] = ask
+        var tabs = try #require(keys["askTabs"] as? [[String: Any]])
+        tabs[0]["turns"] = ["not": "a list"]
+        keys["askTabs"] = tabs
+        keys["askClosed"] = [5, "words"]
+        let read = try JSONDecoder().decode(PersistedTabs.self, from: try JSONSerialization.data(withJSONObject: keys))
+        #expect(read.tabs.map(\.text) == ["SELECT 'kept'"])
+        #expect(read.ask?.turns.map(\.question) == ["How many orders?"] && read.ask?.subjects == nil && read.ask?.draft == nil)
+        #expect(read.askTabs?.map(\.turns.count) == [0, 1])
+        #expect(read.askClosed?.isEmpty != false)
+    }
+
     @Test func aNewConversationIsATabOfItsOwnAfterTheSelectedOne() async throws {
         let (_, window) = try await mockWindow()
         let assistant = asking(window, counted)

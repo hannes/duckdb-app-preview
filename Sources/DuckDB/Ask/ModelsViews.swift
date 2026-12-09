@@ -17,7 +17,7 @@ final class ModelRowView: NSView {
     private let facts = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let origin = WorkbenchTheme.label(size: 12, color: .tertiaryLabelColor)
     private let status = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Download of the model")
     private lazy var primary = NSButton(title: "", target: self, action: #selector(primaryAction(_:)))
     private lazy var secondary = NSButton(title: "", target: self, action: #selector(secondaryAction(_:)))
     private let prominent: Bool
@@ -39,7 +39,10 @@ final class ModelRowView: NSView {
         status.lineBreakMode = .byWordWrapping
         status.maximumNumberOfLines = 3
         origin.lineBreakMode = .byWordWrapping
-        origin.maximumNumberOfLines = 2
+        origin.maximumNumberOfLines = 3
+        // (The sizes fit on one line; should a publisher's name ever be long, they go on to a second instead of being cut.)
+        facts.lineBreakMode = .byWordWrapping
+        facts.maximumNumberOfLines = 2
         // (Bytes counted up do not make the line jiggle.)
         status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         for button in [primary, secondary] { button.bezelStyle = .rounded; button.controlSize = prominent ? .large : .regular }
@@ -67,8 +70,7 @@ final class ModelRowView: NSView {
         summary.stringValue = row.entry.summary
         summary.isHidden = row.entry.summary.isEmpty
         facts.stringValue = row.entry.publisher + " · " + row.facts
-        origin.stringValue = row.origin ?? ""
-        origin.isHidden = row.origin == nil
+        origin.stringValue = row.terms
         status.stringValue = row.status
         status.isHidden = row.status.isEmpty
         var isFailure = false
@@ -185,6 +187,7 @@ final class ModelsViewController: NSViewController {
     private var order: [String] = []
     private let memory = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let message = WorkbenchTheme.label(size: 12, color: .systemRed)
+    private var saidProblem = false
     /// As a sheet: a Done button that ends it.
     var onDone: (() -> Void)?
     private var token: UUID?
@@ -228,6 +231,15 @@ final class ModelsViewController: NSViewController {
 
     private func refresh() {
         memory.stringValue = setup.memoryLine
+        // Why a model could not be removed stands where a file that could not be imported is said.
+        if let problem = setup.problem {
+            message.stringValue = problem
+            message.isHidden = false
+            saidProblem = true
+        } else if saidProblem {
+            message.isHidden = true
+            saidProblem = false
+        }
         let ids = setup.rows.map(\.id)
         if ids != order {
             for view in list.arrangedSubviews { list.removeArrangedSubview(view); view.removeFromSuperview() }

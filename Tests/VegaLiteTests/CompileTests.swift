@@ -116,6 +116,95 @@ func texts(_ scene: Scene, role: String) -> [String] {
     #expect(empty.notes == ["there are no rows to draw"] && marks(empty).isEmpty)
 }
 
+@Test func aLogarithmicScaleDrawsWhatItHasAPlaceFor() throws {
+    let columns: [DataTable.Column] = [.init(name: "region", kind: .text), .init(name: "revenue", kind: .number)]
+    func table(_ values: [Double]) -> DataTable {
+        DataTable(columns: columns, rows: values.enumerated().map { ["region": .string("r\($0.offset)"), "revenue": .number($0.element)] })
+    }
+    // Bars: from the low end of the axis, not stacked on a zero the scale does not have.
+    let bars = try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "revenue", "type": "quantitative", "scale": {"type": "log"}}}}"#, data: table([10, 1000, 100_000]))
+    #expect(bars.summary == "bar, x = region, y = revenue, 3 marks")
+    // A zero and a value below it have no place: the others are drawn.
+    let points = try Chart.compile(json: #"{"mark": "point", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "revenue", "type": "quantitative", "scale": {"type": "log"}}}}"#, data: table([0, 10, 1000, -5]))
+    #expect(marks(points).count == 2)
+    // Only values below zero: those.
+    let below = try Chart.compile(json: #"{"mark": "point", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "revenue", "type": "quantitative", "scale": {"type": "log"}}}}"#, data: table([-10, -1000, 0]))
+    #expect(marks(below).count == 2)
+    // A size that has no place is no size (and no number that cannot be one).
+    let sized = try Chart.compile(json: #"{"mark": "text", "encoding": {"text": {"field": "region"}, "x": {"field": "region", "type": "nominal"}, "size": {"field": "revenue", "type": "quantitative", "scale": {"type": "log"}}}}"#, data: table([0, 10, 1000]))
+    #expect(sized.summary.hasPrefix("text"))
+    #expect(EstimatedTextMeasurer().width(of: "abc", fontSize: .nan, bold: false) == 0 && EstimatedTextMeasurer().width(of: "abc", fontSize: .infinity, bold: false) == 0)
+    #expect(EstimatedTextMeasurer().width(of: "abc", fontSize: 10, bold: false) == 24)
+    // Asked for in words, stacking on such a scale is said.
+    #expect(throws: ChartError.self) {
+        try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "region"}, "y": {"field": "revenue", "type": "quantitative", "stack": "zero", "scale": {"type": "log"}}}}"#, data: table([10, 100]))
+    }
+}
+
+@Test func stackedAreasOfThousandsOfGroupsAreSaidNotFilledIn() throws {
+    let columns: [DataTable.Column] = [.init(name: "d", kind: .number), .init(name: "c", kind: .text), .init(name: "v", kind: .number)]
+    let spec = #"{"mark": "area", "encoding": {"x": {"field": "d", "type": "quantitative"}, "y": {"field": "v", "type": "quantitative"}, "color": {"field": "c", "type": "nominal"}}}"#
+    let many = DataTable(columns: columns, rows: (0..<1_000).map { ["d": .number(Double($0)), "c": .string("c\($0)"), "v": .number(1)] })
+    let began = Date()
+    #expect(throws: ChartError.tooManyRows(count: 1_000_000, limit: 50_000)) { try Chart.compile(json: spec, data: many) }
+    #expect(Date().timeIntervalSince(began) < 5)
+    // Some groups at some places: filled in and drawn.
+    let some = DataTable(columns: columns, rows: (0..<200).map { ["d": .number(Double($0 % 50)), "c": .string("c\($0 % 7)"), "v": .number(1)] })
+    #expect(try Chart.compile(json: spec, data: some).summary.contains("7 areas"))
+}
+
+@Test func wholeNumbersBeyondWhatADoubleHoldsStayApartAsCategories() throws {
+    // Identifiers of 16 digits and more: two that are one apart are the same Double.
+    let table = DataTable(columns: [.init(name: "id", kind: .number), .init(name: "n", kind: .number)],
+                          cells: [["9007199254740992", "1"], ["9007199254740993", "2"], ["12", "3"], ["-170141183460469231731687303715884105727", "4"], ["9007199254740992", "5"]])
+    let bars = try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "id", "type": "nominal"}, "y": {"field": "n", "type": "quantitative", "aggregate": "sum"}}}"#, data: table)
+    #expect(marks(bars).count == 4)
+    let said = marks(bars).compactMap(\.description).joined(separator: " | ")
+    #expect(said.contains("9007199254740993") && said.contains("9007199254740992"), "\(said)")
+    // In their order as numbers, and still numbers where a number is asked for.
+    #expect([DataValue.string("9007199254740993"), .number(12), .string("-170141183460469231731687303715884105727"), .string("9007199254740992"), .string("10000000000000000000")]
+        .sorted(by: DataValue.ascending).map(\.text) == ["-170141183460469231731687303715884105727", "12", "9007199254740992", "9007199254740993", "10000000000000000000"])
+    let points = try Chart.compile(json: #"{"mark": "point", "encoding": {"x": {"field": "id", "type": "quantitative"}, "y": {"field": "n", "type": "quantitative"}}}"#, data: table)
+    #expect(marks(points).count == 5)
+    // What a Double holds exactly is a number as before.
+    #expect(DataTable(columns: [.init(name: "id", kind: .number)], cells: [["9007199254740992"], ["1e300"], ["4503599627370496.5"], ["18014398509481984"]]).rows.map { $0["id"] }
+        == [.number(9007199254740992), .number(1e300), .number(4503599627370496.5), .number(18014398509481984)])
+}
+
+@Test func valuesThatAreNoNumberAreOneCategory() throws {
+    let table = DataTable(columns: [.init(name: "x", kind: .number), .init(name: "n", kind: .number)],
+                          rows: [["x": .number(.nan), "n": .number(1)], ["x": .number(.nan), "n": .number(2)], ["x": .number(1), "n": .number(3)], ["x": .number(.nan), "n": .number(4)]])
+    let bars = try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "x", "type": "nominal"}, "y": {"field": "n", "type": "quantitative", "aggregate": "sum"}}}"#, data: table)
+    #expect(marks(bars).count == 2)
+    let coloured = try Chart.compile(json: #"{"mark": "point", "encoding": {"x": {"field": "n", "type": "quantitative"}, "y": {"field": "n", "type": "quantitative"}, "color": {"field": "x", "type": "nominal"}}}"#, data: table)
+    #expect(marks(coloured).count == 4)
+    #expect(Set(marks(coloured).map { "\(String(describing: $0.fill)) \(String(describing: $0.stroke))" }).count == 2)
+}
+
+@Test func aValueWithASemicolonInItIsOneLineOfTheReadout() throws {
+    let table = DataTable(columns: [.init(name: "place", kind: .text), .init(name: "n", kind: .number)],
+                          rows: [["place": .string("Delft; the Netherlands"), "n": .number(3)], ["place": .string("Utrecht"), "n": .number(5)]])
+    let scene = try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "place", "type": "nominal"}, "y": {"field": "n", "type": "quantitative"}}}"#, data: table)
+    let lines = SceneHitTester(scene: scene).targets.filter { $0.markName == "marks" }.map(\.lines)
+    #expect(lines.sorted { $0[0] < $1[0] } == [["place: Delft; the Netherlands", "n: 3"], ["place: Utrecht", "n: 5"]])
+    // What is said to someone who cannot see it is one sentence as before.
+    #expect(marks(scene).compactMap(\.description).sorted() == ["place: Delft; the Netherlands; n: 3", "place: Utrecht; n: 5"])
+}
+
+@Test func aColourForEveryRowIsLookedUpAndNotSearchedFor() throws {
+    // As many colours as rows, at the most rows a chart draws: about as quick as without them, and not the square of it.
+    let rows: [DataRow] = (0..<5_000).map { ["d": .number(Double($0)), "c": .string("category number \($0)"), "v": .number(Double($0 % 97))] }
+    let table = DataTable(columns: [.init(name: "d", kind: .number), .init(name: "c", kind: .text), .init(name: "v", kind: .number)], rows: rows)
+    func seconds(_ spec: String) throws -> Double {
+        let began = Date()
+        #expect(try Chart.compile(json: spec, data: table).summary.hasSuffix("5000 marks"))
+        return Date().timeIntervalSince(began)
+    }
+    let plain = try seconds(#"{"mark": "point", "encoding": {"x": {"field": "d", "type": "quantitative"}, "y": {"field": "v", "type": "quantitative"}}}"#)
+    let coloured = try seconds(#"{"mark": "point", "encoding": {"x": {"field": "d", "type": "quantitative"}, "y": {"field": "v", "type": "quantitative"}, "color": {"field": "c", "type": "nominal"}, "shape": {"field": "c", "type": "nominal"}}}"#)
+    #expect(coloured < plain * 4 + 0.2, "\(coloured) s with a colour and a shape for every row, \(plain) s without")
+}
+
 @Test func theSummaryAndTheMarksReadoutsSayWhatIsShown() throws {
     let scene = try Chart.compile(json: #"{"mark": "bar", "encoding": {"x": {"field": "region"}, "y": {"field": "revenue", "aggregate": "sum"}, "color": {"field": "product"}}}"#, data: sales)
     #expect(scene.summary == "bar, x = region, y = Sum of revenue, color = product, 4 marks")

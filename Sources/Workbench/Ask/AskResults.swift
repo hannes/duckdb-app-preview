@@ -255,7 +255,7 @@ public enum AskResults {
         }
         var inCode = false
         var marks: [Mark] = lines.map { line in
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle(); return .none }
+            if TypedTables.isFence(line) { inCode.toggle(); return .none }
             return inCode ? .none : mark(line)
         }
         // The tables: one that is a result goes as a whole; one that is not stays whole, unless every line of it is a row of some result.
@@ -338,7 +338,7 @@ public enum AskResults {
             var shown: Set<String> = []
             var inCode = false
             for line in answer.components(separatedBy: "\n") {
-                if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle() }
+                if TypedTables.isFence(line) { inCode.toggle() }
                 let text = line as NSString
                 let ids = named.matches(in: line, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range(at: 1)).lowercased() }
                 out.append(inCode ? line : named.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: text.length), withTemplate: ""))

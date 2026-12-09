@@ -70,8 +70,14 @@ import Testing
         entry.source = "huggingface.co/example/Slide-Rule-12B-GGUF"
         var row = ModelSetupModel.Row(entry: entry, state: .notDownloaded, isRecommended: true, fits: true, isChosen: false)
         #expect(row.origin == "Downloaded from huggingface.co/example/Slide-Rule-12B-GGUF, then checked against its published checksum.")
+        // The licence stands before it, and stays when the model is here.
+        #expect(row.terms == "Licence: Apache 2.0. Downloaded from huggingface.co/example/Slide-Rule-12B-GGUF, then checked against its published checksum.")
         row.state = .ready
-        #expect(row.origin == nil)
+        #expect(row.origin == nil && row.terms == "Licence: Apache 2.0.")
+        let own = ModelEntry(id: "file-own", name: "Own", publisher: "Imported file", licence: "As its publisher states", downloadBytes: 5_000_000_000, memoryBytes: 7_000_000_000,
+                             recommendedTier: .gb8, contextTokens: 8_192, isImported: true)
+        let imported = ModelSetupModel.Row(entry: own, state: .ready, isRecommended: false, fits: true, isChosen: false)
+        #expect(imported.facts == "5.0 GB on disk · needs 7.0 GB of memory" && imported.terms == "Licence: as its publisher states.")
         #expect(ModelSetupModel.Row(entry: MockModelLibrary.catalogue[1], state: .notDownloaded, isRecommended: true, fits: true, isChosen: false).origin == nil)
     }
 }

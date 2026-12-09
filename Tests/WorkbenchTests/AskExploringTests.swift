@@ -377,6 +377,42 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
         #expect(AskFileFacts.facts(of: folder.path).below == nil)
     }
 
+    /// A check of a larger model: asked to save some rows as a new table, it wrote INSERT INTO that table, which was not
+    /// there, and the statement was shown with a Run button that could only fail.
+    @Test func aProposalThatNamesATableThatIsNotThereIsNotShown() async throws {
+        let scratch = try QAScratch()
+        let (tools, folder) = try await exploring(scratch)
+        let file = "\(folder.path)/ais-2025-07-01.csv"
+        func propose(_ sql: String) async -> ToolResult { await tools.call(ToolCall(id: UUID().uuidString, name: ToolName.proposeStatement, arguments: ["sql": sql])) }
+        // The statement as it was written then (the file is this test's own).
+        let recorded = await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE speed IS NOT NULL;")
+        #expect(recorded.isError && recorded.text.hasPrefix("Not shown to the person") && recorded.text.contains("penguins_clean") && recorded.text.contains("does not exist"), "\(recorded.text)")
+        // The same asked through run_query (refused as a change, and shown from there): not kept for the person either.
+        let asked = ToolCall(id: "c1", name: ToolName.runQuery, arguments: ["sql": "INSERT INTO penguins_clean SELECT * FROM '\(file)'"])
+        let run = await tools.call(asked)
+        #expect(run.isError && run.text.hasPrefix("Not shown to the person") && tools.takeRefused("c1") == nil, "\(run.text)")
+        // What makes the table is shown; and so is an INSERT once the table is there, unless what it reads is wrong.
+        #expect(!(await propose("CREATE TABLE penguins_clean AS SELECT * FROM '\(file)' WHERE speed IS NOT NULL")).isError)
+        if case .failed(let error) = await try #require(tools.session).run("CREATE TABLE penguins_clean AS FROM '\(file)' LIMIT 0", onProgress: nil).status { Issue.record("\(error)") }
+        #expect(!(await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE speed IS NOT NULL;")).isError)
+        #expect(!(await propose("INSERT INTO penguins_clean (mmsi, speed) VALUES (1, 2.5)")).isError)
+        let wrongColumn = await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE velocity > 3")
+        #expect(wrongColumn.isError && wrongColumn.text.contains("velocity"), "\(wrongColumn.text)")
+        // A table to change or to drop has to be there too; "IF EXISTS" says that it need not be.
+        for statement in ["ALTER TABLE penguins_cleaned ADD COLUMN note VARCHAR", "DROP TABLE penguins_cleaned", "INSERT OR REPLACE INTO main.penguins_cleaned BY NAME FROM '\(file)'"] {
+            let result = await propose(statement)
+            #expect(result.isError && result.text.contains("penguins_cleaned"), "\(statement): \(result.text)")
+        }
+        for statement in ["ALTER TABLE penguins_clean ADD COLUMN note VARCHAR", "DROP TABLE penguins_clean", "DROP TABLE IF EXISTS penguins_cleaned", "DROP VIEW IF EXISTS nothing"] {
+            let result = await propose(statement)
+            #expect(!result.isError, "\(statement): \(result.text)")
+        }
+        #expect(AskTools.readingParts(of: "INSERT INTO t (a, b) SELECT 1, 2;") == ["SELECT 1 FROM t", "SELECT 1, 2"])
+        #expect(AskTools.readingParts(of: "INSERT INTO t VALUES (1)") == ["SELECT 1 FROM t"] && AskTools.readingParts(of: "DROP TABLE IF EXISTS t") == [])
+        #expect(AskTools.readingParts(of: "ALTER TABLE s.t RENAME TO u") == ["SELECT 1 FROM s.t"] && AskTools.readingParts(of: "CREATE VIEW v AS SELECT 1 AS x") == ["SELECT 1 AS x"])
+        tools.disposeRemaining()
+    }
+
     /// evaluation: a COPY from read_csv_gzip(...) was shown with a Run button; a count of 4 GB that nobody asked for.
     @Test func aProposalIsBoundBeforeItIsShownAndAnUnaskedCountIsNotRun() async throws {
         let scratch = try QAScratch()

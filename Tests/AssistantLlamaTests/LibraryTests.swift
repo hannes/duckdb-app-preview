@@ -51,10 +51,53 @@ private struct Folders {
         #expect(nine.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf")
         let entries = LlamaCatalogue.models.map(\.entry)
         #expect(Set(entries.map(\.id)).count == entries.count && LlamaCatalogue.models.allSatisfy { $0.sha256.count == 64 })
-        // The 9B is what is offered from 16 GB up; nothing is offered below.
-        for gigabytes: UInt64 in [16, 24, 32, 48, 64] { #expect(ModelChoice.recommended(among: entries, physicalMemory: gigabytes << 30)?.id == "qwen3.5-9b") }
-        #expect(ModelChoice.recommended(among: entries, physicalMemory: 8 << 30) == nil)
         #expect(ModelChoice.isBelowMinimum(try #require(entries.first { $0.id == "qwen3.5-4b" })))
+        // The larger ones, as they were fetched and hashed for the measurement.
+        let middle = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-27b" })
+        #expect(middle.file == "Qwen3.5-27B-Q4_K_M.gguf" && middle.entry.downloadBytes == 16_740_812_704 && middle.entry.recommendedTier == .gb32 && middle.entry.contextTokens == 16_384)
+        #expect(middle.sha256 == "84b5f7f112156d63836a01a69dc3f11a6ba63b10a23b8ca7a7efaf52d5a2d806")
+        #expect(middle.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/resolve/3221f178a6b842d04f1fb42f1c413534adcc0a6a/Qwen3.5-27B-Q4_K_M.gguf")
+        let large = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-35b-a3b" })
+        #expect(large.file == "Qwen3.5-35B-A3B-Q4_K_M.gguf" && large.entry.downloadBytes == 22_016_023_168 && large.entry.recommendedTier == .gb48)
+        #expect(large.sha256 == "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375")
+        #expect(large.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q4_K_M.gguf")
+        // What a model needs is never less than its file (the weights are in memory while it answers), and all are Apache 2.0.
+        for entry in entries { #expect(entry.memoryBytes > entry.downloadBytes && entry.licence == "Apache 2.0" && !entry.summary.isEmpty, "\(entry.id)") }
+    }
+
+    /// Which model the start page offers, by the memory of the Mac: the 9B from 16 GB, as it always was; the 27B from
+    /// 32 GB; the 35B-A3B from 48 GB; nothing below 16 GB.
+    @Test func eachMemorySizeIsOfferedItsModel() {
+        let entries = LlamaCatalogue.models.map(\.entry)
+        let offered: [(UInt64, String?)] = [(8, nil), (16, "qwen3.5-9b"), (18, "qwen3.5-9b"), (24, "qwen3.5-9b"), (32, "qwen3.5-27b"), (36, "qwen3.5-27b"),
+                                            (48, "qwen3.5-35b-a3b"), (64, "qwen3.5-35b-a3b"), (96, "qwen3.5-35b-a3b"), (128, "qwen3.5-35b-a3b")]
+        for (gigabytes, id) in offered {
+            // (A Mac reports a little less than it is sold as.)
+            for memory in [gigabytes << 30, (gigabytes << 30) - 200_000_000] {
+                #expect(ModelChoice.recommended(among: entries, physicalMemory: memory)?.id == id, "\(gigabytes) GB")
+            }
+        }
+        // What is offered leaves the system its share: at most two thirds of the memory of the smallest Mac it is offered on.
+        for entry in entries where !ModelChoice.isBelowMinimum(entry) {
+            #expect(Double(entry.memoryBytes) <= Double(UInt64(entry.recommendedTier.rawValue) << 30) * 2 / 3, "\(entry.id) on \(entry.recommendedTier.title)")
+        }
+    }
+
+    /// The list: a Mac with 16 or 24 GB is shown what it was shown before there were larger models; from 32 GB all of them, the 9B among them.
+    @Test func theListOfAMacHasTheLargerModelsOnlyWhereTheyRun() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        func listed(_ gigabytes: UInt64) async -> [String] { await LlamaModelLibrary(directory: folders.own, physicalMemory: gigabytes << 30).entries().map(\.id) }
+        for gigabytes: UInt64 in [8, 16, 24] { #expect(await listed(gigabytes) == ["qwen3.5-9b", "qwen3.5-4b"], "\(gigabytes) GB") }
+        for gigabytes: UInt64 in [32, 36, 48, 64] { #expect(await listed(gigabytes) == ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"], "\(gigabytes) GB") }
+        // A download of a larger model that was begun (on another Mac's disk, say) is listed, so that it can be given up.
+        let model = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-27b" })
+        try Data("GGUF and some".utf8).write(to: LlamaModelDownload.partialFile(of: model, in: folders.own))
+        let small = LlamaModelLibrary(directory: folders.own, physicalMemory: 16 << 30)
+        #expect(await small.entries().map(\.id) == ["qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"])
+        #expect(await small.state(of: "qwen3.5-27b") == .downloading(received: 13, total: 16_740_812_704, isPaused: true))
+        try await small.delete("qwen3.5-27b")
+        #expect(await small.entries().map(\.id) == ["qwen3.5-9b", "qwen3.5-4b"])
     }
 
     @Test func aFileInAnyOfTheFoldersMakesItsModelReady() async throws {
@@ -108,6 +151,41 @@ private struct Folders {
         try await library.delete("file-my-own-7b")
         #expect(await library.entries().map(\.id) == ["small-1b"])
         #expect(FileManager.default.fileExists(atPath: source.path) && !FileManager.default.fileExists(atPath: folders.own.appendingPathComponent("My-Own-7B.gguf").path))
+    }
+
+    /// A file named like an installed model, with other contents: it is refused, and the installed model is as it was.
+    @Test func aWrongFileNamedLikeAnInstalledModelLeavesThatModelReady() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let library = LlamaModelLibrary(directory: folders.own, catalogue: folders.catalogue(payload: "the real weights"))
+        let good = try folders.gguf(folders.elsewhere.appendingPathComponent("Small-1B-Q4_K_M.gguf"), payload: "the real weights")
+        _ = try await library.importModel(at: good)
+        #expect(await library.state(of: "small-1b") == .ready)
+        let other = folders.elsewhere.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let wrong = try folders.gguf(other.appendingPathComponent("Small-1B-Q4_K_M.gguf"), payload: "the fake weights")
+        await #expect(throws: ModelFailure.self) { try await library.importModel(at: wrong) }
+        #expect(await library.state(of: "small-1b") == .ready)
+        #expect(FileManager.default.contentsEqual(atPath: good.path, andPath: folders.own.appendingPathComponent("Small-1B-Q4_K_M.gguf").path))
+    }
+
+    /// A copy that was cut short (the app ended under it) is under a name of its own: never a model, and gone with the next import.
+    @Test func aCopyThatWasCutShortIsNoModel() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let library = LlamaModelLibrary(directory: folders.own, catalogue: folders.catalogue())
+        try FileManager.default.createDirectory(at: folders.own, withIntermediateDirectories: true)
+        let leftover = folders.own.appendingPathComponent(".My-Own-7B.gguf.importing")
+        try Data("GGUF half of".utf8).write(to: leftover)
+        library.scan()
+        #expect(await library.entries().allSatisfy { $0.id != "file-my-own-7b" })
+        let source = try folders.gguf(folders.elsewhere.appendingPathComponent("My-Own-7B.gguf"), payload: "other weights")
+        _ = try await library.importModel(at: source)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folders.own.path) == ["My-Own-7B.gguf"])
+        // Imported once more over itself: the one that is there is replaced whole.
+        _ = try await library.importModel(at: source)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folders.own.path) == ["My-Own-7B.gguf"])
+        #expect(FileManager.default.contentsEqual(atPath: source.path, andPath: folders.own.appendingPathComponent("My-Own-7B.gguf").path))
     }
 
     @Test func whatIsNoModelFileIsRefused() async throws {

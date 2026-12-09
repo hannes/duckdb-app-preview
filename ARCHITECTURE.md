@@ -25,6 +25,29 @@ macOS 13, arm64 and x86_64. No web views, no third-party editor or grid componen
 | `SHA256Fallback` | `Sources/SHA256Fallback` | SHA-256 where there is no CryptoKit; only Linux imports it | Foundation |
 | `DuckDB` (the app) | `Sources/DuckDB` | AppKit views and the existing terminal | `Workbench`, `DuckDBEngine`, AppKit |
 | `LauncherCore`, `CPty` | as before | The terminal side's logic | – |
+| `PreviewSupport` | `Sources/PreviewSupport` | Quick Look: which of DuckDB's built-in extensions the extension's process registers, a connection for fixed statements with bound values, the time limit | `CDuckDB`, Foundation |
+| `ParquetPreview` | `Sources/ParquetPreview` | Quick Look: the first rows of one Parquet file, with DuckDB locked down | `PreviewSupport` |
+| `SQLPreview` | `Sources/SQLPreview` | Quick Look: a SQL file laid out and coloured as the editor does it; the text is tokenized and parsed, never run | `Workbench`, `DuckDBEngine` (the contract), `PreviewSupport`, `CDuckDB` |
+| `QuickLookViews` | `Sources/QuickLookViews` | Quick Look: the table and the text view | `ParquetPreview`, `SQLPreview`, `LauncherCore` (the colours), AppKit |
+| `QuickLookPreview` | `Sources/QuickLookPreview` | The extension's executable (`Contents/PlugIns/QuickLook.appex`) | `QuickLookViews`, QuickLookUI |
+| `quicklook-check` | `Sources/QuickLookCheck` | The previews' reading as a program: the build's checks, pictures. Not in the bundle | the four above |
+
+DuckDB itself is one dynamic library on the Mac, `libduckdb-app.dylib` in `Contents/Frameworks`
+(`scripts/build-duckdb-dylib.sh` links it from the official static archives and the app's own
+httpfs and fts; it exports the C API only). `CDuckDB` links against it; in development and in
+tests it is loaded from `build/engine/lib`. On Linux the archives are linked statically.
+
+Quick Look (what the Finder shows for a Parquet file and for a SQL file when Space is pressed)
+is an app extension, a process of its own in the App Sandbox, on files somebody else made.
+It must not carry the app's engine there, so `PreviewSupport` and `SQLPreview` are the TWO
+exceptions to the rule below, on purpose. The Parquet preview opens DuckDB in memory, allows
+it the one file, turns external access off, locks the configuration and runs three fixed
+statements with the path bound. The SQL preview uses `Workbench`'s formatter and colouring
+over a syntax object of its own (`SealedSyntax`), which gives the file's text to DuckDB's
+tokenizer, parser and formatter and to nothing that could run it; the head comments of
+`ParquetPreview.swift` and `SealedSyntax.swift` have the whole of it. The extension's process
+registers only core_functions, parquet, icu and autocomplete with DuckDB. Nothing of the app
+imports these targets.
 
 Rules: only `DuckDBEngine` imports `CDuckDB`. Views and `Workbench` talk to
 `DuckDBEngine/Contract` and nothing else of the engine; they take an `Engine` from outside
@@ -470,7 +493,8 @@ llama.cpp's `llama-server`, bundled at `Contents/Helpers/llama-server`
 entitlements). `LlamaHelper` starts it lazily with the chosen GGUF file on 127.0.0.1, on a
 port the system hands out, with a key made for each launch, offline; restarts it when it
 died; stops it when idle for five minutes, at quit, and (a watcher) when the app dies.
-`LlamaModelLibrary` is the catalogue (Qwen3.5 9B from 16 GB; the 4B below the minimum) and
+`LlamaModelLibrary` is the catalogue (Qwen3.5 9B from 16 GB, 27B from 32 GB, 35B-A3B from
+48 GB; the 4B below the minimum; what each was measured to need is in the comment there) and
 the files in `~/Library/Application Support/DuckDB/Models` (Import… copies a GGUF file
 there; Download fetches a catalogue model, below). `AskServices.forApp` plugs it in
 (`Sources/DuckDB/AssistantLlama/LlamaServices.swift`).
@@ -610,6 +634,10 @@ Which model is offered and chosen is the app's (`ModelChoice`, `ModelSetupModel`
 reaches and that needs at most three quarters of its memory, and never one below the 16 GB
 tier (`ModelChoice.minimumTier`: the 8 GB tier's model was measured too weak). A smaller
 Mac is told so plainly and offered nothing; the SQL editor and the terminal work as always.
+The tiers are 8, 16, 32, 48 and 64 GB (`MemoryTier`; a Mac is of the tier at or below its
+memory). The models for a larger Mac than the 16 GB tier's are listed only where they fit
+(`ModelChoice.listed`), or where their file is: a Mac with 16 or 24 GB is shown the 9B and
+the 4B and nothing it cannot run, a Mac from 32 GB up all four, the 9B among them.
 
 ### A turn, and what is kept
 
@@ -741,6 +769,16 @@ line with the step and Cancel. A dropped CSV, Parquet or JSON file or folder bec
 something to ask about (`AskSubject`). `QuestionTextSource` is the hook for a text source
 other than the keyboard (voice, through a `VoiceInput` contract).
 
+"Columns" under a result opens the Column Explorer of that result in a popover (`AskDataView.showStatistics`).
+Its `StatisticsModel` computes only while it is told that it is on screen (`isActive`), so the result's view says
+so for as long as the popover is open and takes it back when the popover closes, however it closes: a click
+beside it, the answer going away (asked again, another conversation in front, the window closing), the surface
+being hidden, or the result's rows being let go of (rows that are kept anew while it is open are what it shows next). What was being computed for a closed popover is
+cancelled. A click on a card selects that column in the result's rows, and the column that is selected there is
+the card that is marked. `--render-shots <dir> --ask --only columns` holds, on DuckDB itself, that the cards of
+the result of an earlier step, of an answer's last result and of an earlier turn's results get their numbers,
+and draws the open explorer.
+
 `DuckDB --render-shots <dir> --ask --home <dir>` draws the scenes on DuckDB itself.
 
 ### One Open for files, folders and databases
@@ -827,6 +865,17 @@ of a view that is not there, and what it is told does not change within a turn. 
 reads a view, the advice that gives the reader with options has the file's path (`AskFileViews.sources(namedIn:)`).
 The model's statements are read-only in `files` as everywhere. `--ask` makes the views for `drop:<path>` and for a path in a question the same way.
 `--render-shots <dir> --ask --only views` draws it.
+
+The sidebar is the window's, whichever surface is up: while a window asks it is hidden as long as the catalog has
+nothing (`SidebarVisibility`) and comes by itself with the first thing to show, which the attached database of the
+views is. A database that is attached after the sidebar's first look stands there folded shut, so the first time
+that database holds a view its row is opened, with its schema (`FileViewsReveal`, asked by the window with every
+catalog; `SidebarViewController.show(_:current:opening:)`): the views are listed as they are made. Once for a
+window: from then on the row is the person's, folded shut it stays shut whatever views come later, and the session
+keeps both what is open and that this was done (`PersistedTabs.sidebarFilesOpened`), so a window comes back with
+the rows as they were left. Opening the row selects nothing and takes no keyboard focus, and the list stands where
+it stood unless nothing is selected and the row is out of sight. Tests: `FileViewsRevealTests`, and
+`AskFileViewsTests` on DuckDB itself; the `views` scene holds it in the window, and that a row folded shut stays shut.
 
 The start page of a conversation (`Sources/DuckDB/Ask/AskStartPage.swift`; a model is ready
 and nothing has been asked: a new, empty conversation tab shows it too) is, from the top: the

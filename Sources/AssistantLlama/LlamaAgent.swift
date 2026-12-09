@@ -289,7 +289,7 @@ extension LlamaAssistant {
         for attempt in 0..<2 {
             let endpoint: LlamaEndpoint
             do {
-                endpoint = try await helper.ready(model: model.file, context: model.contextTokens) { yield(.status("Loading \(model.name)…")) }
+                endpoint = try await helper.ready(model: model.file, context: model.contextTokens, holding: true) { yield(.status("Loading \(model.name)…")) }
             } catch {
                 throw AgentFailure.ended(Task.isCancelled ? .cancelled : .failed((error as? AssistantError) ?? .runtime(error.localizedDescription)))
             }

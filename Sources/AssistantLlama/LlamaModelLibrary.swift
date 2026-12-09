@@ -38,17 +38,58 @@ public struct LlamaCatalogueModel: Sendable, Equatable {
 }
 
 public enum LlamaCatalogue {
-    /// What is offered. Sizes, commits and hashes are the measurement experiment's manifest.
-    /// Only models that were measured are here: the 9B is the smallest whose statements are
-    /// right often enough (71% of 62 questions with the repair loop), and it is recommended
-    /// from 16 GB up; nothing larger has been measured yet, so the 32 and 64 GB tiers have
-    /// no model of their own and are offered the 9B too. The 4B is listed for what it is:
-    /// below the minimum (45%).
+    /// What is offered, the largest first. Sizes, commits and hashes are the measurement
+    /// experiment's manifest. Only models that were measured are here: the 9B is the smallest
+    /// whose statements are right often enough (71% of 62 questions with the repair loop), and
+    /// it is recommended from 16 GB up. The 4B is listed for what it is: below the minimum (45%).
+    ///
+    /// The two larger ones were measured beside the 9B on one Mac (M5 Pro, 48 GB), with the
+    /// app's helper started as the app starts it, on the eight requests of one conversation
+    /// about the sample data (a file question, a follow-up, a chart, a write):
+    ///
+    ///                file      in memory   context   loads in   first word   words a second
+    ///     9B         5.7 GB    7.0 GB      16K       1.6 s      5.4 s        16 (44 tokens)
+    ///     27B        16.7 GB   19.7 GB     16K       7.0 s      19.0 s       5 (15 tokens)
+    ///     35B-A3B    22.0 GB   23.7 GB     32K       8.6 s      3.5 s        30 (67 tokens)
+    ///
+    /// "In memory" is the most the helper had resident with its context full: the file, which
+    /// is mapped and has to stay in memory for the model to answer at speed, and what the
+    /// helper allocates beside it (1.3, 2.9 and 1.7 GB). `memoryBytes` is that with a little
+    /// room. "First word" is the first question after loading, when 5,500 tokens of
+    /// instructions are read; a later question begins within 0.3 s (35B-A3B) to 1.6 s (27B).
+    ///
+    /// The 27B is a dense model: every word costs all of it, which makes it a third as fast
+    /// as the 9B. Its context stays at 16K (a full 32K context takes it two minutes to read
+    /// and another 1.1 GB). It is offered from 32 GB, where it takes 60% of the memory. The
+    /// 35B-A3B is a mixture of experts that computes with a tenth of itself for each word:
+    /// faster than the 9B, and 32K of context cost it 0.4 GB, so it has them. It is offered
+    /// from 48 GB (47% of the memory); on 32 GB it is listed and can be chosen, not offered.
+    /// Both called the tools in the form the prompts ask for, unchanged. Neither has been
+    /// through the 62 questions: that a larger model is right more often is what is expected
+    /// of it, not something measured here.
     public static let models: [LlamaCatalogueModel] = [
+        LlamaCatalogueModel(
+            entry: ModelEntry(id: "qwen3.5-35b-a3b", name: "Qwen3.5 35B-A3B", publisher: "Alibaba Cloud (GGUF by Unsloth)", licence: "Apache 2.0",
+                              licenceURL: "https://www.apache.org/licenses/LICENSE-2.0", downloadBytes: 22_016_023_168,
+                              // Measured: 23.7 GB with a full 32K context (23.3 GB at 16K).
+                              memoryBytes: 24_000_000_000, recommendedTier: .gb48, contextTokens: 32_768,
+                              summary: "The largest. It works with a part of itself at a time, so it answers as quickly as the 9B.",
+                              source: "huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF"),
+            repository: "unsloth/Qwen3.5-35B-A3B-GGUF", commit: "bc014a17be43adabd7066b7a86075ff935c6a4e2", file: "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            sha256: "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375"),
+        LlamaCatalogueModel(
+            entry: ModelEntry(id: "qwen3.5-27b", name: "Qwen3.5 27B", publisher: "Alibaba Cloud (GGUF by Unsloth)", licence: "Apache 2.0",
+                              licenceURL: "https://www.apache.org/licenses/LICENSE-2.0", downloadBytes: 16_740_812_704,
+                              // Measured: 19.7 GB with a full 16K context.
+                              memoryBytes: 20_500_000_000, recommendedTier: .gb32, contextTokens: 16_384,
+                              summary: "A larger model for a Mac with more memory. Slower: an answer takes about three times as long as the 9B’s.",
+                              source: "huggingface.co/unsloth/Qwen3.5-27B-GGUF"),
+            repository: "unsloth/Qwen3.5-27B-GGUF", commit: "3221f178a6b842d04f1fb42f1c413534adcc0a6a", file: "Qwen3.5-27B-Q4_K_M.gguf",
+            sha256: "84b5f7f112156d63836a01a69dc3f11a6ba63b10a23b8ca7a7efaf52d5a2d806"),
         LlamaCatalogueModel(
             entry: ModelEntry(id: "qwen3.5-9b", name: "Qwen3.5 9B", publisher: "Alibaba Cloud (GGUF by Unsloth)", licence: "Apache 2.0",
                               licenceURL: "https://www.apache.org/licenses/LICENSE-2.0", downloadBytes: 5_680_522_464,
-                              // Measured: 5.6 GB peak footprint with a 16K context; with room for the system's share.
+                              // Measured: 7.0 GB with a full 16K context; with room for the system's share.
                               memoryBytes: 7_500_000_000, recommendedTier: .gb16, contextTokens: 16_384,
                               summary: "The everyday choice: writes careful DuckDB SQL and answers in a few seconds.",
                               source: "huggingface.co/unsloth/Qwen3.5-9B-GGUF"),
@@ -179,7 +220,12 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
 
     public func entries() async -> [ModelEntry] {
         scan()
-        return lock.withLock { catalogue.map(\.entry) + imported }
+        let (here, imported) = lock.withLock { (Set(found.keys), self.imported) }
+        // (A larger model than this Mac can run is listed only when its file, or part of it, is here.)
+        let listed = ModelChoice.listed(catalogue.map(\.entry), physicalMemory: physicalMemory) { entry in
+            here.contains(entry.id) || catalogue.contains { $0.entry.id == entry.id && LlamaModelDownload.size(of: LlamaModelDownload.partialFile(of: $0, in: directory)) > 0 }
+        }
+        return listed + imported
     }
 
     public func state(of id: String) async -> ModelState {
@@ -263,12 +309,25 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
 
     /// Stops the transfer of this model, if there is one, and returns when its file is closed.
     private func stopTransfer(_ id: String) async -> Bool {
-        let transfer = lock.withLock { transfers.removeValue(forKey: id) }
-        guard let transfer else { return false }
+        let (transfer, underWay): ((download: LlamaModelDownload, task: Task<Void, Never>)?, Task<Void, Never>?) = lock.withLock {
+            let transfer = transfers.removeValue(forKey: id)
+            let underWay = stopping[id]
+            if let transfer { stopping[id] = transfer.task }
+            return (transfer, underWay)
+        }
+        guard let transfer else {
+            // Somebody else is stopping it this moment (a pause, and a removal right behind it): its file is
+            // closed when that is done, and not before.
+            await underWay?.value
+            return false
+        }
         transfer.download.cancel()
         await transfer.task.value
+        lock.withLock { if stopping[id] == transfer.task { stopping[id] = nil } }
         return true
     }
+    /// The transfers that are being stopped: taken out of `transfers`, their files not yet closed.
+    private var stopping: [String: Task<Void, Never>] = [:]
 
     /// Stops transferring; the partial file stays, and `download` goes on from its end.
     public func pause(_ id: String) async {
@@ -278,6 +337,9 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         scan()
         publish(id, await state(of: id))
     }
+
+    /// For tests: a transfer of this model is under way that nobody has begun to stop.
+    func hasTransfer(_ id: String) -> Bool { lock.withLock { transfers[id] != nil } }
 
     /// For tests: the download of this model has ended one way or the other.
     func waitForDownload(_ id: String) async {
@@ -292,7 +354,18 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         // (A transfer that was past its last look at a cancel has ended ready, and nobody looked since: its file is there.)
         scan()
         if let model = catalogue.first(where: { $0.entry.id == id }) {
-            try? FileManager.default.removeItem(at: LlamaModelDownload.partialFile(of: model, in: directory))
+            let partial = LlamaModelDownload.partialFile(of: model, in: directory)
+            // This copy's own download has stopped: a lock that is still held is another copy's, which is writing the file.
+            let descriptor = open(partial.path, O_WRONLY | O_CLOEXEC)
+            if descriptor >= 0 {
+                defer { close(descriptor) }
+                guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                    throw ModelFailure.other("Another copy of \(AppName.display) is downloading this model.")
+                }
+                try? FileManager.default.removeItem(at: partial)
+            } else {
+                try? FileManager.default.removeItem(at: partial)
+            }
         }
         let file = lock.withLock { found[id] }
         if let file {
@@ -308,7 +381,7 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
 
     /// A GGUF file the person has: checked (it is a GGUF file; when its name and size are a
     /// catalogue entry's, its SHA-256 too), copied into the app's folder (a clone on APFS:
-    /// no second 6 GB), and ready.
+    /// the gigabytes are not on the disk twice), and ready.
     public func importModel(at file: URL) async throws -> ModelEntry {
         guard file.pathExtension.lowercased() == "gguf" else { throw ModelFailure.unreadable("it is not a GGUF file.") }
         guard let handle = try? FileHandle(forReadingFrom: file) else { throw ModelFailure.unreadable("it cannot be read.") }
@@ -321,24 +394,31 @@ public final class LlamaModelLibrary: ModelLibrary, LlamaModelFiles, @unchecked 
         let known = catalogue.first { $0.file == file.lastPathComponent && $0.entry.downloadBytes == size }
         let id = known?.entry.id ?? Self.importedID(file)
         if let known {
-            publish(id, .verifying, transient: true)
+            // (A model that is installed and ready stays so while another file of its name is looked at, and when
+            // that file turns out to be something else: nothing of the installed one was checked or removed.)
+            let installed = lock.withLock { found[id] != nil }
+            if !installed { publish(id, .verifying, transient: true) }
             let digest = await Task.detached(priority: .utility) { Self.sha256(of: file) }.value
             guard digest == known.sha256 else {
-                publish(id, .failed(.verification, received: 0), transient: true)
+                if !installed { publish(id, .failed(.verification, received: 0), transient: true) }
                 throw ModelFailure.unreadable("it is named like \(known.entry.name) but its contents are different (the checksum does not match).")
             }
         }
         let target = directory.appendingPathComponent(file.lastPathComponent)
+        let partial = directory.appendingPathComponent("." + file.lastPathComponent + ".importing")
         if target.standardizedFileURL.resolvingSymlinksInPath() != file.standardizedFileURL.resolvingSymlinksInPath() {
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-                try FileManager.default.copyItem(at: file, to: target)
-            } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-                publish(id, .notDownloaded)
-                throw ModelFailure.diskFull
+                // Copied under a name no model has (a hidden one, which the folder is never searched for), and given
+                // its name when all of it is there: a copy that is cut short, by a full disk or by the app's end,
+                // is never taken for a model, and the file that was installed before stays until the new one is whole.
+                try? FileManager.default.removeItem(at: partial)
+                try FileManager.default.copyItem(at: file, to: partial)
+                guard rename(partial.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
             } catch {
-                publish(id, .notDownloaded)
+                try? FileManager.default.removeItem(at: partial)
+                publish(id, FileManager.default.fileExists(atPath: target.path) ? .ready : .notDownloaded)
+                if let error = error as? CocoaError, error.code == .fileWriteOutOfSpace { throw ModelFailure.diskFull }
                 throw ModelFailure.other("The file could not be copied: \(error.localizedDescription)")
             }
         }

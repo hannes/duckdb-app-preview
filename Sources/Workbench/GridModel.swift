@@ -1,6 +1,7 @@
 // What the result grid needs besides views: which cells are selected, how a column is sorted,
 // and the selection as text for the clipboard (TSV, CSV, Markdown, SQL).
 import DuckDBEngine
+import CoreGraphics
 import Foundation
 
 public struct GridCell: Hashable, Sendable {
@@ -74,6 +75,17 @@ public struct GridSelection: Equatable, Sendable {
             GridCell(row: min(max(cell.row, 0), rowCount - 1), column: min(max(cell.column, 0), columnCount - 1))
         }
         return GridSelection(anchor: clamp(anchor), focus: clamp(focus))
+    }
+}
+
+public enum GridGutter {
+    /// The width of the column of row numbers for a result of `rowCount` rows: room for its largest number as it
+    /// is written, with the separators of its thousands. (It was sized for the digits alone, and only when the
+    /// columns were made: a run that followed a preview of the same columns kept the preview's narrow column, and
+    /// row 100,000 was shown cut.)
+    public static func width(rowCount: Int) -> CGFloat {
+        let characters = max(3, Words.count(max(1, rowCount)).count)
+        return ceil(CGFloat(characters) * 7.5 + 22)
     }
 }
 
@@ -401,6 +413,8 @@ public struct WholeRows {
 /// DECIMAL or HUGEINT must not pass through a Double); when a number does not parse exactly,
 /// or the result leaves the range of Decimal, the numbers are left out rather than rounded.
 public enum SelectionAggregate {
+    /// 10^38: from here on a Decimal has more digits than it holds, and gives the nearest number it has.
+    private static let beyondExact = Decimal(sign: .plus, exponent: 38, significand: 1)
     public static func summary(values: [String?], numeric: Bool) -> String {
         let present = values.compactMap { $0 }
         var parts = ["count \(Words.count(present.count))"]
@@ -414,8 +428,12 @@ public enum SelectionAggregate {
             }
             numbers.append(number)
         }
+        // (Added so that a sum that does not fit is known: `+` gives it rounded, which is another number.)
         var sum = Decimal(0)
-        for number in numbers { sum += number }
+        for number in numbers {
+            var left = sum, right = number
+            guard NSDecimalAdd(&sum, &left, &right, .plain) == .noError, sum.magnitude < Self.beyondExact else { return parts.joined(separator: " · ") }
+        }
         guard !sum.isNaN else { return parts.joined(separator: " · ") }
         var average = sum / Decimal(numbers.count), rounded = Decimal()
         NSDecimalRound(&rounded, &average, 6, .plain)
@@ -499,8 +517,40 @@ public enum OpenedFile: Equatable, Sendable {
         }
     }
 
-    /// The statement for a data file, with the path as a string literal.
+    /// The statement for a data file, with the path as a string literal. DuckDB reads such a
+    /// path as a pattern: the characters of the name that a pattern would take for something
+    /// else are written so that they are themselves, or another file would be read.
+    ///
+    /// DuckDB chooses a reader by the file's name. A file of text whose name tells it nothing
+    /// (.txt, .dat, .log, no ending at all) is given to the reader of separated values, which
+    /// finds out what separates them: `FROM read_csv('<path>')`. A Parquet file under another
+    /// name (.pq, none) is known by its first bytes: `FROM read_parquet('<path>')`.
     public static func query(for file: URL) -> String {
-        "FROM '" + file.path.replacingOccurrences(of: "'", with: "''", options: .literal) + "';"
+        let literal = "'" + asItself(file.path).replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
+        guard !hasAReaderByName(file), let head = head(of: file) else { return "FROM \(literal);" }
+        if head.starts(with: Array("PAR1".utf8)) { return "FROM read_parquet(\(literal));" }
+        return head.contains(0) ? "FROM \(literal);" : "FROM read_csv(\(literal));"
+    }
+
+    /// The endings DuckDB (2.0) has a reader for after FROM, its own or one it loads; also
+    /// under the ending of a compression.
+    static let endingsWithAReader: Set<String> = ["csv", "tsv", "json", "jsonl", "ndjson", "geojson", "parquet", "xlsx", "avro"]
+
+    static func hasAReaderByName(_ file: URL) -> Bool {
+        var name = file
+        if ["gz", "zst"].contains(name.pathExtension.lowercased()) { name = name.deletingPathExtension() }
+        return endingsWithAReader.contains(name.pathExtension.lowercased())
+    }
+
+    /// The first bytes of a regular file that is there (text has no zero among them).
+    static func head(of file: URL) -> Data? {
+        guard AskFileFacts.isRegularFile(file.path), let handle = FileHandle(forReadingAtPath: file.path) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: 4_096)
+    }
+
+    /// A path in which no character counts as a pattern's.
+    public static func asItself(_ path: String) -> String {
+        path.replacingOccurrences(of: "[", with: "[[]").replacingOccurrences(of: "*", with: "[*]").replacingOccurrences(of: "?", with: "[?]")
     }
 }

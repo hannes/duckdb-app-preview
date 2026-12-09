@@ -41,10 +41,61 @@ public enum DataValue: Hashable, Sendable {
         case (.null, .null): return false
         case (.null, _): return true
         case (_, .null): return false
-        case (.string(let x), .string(let y)): return x.utf16.lexicographicallyPrecedes(y.utf16)
+        case (.string(let x), .string(let y)):
+            // (Two whole numbers too long for a Double, kept as their digits: in their order as numbers.)
+            if let p = wholeNumber(x), let q = wholeNumber(y) {
+                if p.negative != q.negative { return p.negative }
+                let before = p.digits.count != q.digits.count ? p.digits.count < q.digits.count : p.digits.lexicographicallyPrecedes(q.digits)
+                return p.negative ? (!p.digits.elementsEqual(q.digits) && !before) : before
+            }
+            return x.utf16.lexicographicallyPrecedes(y.utf16)
         default:
             if let x = a.number, let y = b.number { return x < y }
             return a.text.utf16.lexicographicallyPrecedes(b.text.utf16)
+        }
+    }
+}
+
+extension DataValue {
+    /// The digits of a whole number of 16 digits or more (what `init(columns:cells:)` keeps as text), without
+    /// leading zeros.
+    static func wholeNumber(_ text: String) -> (negative: Bool, digits: Substring.UTF8View)? {
+        var digits = Substring(text)
+        let negative = digits.hasPrefix("-")
+        if negative { digits = digits.dropFirst() }
+        guard digits.utf8.count >= 16, digits.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+        while digits.utf8.count > 1, digits.hasPrefix("0") { digits = digits.dropFirst() }
+        return (negative, digits.utf8)
+    }
+
+    /// A cell of a column of numbers. A whole number that a Double does not hold exactly (an identifier of
+    /// 16 digits and more, most of all) stays its digits: as a category it is itself and not its neighbour,
+    /// and where a number is asked for it is read as one.
+    static func ofNumber(_ cell: String) -> DataValue {
+        guard let value = Double(cell) else { return .null }
+        if let whole = wholeNumber(cell), value.isFinite, !String(format: "%.0f", abs(value)).utf8.elementsEqual(whole.digits) { return .string(cell) }
+        return .number(value)
+    }
+
+    // Values that are no number are one value, as a category and as a group (they are not equal to themselves
+    // as numbers, and every row would be a category of its own).
+    public static func == (a: DataValue, b: DataValue) -> Bool {
+        switch (a, b) {
+        case (.null, .null): return true
+        case (.number(let x), .number(let y)), (.date(let x), .date(let y)): return x == y || (x.isNaN && y.isNaN)
+        case (.string(let x), .string(let y)): return x == y
+        case (.bool(let x), .bool(let y)): return x == y
+        default: return false
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .null: hasher.combine(0)
+        case .number(let x): hasher.combine(1); hasher.combine(x.isNaN ? Double.nan.bitPattern : (x == 0 ? 0 : x.bitPattern))
+        case .string(let x): hasher.combine(2); hasher.combine(x)
+        case .bool(let x): hasher.combine(3); hasher.combine(x)
+        case .date(let x): hasher.combine(4); hasher.combine(x.isNaN ? Double.nan.bitPattern : (x == 0 ? 0 : x.bitPattern))
         }
     }
 }
@@ -87,7 +138,7 @@ public struct DataTable: Sendable, Equatable {
             for (i, column) in columns.enumerated() {
                 guard i < row.count, let cell = row[i] else { out[column.name] = .null; continue }
                 switch column.kind {
-                case .number: out[column.name] = Double(cell).map(DataValue.number) ?? .null
+                case .number: out[column.name] = DataValue.ofNumber(cell)
                 case .date: out[column.name] = date.parseLocal(cell).map(DataValue.date) ?? .string(cell)
                 case .boolean: out[column.name] = .bool(cell == "true")
                 case .text, .other: out[column.name] = .string(cell)

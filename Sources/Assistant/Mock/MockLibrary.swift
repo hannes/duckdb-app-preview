@@ -23,6 +23,8 @@ public final class MockModelLibrary: ModelLibrary, @unchecked Sendable {
     public var bytesPerSecond: Int64?
     /// The download of this model stops with a network failure when it reaches this many bytes, once.
     public var failAt: [String: Int64] = [:]
+    /// A model that cannot be removed, and why.
+    public var cannotDelete: [String: ModelFailure] = [:]
     /// The download of this model ends in a file that does not verify.
     public var corrupt: Set<String> = []
     /// How long "verifying" lasts.
@@ -123,6 +125,7 @@ public final class MockModelLibrary: ModelLibrary, @unchecked Sendable {
     }
 
     public func delete(_ id: String) async throws {
+        if let failure = lock.withLock({ cannotDelete[id] }) { throw failure }
         let task: Task<Void, Never>? = lock.withLock { transfers.removeValue(forKey: id) }
         task?.cancel()
         await task?.value

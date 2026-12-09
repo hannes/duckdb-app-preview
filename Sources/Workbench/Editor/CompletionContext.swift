@@ -52,7 +52,7 @@ public struct CompletionContext: Sendable, Equatable {
         if let index = snapshot.tokenIndex(at: cursor, touchingEnd: true) {
             let token = snapshot.tokens[index]
             if token.kind == .identifier, text.character(at: token.range.lowerBound) == 0x22, cursor > token.range.lowerBound,
-               cursor < token.range.upperBound || !(token.range.count >= 2 && text.character(at: token.range.upperBound - 1) == 0x22) {
+               cursor < token.range.upperBound || !SyntaxSnapshot.isClosed(quoted: snapshot.lexeme(token)) {
                 return nil
             }
         }
@@ -64,10 +64,15 @@ public struct CompletionContext: Sendable, Equatable {
             var nameStart = end
             if nameStart > 0, text.character(at: nameStart - 1) == 0x22 {
                 nameStart -= 1
-                while nameStart > 0, text.character(at: nameStart - 1) != 0x22 { nameStart -= 1 }
+                // Back to the quote that opens it: a quote written twice on the way is a quote of the name.
+                while true {
+                    while nameStart > 0, text.character(at: nameStart - 1) != 0x22 { nameStart -= 1 }
+                    guard nameStart > 1, text.character(at: nameStart - 2) == 0x22 else { break }
+                    nameStart -= 2
+                }
                 guard nameStart > 0 else { break }
                 nameStart -= 1
-                qualifier.insert(text.substring(with: NSRange(location: nameStart + 1, length: end - nameStart - 2)), at: 0)
+                qualifier.insert(text.substring(with: NSRange(location: nameStart + 1, length: end - nameStart - 2)).replacingOccurrences(of: "\"\"", with: "\"", options: .literal), at: 0)
             } else {
                 while nameStart > 0, isWordUnit(text.character(at: nameStart - 1)) { nameStart -= 1 }
                 guard nameStart < end else { break }

@@ -93,6 +93,8 @@ public struct PersistedTabs: Codable, Equatable, Sendable {
     /// The sidebar: the rows that were open (as paths of names) and the selected one.
     public var sidebarExpanded: [[String]]?
     public var sidebarSelection: [String]?
+    /// The sidebar has opened the database of the files' views by itself once (`FileViewsReveal`); `nil` when it has not.
+    public var sidebarFilesOpened: Bool?
     /// The window's conversation with the assistant (Ask/AskTurn.swift); `nil` when there is none.
     /// With several conversations (below) it is the selected one: what a build that knows one shows.
     public var ask: PersistedConversation?
@@ -121,6 +123,32 @@ public struct PersistedTabs: Codable, Equatable, Sendable {
         self.selected = selected
         self.nextNumber = nextNumber
         self.database = database
+    }
+
+    /// The conversations are read for what of them can be read: one that was kept damaged is left out (or read
+    /// without what is damaged in it) and does not take the query tabs beside it with it.
+    public init(from decoder: Decoder) throws {
+        struct Readable: Decodable {
+            var conversation: PersistedConversation?
+            init(from decoder: Decoder) throws { conversation = ReadLosses.lenient(decoder) { try PersistedConversation(from: decoder) } }
+        }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        tabs = try values.decode([PersistedTab].self, forKey: .tabs)
+        selected = try values.decode(Int.self, forKey: .selected)
+        nextNumber = try values.decode(Int.self, forKey: .nextNumber)
+        database = try values.decodeIfPresent(String.self, forKey: .database)
+        closed = try values.decodeIfPresent([PersistedTab].self, forKey: .closed)
+        attachments = try values.decodeIfPresent([PersistedAttachment].self, forKey: .attachments)
+        instanceState = try values.decodeIfPresent(SessionState.self, forKey: .instanceState)
+        sidebarExpanded = try values.decodeIfPresent([[String]].self, forKey: .sidebarExpanded)
+        sidebarSelection = try values.decodeIfPresent([String].self, forKey: .sidebarSelection)
+        sidebarFilesOpened = try? values.decodeIfPresent(Bool.self, forKey: .sidebarFilesOpened)
+        ask = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Readable.self, forKey: .ask) }?.conversation
+        askTabs = ReadLosses.lenient(decoder) { try values.decodeIfPresent([Readable].self, forKey: .askTabs) }?.compactMap(\.conversation)
+        askSelected = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Int.self, forKey: .askSelected) }
+        askClosed = ReadLosses.lenient(decoder) { try values.decodeIfPresent([Readable].self, forKey: .askClosed) }?.compactMap(\.conversation)
+        if let count = askTabs?.count, let chosen = askSelected, !(0..<max(count, 1)).contains(chosen) { askSelected = 0 }
     }
 }
 
@@ -183,9 +211,37 @@ public final class TabStore: @unchecked Sendable {
         directory.appendingPathComponent(key + ".json")
     }
 
+    /// Where the files of earlier versions go once their tabs are the session's.
+    static let takenFolder = "Taken"
+
     public func load(_ key: String) -> PersistedTabs? {
-        if let backing, let found = backing.workspace(key) { return found }
-        return legacy(key)
+        guard let backing else { return legacy(key) }
+        if let found = backing.workspace(key) { return found }
+        // The first time since a version before the session store: its tabs are the session's
+        // from here on. The file is not read a second time, or what it holds would come back
+        // as it was then whenever the session lets go of this workspace.
+        guard let old = legacy(key) else { return nil }
+        backing.setWorkspace(old, for: key)
+        setAside(key)
+        return old
+    }
+
+    /// The file of an earlier version for this key is moved out of the way, into a folder
+    /// beside it. Nothing is removed: it holds texts of the person's.
+    public func setAside(_ key: String) {
+        let file = url(key)
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        let folder = directory.appendingPathComponent(Self.takenFolder, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var target = folder.appendingPathComponent(key + ".json")
+        var number = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = folder.appendingPathComponent("\(key) \(number).json")
+            number += 1
+        }
+        do { try FileManager.default.moveItem(at: file, to: target) } catch {
+            NSLog("DuckDB: could not set aside %@: %@", file.path, error.localizedDescription)
+        }
     }
 
     /// What a version before the session store wrote for this key (one file per database), if anything.

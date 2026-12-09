@@ -244,7 +244,9 @@ public enum EditorCommands {
         guard offset == token.range.upperBound else { return false }
         if token.kind == .comment { return text.hasPrefix("--") ? !(text.hasSuffix("\n") || text.hasSuffix("\r")) : !(text.utf16.count >= 4 && text.hasSuffix("*/")) }
         guard text.utf16.count >= 2, let first = text.first, let last = text.last else { return true }
-        return !(last == first || (first != "'" && first != "\"" && (last == "'" || text.hasSuffix("$$"))))
+        // (In quotes: closed when the quotes at its end are not a quote of the text written twice.)
+        if first == "'" || first == "\"" { return !SyntaxSnapshot.isClosed(quoted: text) }
+        return !(last == first || last == "'" || text.hasSuffix("$$"))
     }
 
     /// How many more of `open` than of `close` the statement at `offset` has, outside strings and comments.
@@ -318,6 +320,26 @@ public enum EditorCommands {
             return nil
         }
         return TextEdit(range: NSRange(location: cursor - 1, length: 2), replacement: "", selection: NSRange(location: cursor - 1, length: 0))
+    }
+
+    /// Backspace at the beginning of a line (behind white space that holds a line break),
+    /// between two tokens of one statement: when that statement stands as the formatter
+    /// writes it, the break is the formatter's and would be put back, so the key goes to
+    /// the end of the word before instead; the place is returned. `nil`: a plain Backspace,
+    /// which is what a statement gets that the formatter has not laid out (one that does
+    /// not parse, one with lines of the person's own), and white space behind a statement.
+    public static func backspaceMove(from location: Int, in snapshot: SyntaxSnapshot, isLaidOut: (StatementSpan) -> Bool) -> Int? {
+        guard location > 0, location <= snapshot.length else { return nil }
+        let text = snapshot.source
+        var start = location
+        var hasBreak = false
+        while start > 0, let scalar = UnicodeScalar(text.character(at: start - 1)), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            if CharacterSet.newlines.contains(scalar) { hasBreak = true }
+            start -= 1
+        }
+        guard hasBreak, start > 0, start < location, let statement = snapshot.statement(at: start),
+              statement.range.lowerBound < start, statement.range.upperBound > location, isLaidOut(statement) else { return nil }
+        return start
     }
 
     /// What a double click at `offset` selects: the whole name, keyword or number there; on

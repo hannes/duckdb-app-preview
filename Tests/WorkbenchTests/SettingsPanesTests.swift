@@ -62,6 +62,37 @@ private final class ScratchPreferences {
         #expect(AskSettings.Key.hidesQueryLog == "AskHideQueryLog" && AskSettings.Key.model == "AskModel")
     }
 
+    /// The preferences are a file anybody can write (`defaults write`): a value no control could set is brought
+    /// to what the setting can be, or is as if it had never been set.
+    @Test func aValueNoControlCouldSetIsBroughtIntoRange() {
+        let scratch = ScratchPreferences()
+        let settings = WorkbenchSettings(store: scratch.store)
+        // Megabytes that are more bytes than a number holds: the largest that can be, not none and not less than none.
+        for huge in [Int.max, 1 << 50, 1 << 43, (1 << 43) + 1] {
+            scratch.store.set(huge, forKey: WorkbenchSettings.Key.resultCacheMegabytes)
+            let limit = settings.resultCacheLimit
+            #expect(limit != nil && (limit ?? 0) >= 4_096 << 20, "\(huge): \(String(describing: limit))")
+        }
+        scratch.store.set(-5, forKey: WorkbenchSettings.Key.resultCacheMegabytes)
+        #expect(settings.resultCacheLimit == nil)
+        scratch.store.set("a lot", forKey: WorkbenchSettings.Key.resultCacheMegabytes)
+        #expect(settings.resultCacheLimit == nil || settings.resultCacheMegabytes == WorkbenchSettings.defaultResultCacheMegabytes)
+        // Rows and time of a preview.
+        for (stored, rows) in [(Int.max, 100_000), (-1, 1_000), (0, 1_000), (3, 10)] {
+            scratch.store.set(stored, forKey: WorkbenchSettings.Key.previewRowLimit)
+            #expect(settings.previewRowLimit == rows)
+        }
+        for (stored, seconds) in [(Int.max, 10.0), (-1, 0.4), (1, 0.05)] {
+            scratch.store.set(stored, forKey: WorkbenchSettings.Key.previewTimeBudget)
+            #expect(settings.previewTimeBudget == seconds)
+        }
+        scratch.store.set(Double.nan, forKey: WorkbenchSettings.Key.previewTimeBudget)
+        #expect(settings.previewTimeBudget == 0.4)
+        // Words where a choice is kept, a word where a switch is.
+        for key in [WorkbenchSettings.Key.defaultMode, WorkbenchSettings.Key.autoFormat, WorkbenchSettings.Key.keywordCase, WorkbenchSettings.Key.remotePreviews] { scratch.store.set(42, forKey: key) }
+        #expect(settings.defaultMode == .editor && settings.autoFormat == .asYouType && settings.keywordCase == .upper && settings.remotePreviews == .on)
+    }
+
     @Test func whereNothingWasEverSetEverySettingIsWhatItAlwaysWas() {
         let scratch = ScratchPreferences()
         let settings = WorkbenchSettings(store: scratch.store)

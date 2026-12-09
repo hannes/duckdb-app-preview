@@ -225,6 +225,8 @@ public final class ResultHistory {
     public var onChange: (() -> Void)?
     public private(set) var budget: ResultBudget
     private let now: () -> Date
+    /// The time as the history has it (a test gives it a clock of its own).
+    var currentDate: Date { now() }
     /// Where kept results outlive the session, if anywhere, and the tab they belong to there.
     public private(set) var persistence: ResultPersisting?
     public private(set) var tabID = UUID()
