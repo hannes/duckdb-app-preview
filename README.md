@@ -9,6 +9,8 @@ runs on this Mac answers them with DuckDB queries; you can write SQL in an edito
 results, column statistics and how a query was executed; or you can use the DuckDB command
 line client in a terminal window. The three are modes of the same window.
 
+![A DuckDB window in Ask mode: the question "Plot body mass against flipper length, by species", the query that was run for it, and the answer with a scatter chart of the Palmer penguins](docs/images/overview.png)
+
 [![Download DuckDB](docs/images/download.svg)][download]
 
 The button downloads the disk image of the latest release (`DuckDB.dmg`). It needs macOS 13
@@ -45,6 +47,8 @@ no model is offered; the SQL editor and the terminal work as always. Model files
 are kept in `~/Library/Application Support/DuckDB/Models`. A model file you already have
 (GGUF) can be imported instead of downloaded.
 
+![The list of models: Qwen3.5 35B-A3B, 27B, 9B and 4B, each with the size of its download and the memory it needs, one of them in use](docs/images/models.png)
+
 **Updates.** The app looks for a new version by itself, about once a day, and tells you when
 there is one. It never downloads or installs an update without your word. DuckDB > Check
 for Updates… looks now; the automatic check can be switched off in Settings > General.
@@ -58,6 +62,8 @@ shell's startup file, after asking; deleting them undoes it.
 A window has a switch in its toolbar: **Ask**, **SQL** and **Terminal**.
 
 ### Ask
+
+![Ask: the question "Which species is the heaviest?", the steps taken with their SQL, and the answer with its result table](docs/images/ask.png)
 
 - Drop files or a folder on the start page, or press Open… (⌘O). CSV, Parquet, JSON and
   Excel files, archives and DuckDB databases are understood. The app looks at what you gave
@@ -81,6 +87,8 @@ A window has a switch in its toolbar: **Ask**, **SQL** and **Terminal**.
   answered from a copy of the DuckDB documentation that is inside the app.
 
 ### SQL
+
+![The SQL editor: the sidebar with the tables of a database, a query in a tab, its result in a grid and the Column Explorer with statistics beside it](docs/images/sql.png)
 
 - An editor with query tabs (New Query Tab, ⌘T), completion, and Format SQL (⌥⌘L).
 - Run (⌘↩) runs the statement under the cursor or the selection, Run All (⇧⌘↩) every
@@ -106,6 +114,8 @@ Terminal Window (⌥⌘N) opens one directly. When the window is on a database f
 terminal opens that file, and switching back hands it to the editor again; the editor's text
 and tabs stay, its results do not.
 
+![Terminal mode: the DuckDB command line client in the window, with three queries on the database and their results](docs/images/terminal.png)
+
 ### In the Finder
 
 Select a Parquet file or a SQL file in the Finder and press Space: Quick Look shows the first
@@ -121,11 +131,15 @@ its indexes and its first 100 rows. A view is shown as its SQL and is not run. W
 file is, the preview tells by the file's first bytes. A database that is open in another
 program, encrypted, or written by a DuckDB the app cannot read says so in a sentence.
 
+![The Quick Look preview of a DuckDB database: a line about the file, its tables and views in a list, and the columns and first rows of the table that is chosen](docs/images/quicklook.png)
+
 ### Settings
 
 DuckDB > Settings… (⌘,) has four panes: General (appearance, font, what opens at launch,
 updates, the command line), Ask (models, the query log), SQL Editor (live preview, format,
 editor) and Data (databases, results, extensions).
+
+![The Settings window with the SQL Editor pane in front: live preview, Format SQL and the editor](docs/images/settings.png)
 
 ## Privacy and security
 

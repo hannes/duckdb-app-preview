@@ -11,6 +11,7 @@
 //                                                             engine, with a database it generates
 //   --cli <path>      the command line client for the Terminal scene (default: the bundle's)
 //   --only a,b,...    some scenes only (the letters below)
+//   --readme          the pictures of the README instead (ReadmeShots.swift; scripts/readme-pictures.sh)
 //   --measure         prints timings of the grid and the statistics instead of drawing
 //
 // Scenes (each in light and dark): a main window, b a run in progress, c an error with the
@@ -58,6 +59,8 @@ enum Shots {
         var sessionCheck: String?
         /// `--ask`: the scenes of the Ask surface (Ask/AskShots.swift), on DuckDB itself.
         var ask = false
+        /// `--readme`: the pictures of the README (ReadmeShots.swift), on DuckDB itself.
+        var readme = false
     }
 
     struct Failure: Error, CustomStringConvertible {
@@ -74,6 +77,7 @@ enum Shots {
             case EngineChoice.mockArgument: options.mock = true
             case "--measure": options.measure = true
             case "--ask": options.ask = true
+            case "--readme": options.readme = true
             case "--database": if let next { options.database = URL(fileURLWithPath: next); index += 1 }
             case "--home": if let next { options.home = URL(fileURLWithPath: next); index += 1 }
             case "--cli": if let next { options.cli = URL(fileURLWithPath: next); index += 1 }
@@ -94,7 +98,7 @@ enum Shots {
                 do {
                     try FileManager.default.createDirectory(at: chosen.directory, withIntermediateDirectories: true)
                     try FileManager.default.createDirectory(at: chosen.home, withIntermediateDirectories: true)
-                    if let phase = chosen.sessionCheck { try await sessionCheck(phase, chosen) } else if chosen.measure { try await measure(chosen) } else if chosen.ask { try await AskShots.scenes(chosen) } else { try await scenes(chosen) }
+                    if let phase = chosen.sessionCheck { try await sessionCheck(phase, chosen) } else if chosen.measure { try await measure(chosen) } else if chosen.readme { try await ReadmeShots.scenes(chosen) } else if chosen.ask { try await AskShots.scenes(chosen) } else { try await scenes(chosen) }
                     exit(0)
                 } catch {
                     print("shots: FAILED: \(error)")
