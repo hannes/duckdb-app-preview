@@ -83,13 +83,14 @@ enum AskShots {
          "The first five customers to sign up:\n\n| Customer ID | Name | Country |\n|-------------|------|---------|\n| 1 | Customer 1 | Netherlands |\n| 2 | Customer 2 | France |\n| 3 | Customer 3 | United States |\n| 4 | Customer 4 | Japan |\n\nAll of them signed up in January 2023."),
     ]
 
-    private static func window(_ base: WorkbenchEnvironment, assistant: MockAssistant, tables: Bool = true, surface: WorkSurface? = .ask, location: DatabaseLocation = .memory) async throws -> DatabaseWindowController {
+    static func window(_ base: WorkbenchEnvironment, assistant: MockAssistant, tables: Bool = true, surface: WorkSurface? = .ask, location: DatabaseLocation = .memory,
+                       size: NSSize = NSSize(width: 1180, height: 820)) async throws -> DatabaseWindowController {
         var environment = base
         let store: UserDefaults = ShotDefaults(file: nil)
         environment.ask = AskServices.mock(assistant, settings: AskSettings(store: store))
         if let setup = environment.ask.setup { try await Shots.wait("the list of models") { setup.isLoaded } }
         let controller = DatabaseWindowController(environment: environment, location: location, readOnly: false, mode: .editor, neighbour: nil)
-        Shots.place(controller.window, size: NSSize(width: 1180, height: 820))
+        Shots.place(controller.window, size: size)
         try await controller.start()
         if tables, let session = controller.model.selectedTab?.session {
             for statement in Self.tables {
@@ -158,7 +159,7 @@ enum AskShots {
         await close(controller)
     }
 
-    private static func close(_ controller: DatabaseWindowController) async {
+    static func close(_ controller: DatabaseWindowController) async {
         controller.model.ask.cancel()
         await controller.model.ask.waitUntilIdle()
         controller.confirmClose()
@@ -166,7 +167,7 @@ enum AskShots {
     }
 
     /// Asks and waits for the answer with its rows on screen.
-    private static func ask(_ controller: DatabaseWindowController, _ question: String, wait: Bool = true) async throws -> AskTurn {
+    static func ask(_ controller: DatabaseWindowController, _ question: String, wait: Bool = true) async throws -> AskTurn {
         let conversation = controller.model.ask
         guard let id = conversation.ask(question) else { throw Shots.Failure(description: "could not ask: \(question)") }
         if wait {
@@ -177,7 +178,7 @@ enum AskShots {
         return turn
     }
 
-    private static func rows(_ controller: DatabaseWindowController, _ id: UUID) async throws {
+    static func rows(_ controller: DatabaseWindowController, _ id: UUID) async throws {
         guard let view = controller.surfaces.ask?.turnView(id), let turn = controller.model.ask.turns.first(where: { $0.id == id }) else { return }
         for block in turn.dataBlocks where block.style == .table || (block.style == .chart && block.chart?.isShown == false) {
             try await Shots.wait("the rows of \(block.id)") { view.dataView(block.id)?.gridForShots?.cache.map { $0.rowCount == 0 || $0.isLoaded(row: 0) } ?? false }

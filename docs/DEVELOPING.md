@@ -1128,6 +1128,13 @@ What a Mac of another memory size is offered: `DuckDB --render-shots <dir> --ask
 with the real catalogue and no model downloaded, and fails when a size is offered another
 model than `ModelChoice.recommended` says.
 
+The pictures of the README (`docs/images/*.png`) are drawn the same way: `scripts/readme-pictures.sh`
+builds the app, runs `DuckDB --render-shots <dir> --readme` (`Sources/DuckDB/Window/ReadmeShots.swift`:
+Ask, the SQL editor, Terminal mode, the list of models and Settings, on the sample data of the start
+page, with the scripted stand-in for the model) and `quicklook-check --render` for the Quick Look
+preview, in a home of its own, and copies the files into `docs/images`. Run it again when the
+interface has changed.
+
 For example, a window that runs a query, is drawn into a file and closes:
 
 ```sh
