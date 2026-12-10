@@ -131,6 +131,11 @@ its indexes and its first 100 rows. A view is shown as its SQL and is not run. W
 file is, the preview tells by the file's first bytes. A database that is open in another
 program, encrypted, or written by a DuckDB the app cannot read says so in a sentence.
 
+Where a preview has little room, in the Finder's preview pane (View > Show Preview) and in
+the last column of the column view, it is a short overview: what a database is and its
+tables with their row counts, the largest first; a Parquet file's rows and columns and the
+columns with their types; the first lines of a SQL file.
+
 ![The Quick Look preview of a DuckDB database: a line about the file, its tables and views in a list, and the columns and first rows of the table that is chosen](docs/images/quicklook.png)
 
 ### Settings

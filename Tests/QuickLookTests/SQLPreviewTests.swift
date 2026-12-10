@@ -314,7 +314,8 @@ private let corpus = [
             #expect(Date().timeIntervalSince(started) < 2, "\(Date().timeIntervalSince(started)) s at \(depth)")
             #expect(shown.statements == 2 && !shown.runs.isEmpty && shown.layout != .tookTooLong, "\(shown.layout) at \(depth)")
             #expect(shown.text.hasSuffix("SELECT a, b\nFROM t"))
-            #expect(SQLPreview.turn.try())
+            // (Free, or held for a moment by a preview of another suite that runs beside this one: not kept.)
+            #expect(SQLPreview.turn.lock(before: Date().addingTimeInterval(2)))
             SQLPreview.turn.unlock()
         }
     }

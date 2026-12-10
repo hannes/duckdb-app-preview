@@ -17,6 +17,9 @@
 //                                             every one: no crash, no hang, memory bounded
 //   quicklook-check --hold <file.duckdb> <s>  opens a DuckDB database for writing and keeps it open for s seconds
 //                                             (another program that has the file, for the tests)
+//   quicklook-check --pane <file> <out.png> [--dark] [--width n] [--height n]
+//                                             the preview hosted as the extension hosts it, in a view of that
+//                                             size (200 by 190 without more: the Finder's preview pane)
 //   quicklook-check --render <file> <out.png> [--dark] [--width n] [--height n] [--select n]
 //                                             the preview as a picture; --select n: of a database, with the n-th
 //                                             table or view of its list chosen (from 0)
@@ -35,7 +38,7 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 let scratch = ProcessInfo.processInfo.environment["QUICKLOOK_CHECK_SCRATCH"].map { URL(fileURLWithPath: $0) } ?? ParquetPreviewViewController.scratchRoot
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: quicklook-check <file> | --lockdown <file.parquet> | --sql-lockdown | --db-lockdown | --db-damage <n> [seed] | --hold <file.duckdb> <seconds> | --guard <megabytes> <seconds> <linger> <file> | --render <file> <out.png> [--dark] [--width n] [--height n] [--select n]\n".utf8))
+    FileHandle.standardError.write(Data("usage: quicklook-check <file> | --lockdown <file.parquet> | --sql-lockdown | --db-lockdown | --db-damage <n> [seed] | --hold <file.duckdb> <seconds> | --guard <megabytes> <seconds> <linger> <file> | --pane <file> <out.png> [--dark] [--width n] [--height n] | --render <file> <out.png> [--dark] [--width n] [--height n] [--select n]\n".utf8))
     exit(2)
 }
 
@@ -188,6 +191,37 @@ case "--hold":
         Thread.sleep(forTimeInterval: seconds)
         connection.close()
         exit(0)
+    }
+case "--pane":
+    // The preview hosted as the extension hosts it, in a view of the given size (the
+    // Finder's preview pane is some 200 points each way), and a picture of that.
+    guard arguments.count >= 3 else { usage() }
+    var width = 200.0, height = 190.0, dark = false
+    var index = 3
+    while index < arguments.count {
+        switch arguments[index] {
+        case "--dark": dark = true
+        case "--width": index += 1; width = index < arguments.count ? Double(arguments[index]) ?? width : width
+        case "--height": index += 1; height = index < arguments.count ? Double(arguments[index]) ?? height : height
+        default: usage()
+        }
+        index += 1
+    }
+    _ = NSApplication.shared
+    let host = PreviewHostViewController()
+    host.scratchRoot = scratch
+    host.view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    var said: String?
+    host.prepare(URL(fileURLWithPath: arguments[1])) { said = $0 }
+    let deadline = Date().addingTimeInterval(30)
+    while said == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    guard let said, let png = host.png(size: NSSize(width: width, height: height), appearance: dark ? .darkAqua : .aqua) else { print("no picture"); exit(1) }
+    try png.write(to: URL(fileURLWithPath: arguments[2]))
+    let now = host.view.bounds.size
+    print("\(said); \(Int(now.width)) x \(Int(now.height)) points\(host.isCompact ? ", the short overview" : ""); wrote \(arguments[2])")
+    host.content.map { content in
+        let compact = (content as? ParquetPreviewViewController)?.compact ?? (content as? DatabasePreviewViewController)?.compact ?? (content as? SQLPreviewViewController)?.compact
+        if host.isCompact, let compact { for line in compact.lines(in: now) { print("  | \(line)") } }
     }
 case "--render":
     guard arguments.count >= 3 else { usage() }

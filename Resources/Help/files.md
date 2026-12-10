@@ -63,6 +63,8 @@ In the preview of a database, click a table in the list at the left to see its c
 
 A file that ends in .db is told by how it begins, not by its name. A database that is open in another program, that was written by a newer DuckDB, or that is encrypted shows a sentence that says so.
 
+The Finder's preview pane and the last column of its column view have less room. There the preview is a short overview: the tables of a database with their row counts, the columns of a Parquet file with their types, the first lines of a SQL file.
+
 The preview only reads the file. It changes nothing, and it cannot reach other files or the network.
 
 ## Reading files in SQL {#sql}

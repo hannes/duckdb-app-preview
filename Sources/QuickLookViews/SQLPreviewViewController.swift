@@ -49,6 +49,18 @@ open class SQLPreviewViewController: NSViewController {
     /// Without the line about the file: for SQL that is shown inside another preview. Set
     /// before the view is loaded.
     public var showsHeader = true
+    /// The short overview in place of the text view where the view is small (PreviewSizing).
+    /// False for text that is a part of another preview. Set before the view is loaded.
+    public var adaptsToSize = true
+    /// The size at which all of it shows, for whoever has a say in the size. (Not
+    /// preferredContentSize: AppKit holds a controller's view to that, in a pane of 200
+    /// points too, and what the pane then shows is a corner of a view that is far larger.)
+    public private(set) var idealSize = NSSize.zero
+    let faces = PreviewFaces()
+    /// The short overview is what shows now.
+    public var isCompact: Bool { faces.isCompact }
+    /// What the short overview says.
+    public var compact: CompactContent { faces.compact.content }
     /// The size of the editor's text in the app, unless the person chose another there.
     public static let fontSize: CGFloat = 13
 
@@ -97,22 +109,40 @@ open class SQLPreviewViewController: NSViewController {
         message.translatesAutoresizingMaskIntoConstraints = false
         message.isHidden = true
         header.isHidden = !showsHeader
-        root.addSubview(header)
-        root.addSubview(scroll)
-        root.addSubview(message)
+        // (Neither line of text makes the view wider than it is given.)
+        header.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        faces.install(in: root)
+        let full = faces.full
+        full.addSubview(header)
+        full.addSubview(scroll)
+        full.addSubview(message)
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            showsHeader ? scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5) : scroll.topAnchor.constraint(equalTo: root.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            message.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: root.centerYAnchor),
-            message.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -80),
+            header.leadingAnchor.constraint(equalTo: full.leadingAnchor, constant: 10),
+            header.trailingAnchor.constraint(equalTo: full.trailingAnchor, constant: -10),
+            header.topAnchor.constraint(equalTo: full.topAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: full.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: full.trailingAnchor),
+            showsHeader ? scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5) : scroll.topAnchor.constraint(equalTo: full.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: full.bottomAnchor),
+            message.centerXAnchor.constraint(equalTo: full.centerXAnchor),
+            message.centerYAnchor.constraint(equalTo: full.centerYAnchor),
+            message.widthAnchor.constraint(lessThanOrEqualTo: full.widthAnchor, constant: -80),
         ])
         view = root
+    }
+
+    open override func viewDidLayout() {
+        super.viewDidLayout()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
+    }
+
+    /// The text itself, of which the overview draws the first lines that fit.
+    public nonisolated static func compact(_ outcome: Result<SQLPreviewDocument, SQLPreviewError>) -> CompactContent {
+        switch outcome {
+        case .failure(let error): return CompactContent(sentence: error.sentence)
+        case .success(let document): return CompactContent(code: document)
+        }
     }
 
     /// Reads the file off the main thread and shows what came of it; `completion` is called on
@@ -132,6 +162,7 @@ open class SQLPreviewViewController: NSViewController {
     /// Fills the view. Main thread. `name` is the file's name, for the header only.
     public func show(_ outcome: Result<SQLPreviewDocument, SQLPreviewError>, name: String) {
         _ = view
+        faces.compact.content = Self.compact(outcome)
         shownName = PreviewText.oneLine(name, limit: 80)
         switch outcome {
         case .failure(let error):
@@ -147,7 +178,7 @@ open class SQLPreviewViewController: NSViewController {
             scroll.isHidden = false
             paint()
             let lines = CGFloat(min(40, max(8, document.text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 })))
-            preferredContentSize = NSSize(width: 820, height: min(800, lines * 18 + 60))
+            idealSize = NSSize(width: 820, height: min(800, lines * 18 + 60))
         }
     }
 
@@ -163,8 +194,8 @@ open class SQLPreviewViewController: NSViewController {
     }
 
     /// The document as text with a font and colours, and nothing else.
-    public static func attributed(_ document: SQLPreviewDocument, theme: PreviewTheme) -> NSAttributedString {
-        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    public static func attributed(_ document: SQLPreviewDocument, theme: PreviewTheme, font: NSFont? = nil) -> NSAttributedString {
+        let font = font ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let text = NSMutableAttributedString(string: document.text, attributes: [.font: font, .foregroundColor: theme.foreground])
         let length = text.length
         for run in document.runs where run.range.location >= 0 && run.range.location + run.range.length <= length {
@@ -212,8 +243,11 @@ open class SQLPreviewViewController: NSViewController {
         window.contentViewController = self
         window.setContentSize(size)
         (view as? Backdrop)?.paints = true
+        faces.compact.paints = true
+        defer { faces.compact.paints = false }
         paint()
         view.layoutSubtreeIfNeeded()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
         if let container = textView.textContainer { textView.layoutManager?.ensureLayout(for: container) }
         textView.sizeToFit()
         scroll.tile()

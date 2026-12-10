@@ -20,10 +20,24 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
     public private(set) var shown: ParquetPreviewTable?
     private let scroll = NSScrollView()
     public var limits = ParquetPreviewLimits()
+    /// The short overview in place of the table where the view is small (PreviewSizing).
+    /// False for a table that is a part of another preview. Set before the view is loaded.
+    public var adaptsToSize = true
+    /// The size at which all of it shows, for whoever has a say in the size. (Not
+    /// preferredContentSize: AppKit holds a controller's view to that, in a pane of 200
+    /// points too, and what the pane then shows is a corner of a view that is far larger.)
+    public private(set) var idealSize = NSSize.zero
+    let faces = PreviewFaces()
+    /// The short overview is what shows now.
+    public var isCompact: Bool { faces.isCompact }
+    /// What the short overview says.
+    public var compact: CompactContent { faces.compact.content }
 
     /// Where the reader keeps its scratch folder: the process's temporary directory, which for
     /// the extension is inside its sandbox container.
     public static var scratchRoot: URL { FileManager.default.temporaryDirectory.appendingPathComponent("ParquetPreview", isDirectory: true) }
+    /// For the check program and the tests: another place for the scratch folders.
+    public var scratchRoot = ParquetPreviewViewController.scratchRoot
 
     open override func loadView() {
         let root = Backdrop(frame: NSRect(x: 0, y: 0, width: 900, height: 560))
@@ -54,22 +68,48 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
         message.isSelectable = false
         message.translatesAutoresizingMaskIntoConstraints = false
         message.isHidden = true
-        root.addSubview(scroll)
-        root.addSubview(footer)
-        root.addSubview(message)
+        // (Neither line of text makes the view wider than it is given.)
+        footer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        faces.install(in: root)
+        let full = faces.full
+        full.addSubview(scroll)
+        full.addSubview(footer)
+        full.addSubview(message)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: full.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: full.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: full.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -5),
-            footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -6),
-            message.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: root.centerYAnchor),
-            message.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -80),
+            footer.leadingAnchor.constraint(equalTo: full.leadingAnchor, constant: 10),
+            footer.trailingAnchor.constraint(equalTo: full.trailingAnchor, constant: -10),
+            footer.bottomAnchor.constraint(equalTo: full.bottomAnchor, constant: -6),
+            message.centerXAnchor.constraint(equalTo: full.centerXAnchor),
+            message.centerYAnchor.constraint(equalTo: full.centerYAnchor),
+            message.widthAnchor.constraint(lessThanOrEqualTo: full.widthAnchor, constant: -80),
         ])
         view = root
+    }
+
+    open override func viewDidLayout() {
+        super.viewDidLayout()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
+    }
+
+    /// "1,000 rows × 8 columns", and the columns with their types.
+    public nonisolated static func compact(_ outcome: Result<ParquetPreviewTable, ParquetPreviewError>) -> CompactContent {
+        switch outcome {
+        case .failure(let error): return CompactContent(sentence: error.sentence)
+        case .success(let result):
+            let numbers = NumberFormatter()
+            numbers.numberStyle = .decimal
+            func number(_ value: Int) -> String { numbers.string(from: NSNumber(value: value)) ?? String(value) }
+            let columns = result.columnCount == 1 ? "1 column" : "\(number(result.columnCount)) columns"
+            let headline = result.rowCount.map { ($0 == 1 ? "1 row" : "\(number($0)) rows") + " × " + columns } ?? columns
+            return CompactContent(headline: headline,
+                                  items: result.columns.map { .init(name: PreviewText.oneLine($0.name, limit: 80), value: PreviewText.oneLine($0.typeName, limit: 40)) },
+                                  unlisted: max(0, result.columnCount - result.columns.count))
+        }
     }
 
     /// Reads the file off the main thread and shows what came of it; `completion` is called on
@@ -77,7 +117,7 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
     public func preview(_ file: URL, completion: @escaping () -> Void) {
         _ = view
         let limits = limits
-        let root = Self.scratchRoot
+        let root = scratchRoot
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = ParquetPreview.read(file, scratchRoot: root, limits: limits)
             DispatchQueue.main.async {
@@ -90,6 +130,7 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
     /// Fills the view. Main thread.
     public func show(_ outcome: Result<ParquetPreviewTable, ParquetPreviewError>) {
         _ = view
+        faces.compact.content = Self.compact(outcome)
         for column in table.tableColumns { table.removeTableColumn(column) }
         switch outcome {
         case .failure(let error):
@@ -117,7 +158,7 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
             }
             footer.stringValue = Self.footerText(result)
             let width = min(1_400, max(480, table.tableColumns.reduce(CGFloat(24)) { $0 + $1.width + table.intercellSpacing.width }))
-            preferredContentSize = NSSize(width: width, height: min(800, max(240, CGFloat(result.rows.count + 1) * 22 + 60)))
+            idealSize = NSSize(width: width, height: min(800, max(240, CGFloat(result.rows.count + 1) * 22 + 60)))
         }
         table.reloadData()
     }
@@ -197,7 +238,10 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
         window.setContentSize(size)
         // (In Quick Look the panel is behind the view; a picture has to bring its own.)
         (view as? Backdrop)?.paints = true
+        faces.compact.paints = true
+        defer { faces.compact.paints = false }
         view.layoutSubtreeIfNeeded()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
         // (Without a screen the table has made no rows yet for the size it has now.)
         table.reloadData()
         scroll.contentView.scroll(to: NSPoint(x: 0, y: -(table.headerView?.frame.height ?? 0)))
