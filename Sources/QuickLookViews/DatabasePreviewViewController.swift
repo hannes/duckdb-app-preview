@@ -51,6 +51,18 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
     /// program and the tests, which have no run loop to come back on.
     public var readsInline = false
 
+    /// The short overview in place of the list and the table where the view is small (PreviewSizing).
+    public var adaptsToSize = true
+    /// The size at which all of it shows, for whoever has a say in the size. (Not
+    /// preferredContentSize: AppKit holds a controller's view to that, in a pane of 200
+    /// points too, and what the pane then shows is a corner of a view that is far larger.)
+    public private(set) var idealSize = NSSize.zero
+    let faces = PreviewFaces()
+    /// The short overview is what shows now.
+    public var isCompact: Bool { faces.isCompact }
+    /// What the short overview says.
+    public var compact: CompactContent { faces.compact.content }
+
     private var file: URL?
     private var shownName = ""
     private var tables: [Int: Result<DatabaseTable, DatabasePreviewError>] = [:]
@@ -153,16 +165,21 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
         columnsScroll.translatesAutoresizingMaskIntoConstraints = false
 
         definitionController.showsHeader = false
+        // (Parts of this preview: they stay what they are when they are small.)
+        definitionController.adaptsToSize = false
+        rowsController.adaptsToSize = false
         addChild(rowsController)
         addChild(definitionController)
         let rowsView = rowsController.view, definitionView = definitionController.view
         (rowsView as? Backdrop)?.paints = false
         for view in [rowsView, definitionView, pane, content] { view.translatesAutoresizingMaskIntoConstraints = false }
 
-        root.addSubview(header)
-        root.addSubview(details)
-        root.addSubview(content)
-        root.addSubview(message)
+        faces.install(in: root)
+        let full = faces.full
+        full.addSubview(header)
+        full.addSubview(details)
+        full.addSubview(content)
+        full.addSubview(message)
         content.addSubview(listScroll)
         content.addSubview(separator)
         content.addSubview(pane)
@@ -178,16 +195,16 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
         messageInPane = entryMessage.centerYAnchor.constraint(equalTo: pane.centerYAnchor)
         messageInRows = entryMessage.centerYAnchor.constraint(equalTo: rowsView.centerYAnchor)
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            header.leadingAnchor.constraint(equalTo: full.leadingAnchor, constant: 10),
+            header.trailingAnchor.constraint(equalTo: full.trailingAnchor, constant: -10),
+            header.topAnchor.constraint(equalTo: full.topAnchor, constant: 6),
             details.leadingAnchor.constraint(equalTo: header.leadingAnchor),
             details.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             details.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 2),
-            content.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            content.leadingAnchor.constraint(equalTo: full.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: full.trailingAnchor),
             content.topAnchor.constraint(equalTo: details.bottomAnchor, constant: 5),
-            content.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            content.bottomAnchor.constraint(equalTo: full.bottomAnchor),
 
             listScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             listScroll.topAnchor.constraint(equalTo: content.topAnchor),
@@ -225,11 +242,50 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
             entryMessage.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
             entryMessage.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor, constant: -40),
 
-            message.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: root.centerYAnchor),
-            message.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -80),
+            message.centerXAnchor.constraint(equalTo: full.centerXAnchor),
+            message.centerYAnchor.constraint(equalTo: full.centerYAnchor),
+            message.widthAnchor.constraint(lessThanOrEqualTo: full.widthAnchor, constant: -80),
         ])
         view = root
+    }
+
+    open override func viewDidLayout() {
+        super.viewDidLayout()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
+    }
+
+    /// "DuckDB database · 2 tables · 1 view", then the tables with their row counts, the
+    /// one with the most rows first where every count is known (else as the file has them),
+    /// and after them the views.
+    public nonisolated static func compact(_ outcome: Result<DatabaseDocument, DatabasePreviewError>) -> CompactContent {
+        switch outcome {
+        case .failure(let error): return CompactContent(sentence: error.sentence)
+        case .success(let document):
+            let summary = document.summary
+            var parts = [summary.facts.first ?? "Database"]
+            parts.append(counted(summary.tableCount, "table", "tables"))
+            if summary.viewCount > 0 { parts.append(counted(summary.viewCount, "view", "views")) }
+            let headline = parts.joined(separator: " · ")
+            if summary.entries.isEmpty { return CompactContent(headline: headline, items: [.init(name: "No tables and no views", value: "")]) }
+            var tables = summary.entries.filter { $0.kind != .view }
+            if tables.allSatisfy({ $0.rows != nil || $0.kind == .virtualTable }) {
+                // (Stable: tables with the same count stay in the file's order.)
+                tables = tables.enumerated().sorted { ($0.element.rows ?? -1, -$0.offset) > ($1.element.rows ?? -1, -$1.offset) }.map(\.element)
+            }
+            func item(_ entry: DatabaseEntry) -> CompactContent.Item {
+                // (As in the full preview's title: the main schema goes without saying.)
+                let name = (entry.schema.isEmpty || entry.schema == "main" ? "" : entry.schema + ".") + entry.name
+                let value: String
+                switch entry.kind {
+                case .view: value = "view"
+                case .virtualTable: value = "virtual"
+                case .table: value = entry.rows.map { EntryCell.short($0) + ($0 == 1 ? " row" : " rows") } ?? ""
+                }
+                return .init(name: PreviewText.oneLine(name, limit: 80), value: value)
+            }
+            let listed = tables + summary.entries.filter { $0.kind == .view }
+            return CompactContent(headline: headline, items: listed.map(item), unlisted: max(0, summary.tableCount + summary.viewCount - listed.count))
+        }
     }
 
     /// Reads the file off the main thread and shows what came of it; `completion` is called on
@@ -256,6 +312,7 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
     /// table; its name is for the header only.
     public func show(_ outcome: Result<DatabaseDocument, DatabasePreviewError>, file: URL, definition: Result<SQLPreviewDocument, SQLPreviewError>? = nil) {
         _ = view
+        faces.compact.content = Self.compact(outcome)
         self.file = file
         shownName = PreviewText.oneLine(file.lastPathComponent, limit: 80)
         tables = [:]
@@ -284,7 +341,7 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
                 if let table = document.table { tables[selected] = .success(table) }
                 if let definition { definitions[selected] = definition }
             }
-            preferredContentSize = NSSize(width: 900, height: 560)
+            idealSize = NSSize(width: 900, height: 560)
         }
         // (A database with nothing in it has no list.)
         noList?.isActive = rows.isEmpty
@@ -390,9 +447,6 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
             definitionController.show(definition, name: "")
             definitionController.view.isHidden = false
         }
-        // (The parts have no say in how large the whole is.)
-        rowsController.preferredContentSize = .zero
-        definitionController.preferredContentSize = .zero
         if let sentence, !sentence.isEmpty {
             // In the middle of what is free: below the columns of a table, else of the whole side.
             messageInPane?.isActive = false
@@ -604,16 +658,16 @@ open class DatabasePreviewViewController: NSViewController, NSTableViewDataSourc
     public func png(size: NSSize, appearance: NSAppearance.Name) -> Data? {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
         window.appearance = NSAppearance(named: appearance)
-        let preferred = preferredContentSize
-        preferredContentSize = size
-        defer { preferredContentSize = preferred }
         window.contentViewController = self
         window.setContentSize(size)
         (view as? Backdrop)?.paints = true
+        faces.compact.paints = true
+        defer { faces.compact.paints = false }
         let deadline = Date().addingTimeInterval(limits.seconds + limits.graceSeconds + 5)
         while isLoading, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
         window.setContentSize(size)
         view.layoutSubtreeIfNeeded()
+        faces.update(size: view.bounds.size, adapts: adaptsToSize)
         list.reloadData()
         if let selected, let row = rows.firstIndex(of: .entry(selected)) { list.selectRowIndexes([row], byExtendingSelection: false) }
         columnsTable.reloadData()

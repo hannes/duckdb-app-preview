@@ -659,7 +659,8 @@ Space in the Finder shows
 
 **The targets.** `PreviewSupport`, `ParquetPreview`, `SQLPreview`, `DatabasePreview` (the
 reading; no AppKit), `CPreviewSQLite` (the system's SQLite for Swift),
-`QuickLookViews` (the three views), `QuickLookPreview` (the extension's executable: no `main`,
+`QuickLookViews` (the three views, their short overview and the controller that hosts
+them, `PreviewHostViewController`, which the extension's class is), `QuickLookPreview` (the extension's executable: no `main`,
 its entry point is `NSExtensionMain`, a linker flag in `Package.swift`) and `quicklook-check`
 (the same reading as a command-line program). SwiftPM alone builds the executable;
 `scripts/build-app.sh` makes the `.appex` around it from `Resources/QuickLook-Info.plist`,
@@ -786,6 +787,45 @@ for SQLite lists endings only), so the app imports `org.sqlite.sqlite3` (`.sqlit
 that exports a type for one of these endings keeps it, and the files then get that
 program's preview or none from us. The extension lists the three; it does not list
 `public.database`, which would be every program's databases.
+
+**A preview has the size it is given.** The Finder shows a preview not only in the Quick
+Look panel but in its preview pane (View > Show Preview) and in the last column of the
+column view, in a box of some 200 points each way. Two things follow, both in
+`QuickLookViews`:
+
+- No preview says how large it wants to be. A view controller's `preferredContentSize` is
+  not a wish: AppKit holds the controller's view to it, also a child's inside a parent, in
+  a window of any size. The previews used to set one (900 by 560 points for a database),
+  and hosted in a view of 200 by 190 they stayed 900 by 560: what shows of that is a
+  corner, for a database with a few tables the empty end of its list. That is what
+  `quicklook-check --pane` showed for the code of 0.1.12, and it is the likely reason the
+  pane was an empty box. The previews now keep that size in `idealSize`, which nobody is
+  held to. The full layout itself follows its root view's size as a wish below the
+  priority a window is sized with, and is clipped where it does not fit, so that no line of
+  text or list makes the view larger than it is given.
+- Below 480 points of width or 320 of height (`PreviewSizing`) a preview shows a short
+  overview in place of its full layout, and changes between the two when its size does
+  (`viewDidLayout`). A database: "DuckDB database · 4 tables · 2 views", then the tables
+  with their row counts, the one with the most rows first where every count is known, then
+  the views. A Parquet file: "3 rows × 3 columns", then the columns with their types. A
+  SQL file: its first lines, monospaced at 10 points, in the editor's colours. A file that
+  cannot be read: its sentence. What has no room is counted in a last line, "and 3 more".
+  The overview is one view that draws its lines itself (`CompactOverviewView`): no table
+  whose rows have yet to be made, only whole lines, a long one ending in an ellipsis, the
+  system's small text size. VoiceOver is given all of it as one text, the lines without
+  room included, and only of the face that shows. The reading is the same as for the full
+  layout, with the same limits and the same lockdown; only what is drawn differs.
+
+`quicklook-check --pane <file> <out.png> [--width n] [--height n] [--dark]` hosts a preview
+as the extension does, in a view of that size (200 by 190 without more), says which face
+shows and what the overview's lines are, and writes a picture.
+`Tests/QuickLookTests/CompactPreviewTests.swift` does the same at 200 by 190, 260 by 240
+and 320 by 400 points. The extension's line in the log now ends with the size of the view
+and says when the short overview was shown, which is how a pane in a real Finder can be
+told from here: no test can ask the Finder itself.
+
+A content icon in the Finder's icon view would be another extension point (a thumbnail
+extension, `QLThumbnailProvider`, a second `.appex` with the same sandbox); there is none.
 
 **Trying it.** The system takes up an app's extensions when the app is first opened (a copy
 in `/Applications`, started once), and an extension is only loaded from a signed bundle.

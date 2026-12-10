@@ -30,7 +30,7 @@ macOS 13, arm64 and x86_64. No web views, no third-party editor or grid componen
 | `SQLPreview` | `Sources/SQLPreview` | Quick Look: a SQL file laid out and coloured as the editor does it; the text is tokenized and parsed, never run | `Workbench`, `DuckDBEngine` (the contract), `PreviewSupport`, `CDuckDB` |
 | `DatabasePreview` | `Sources/DatabasePreview` | Quick Look: the structure and the first rows of a DuckDB or a SQLite database file, read-only and locked down | `PreviewSupport`, `CPreviewSQLite` |
 | `CPreviewSQLite` | `Sources/CPreviewSQLite` | The system's SQLite (`/usr/lib/libsqlite3.dylib`) for Swift, and the one call of it that Swift cannot make | the system's `sqlite3` |
-| `QuickLookViews` | `Sources/QuickLookViews` | Quick Look: the table, the text view and the view of a database | `ParquetPreview`, `SQLPreview`, `DatabasePreview`, `LauncherCore` (the colours), AppKit |
+| `QuickLookViews` | `Sources/QuickLookViews` | Quick Look: the table, the text view and the view of a database, the short overview each of them is where it has little room, and the controller that hosts them | `ParquetPreview`, `SQLPreview`, `DatabasePreview`, `LauncherCore` (the colours), AppKit |
 | `QuickLookPreview` | `Sources/QuickLookPreview` | The extension's executable (`Contents/PlugIns/QuickLook.appex`) | `QuickLookViews`, QuickLookUI |
 | `quicklook-check` | `Sources/QuickLookCheck` | The previews' reading as a program: the build's checks, pictures. Not in the bundle | the six above |
 
