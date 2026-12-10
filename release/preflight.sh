@@ -80,9 +80,9 @@ ql_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$QUICKLOOK/Contents/Info.plis
 [ "$(ql_get CFBundleShortVersionString)" = "$VERSION" ] || fail "the Quick Look extension's version is not $VERSION"
 [ "$(ql_get CFBundleVersion)" = "$BUILD" ] || fail "the Quick Look extension's build is not $BUILD"
 [ "$(ql_get NSExtension:NSExtensionPointIdentifier)" = "com.apple.quicklook.preview" ] || fail "the Quick Look extension is not a preview extension"
-for type in org.apache.parquet org.iso.sql; do
+for type in org.apache.parquet org.iso.sql org.duckdb.database org.sqlite.sqlite3 org.duckdb.database-file; do
   ql_get NSExtension:NSExtensionAttributes:QLSupportedContentTypes | grep -x "[[:space:]]*$type" >/dev/null || fail "the Quick Look extension does not preview $type"
-  plist_get UTImportedTypeDeclarations | grep "UTTypeIdentifier = $type\$" >/dev/null || fail "the app does not declare $type"
+  { plist_get UTImportedTypeDeclarations; plist_get UTExportedTypeDeclarations; } | grep "UTTypeIdentifier = $type\$" >/dev/null || fail "the app does not declare $type"
 done
 [ "$(ls -A "$APP/Contents/PlugIns" | tr '\n' ' ')" = "QuickLook.appex " ] || fail "Contents/PlugIns must hold QuickLook.appex and nothing else"
 QL_SIZE="$(stat -f %z "$QUICKLOOK_EXE")"

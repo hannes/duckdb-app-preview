@@ -47,14 +47,13 @@ extension LocalSession {
             guard previewRules().isRead else { return wasInterrupted ? .interrupted : .failed(LocalSession.closedError) }
             if let refusal = readOnlyRefusal(of: statement, kind: kind) { return wasInterrupted ? .interrupted : .failed(refusal) }
         }
-        do { _ = try worker.connection.execute("BEGIN TRANSACTION READ ONLY") } catch let error as NativeError {
+        if let error = beginGuard() {
+            // (An interrupt that ended the BEGIN can have left a transaction begun.)
+            if guardLeftOpen { endGuard() }
             if wasInterrupted || SQLErrorParser.isInterrupt(error.text) { return .interrupted }
-            return .failed(sqlError(error.text, statement: statement))
-        } catch { return .failed(LocalSession.closedError) }
-        defer {
-            // An interrupt that arrives late must not leave the transaction open: ask again.
-            for _ in 0..<3 { if (try? worker.connection.execute("ROLLBACK")) != nil { break } }
+            return error.text.isEmpty ? .failed(LocalSession.closedError) : .failed(sqlError(error.text, statement: statement))
         }
+        defer { endGuard() }
         if let cap = options.maxTextFileBytes, let tooLarge = fileOverCap(in: statement, cap: cap) { return wasInterrupted ? .interrupted : .failed(tooLarge) }
         let status = kind == .select ? query(statement, limit: nil, tick: tick) : toStore(statement, kind: kind, prepared: nil, limit: nil, tick: tick)
         if case .failed(var error) = status, error.type == "TransactionContext" || error.message.contains("read-only mode") {

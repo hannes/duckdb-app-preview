@@ -8,7 +8,7 @@ On a Mac with less than {{model.minimum}} of memory the start page offers no mod
 
 ## The model does not load, or there is not enough memory {#model}
 
-- {{says:The model does not fit into this Mac’s memory right now. Close other apps, or choose a smaller model.}} The model needs about {{model.memory}} beside everything else that is open. Close what you do not need and ask again.
+- {{says:The model does not fit into this Mac’s memory right now. Close other apps, or choose a smaller model.}} The model needs its memory beside everything else that is open: {{model.name}} about {{model.memory}}, a larger model more (the list of models says how much). Close what you do not need and ask again, or choose a smaller model in {{menu:DuckDB > Models…}}.
 - {{says:The model took too long to load.}} Ask again.
 - A message that the model file could not be loaded means the file is damaged or of a kind this version cannot read. Delete the model in {{menu:DuckDB > Models…}} and download it again.
 - If the model stops while it answers, the app starts it again by itself once. If it stops again, the answer says so; ask again.

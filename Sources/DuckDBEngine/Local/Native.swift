@@ -146,7 +146,7 @@ final class NativeConnection: @unchecked Sendable {
         guard handle != nil else { throw EngineError.closed }
         var statement: duckdb_prepared_statement?
         defer { duckdb_destroy_prepare(&statement) }
-        guard duckdb_prepare(handle, sql, &statement) == DuckDBSuccess else {
+        guard try DeepStack.run({ duckdb_prepare(handle, sql, &statement) }) == DuckDBSuccess else {
             throw NativeError(text: duckdb_prepare_error(statement).map { String(cString: $0) } ?? "The statement could not be prepared.")
         }
         var names: [String] = [], types: [duckdb_type] = [], storeTypes: [NativeColumnType] = []
@@ -173,7 +173,7 @@ final class NativeConnection: @unchecked Sendable {
         guard handle != nil else { throw EngineError.closed }
         var statement: duckdb_prepared_statement?
         defer { duckdb_destroy_prepare(&statement) }
-        guard duckdb_prepare(handle, sql, &statement) == DuckDBSuccess else {
+        guard try DeepStack.run({ duckdb_prepare(handle, sql, &statement) }) == DuckDBSuccess else {
             throw NativeError(text: duckdb_prepare_error(statement).map { String(cString: $0) } ?? "The statement could not be prepared.")
         }
         var pending: duckdb_pending_result?
@@ -446,7 +446,7 @@ extension NativeConnection {
         var result = duckdb_result()
         defer { duckdb_destroy_result(&result) }
         try withHandle { handle in
-            guard duckdb_query(handle, sql, &result) == DuckDBSuccess else {
+            guard try DeepStack.run({ duckdb_query(handle, sql, &result) }) == DuckDBSuccess else {
                 throw NativeError(text: duckdb_result_error(&result).map { String(cString: $0) } ?? "The statement failed.")
             }
         }

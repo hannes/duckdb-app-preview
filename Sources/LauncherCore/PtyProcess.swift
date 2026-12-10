@@ -73,6 +73,9 @@ public final class PtyProcess: @unchecked Sendable {
     private var running = true
     /// What was handed to `write` and is neither written nor given up yet, in pieces.
     private var waitingWrites = 0
+    /// How often the terminal was given a piece to take (for the tests: one that it does not take is given once).
+    private var writeCalls = 0
+    var piecesGiven: Int { lock.withLock { writeCalls } }
     /// Counts up when what waits to be written is given up (an interrupt went past it).
     private var givenUp = 0
 
@@ -188,6 +191,25 @@ public final class PtyProcess: @unchecked Sendable {
         return running
     }
 
+    /// The program reads its keys one by one (a line editor at its prompt), not lines that the terminal collects for
+    /// it: what the terminal is set to at this moment. A program that is busy with something else has usually given
+    /// the terminal back.
+    public var readsKeysItself: Bool {
+        guard isRunning else { return false }
+        var settings = termios()
+        return tcgetattr(terminal.fd, &settings) == 0 && settings.c_lflag & tcflag_t(ICANON) == 0
+    }
+
+    /// What Clear does: what the window's terminal is fed, and what is typed to the program.
+    /// At a line editor's prompt the lines above go and the program is asked to draw its prompt again (Ctrl-L, which
+    /// it answers by clearing the screen). A program that is busy reads no key: Ctrl-L would wait, and clear the
+    /// screen when the program is next at its prompt, with what it had printed by then. The screen is cleared here
+    /// instead, and nothing is typed.
+    public static func clear(isRunning: Bool, readsKeysItself: Bool) -> (fed: String, typed: [UInt8]) {
+        if isRunning, readsKeysItself { return ("\u{1b}[3J", [0x0c]) }
+        return ("\u{1b}[3J\u{1b}[2J\u{1b}[H", [])
+    }
+
     /// What was typed (or pasted): written to the program in order, without blocking the caller.
     public func write(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
@@ -207,6 +229,7 @@ public final class PtyProcess: @unchecked Sendable {
                 }
                 // In pieces: a program that reads nothing lets the terminal fill, and the rest waits here, where it can be given up.
                 let end = min(bytes.count, offset + PtyProcess.writePiece)
+                self.lock.withLock { self.writeCalls += 1 }
                 let written = bytes[offset..<end].withUnsafeBytes { Darwin.write(terminal.fd, $0.baseAddress, $0.count) }
                 if written > 0 {
                     offset += written

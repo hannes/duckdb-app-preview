@@ -14,7 +14,15 @@ struct ChartScale {
     var continuous: ContinuousScale?
     var band: BandScale?
     /// The values of a discrete scale, in order.
-    var domain: [DataValue] = []
+    var domain: [DataValue] = [] {
+        didSet {
+            places = [:]
+            for (i, value) in domain.enumerated() where places[value] == nil { places[value] = i }
+        }
+    }
+    /// Where each value is in `domain` (a colour or a shape is looked up for every row).
+    private var places: [DataValue: Int] = [:]
+    func place(of value: DataValue) -> Int? { places[value] }
     /// What a discrete colour or shape scale gives for each value of the domain (cycled).
     var outputs: [String] = []
     var ramp: (@Sendable (Double) -> ChartColor)?
@@ -36,7 +44,9 @@ struct ChartScale {
 
     func number(_ value: DataValue?) -> Double? {
         guard let continuous, let n = value?.number, !n.isNaN else { return nil }
-        return continuous(n)
+        // (A value the scale has no place for, as zero on a logarithmic one: no number, and not one that is none.)
+        let size = continuous(n)
+        return size.isFinite ? size : nil
     }
 
     func color(_ value: DataValue?) -> String? {
@@ -45,7 +55,7 @@ struct ChartScale {
             guard let n = value.number, !n.isNaN else { return nil }
             return ramp(continuous.fraction(n)).css
         }
-        guard !outputs.isEmpty, let i = domain.firstIndex(of: value) else { return nil }
+        guard !outputs.isEmpty, let i = place(of: value) else { return nil }
         return outputs[i % outputs.count]
     }
 
@@ -85,7 +95,18 @@ struct ScaleBuilder {
     func extent(_ channel: Channel) -> (lo: Double, hi: Double, bins: BinParameters?)? {
         var lo = Double.infinity, hi = -Double.infinity
         var bins: BinParameters?
-        func add(_ v: Double?) { if let v, v.isFinite { lo = min(lo, v); hi = max(hi, v) } }
+        // A logarithmic scale has no place for zero, and none for both signs at once: it covers
+        // the values above zero, or else those below.
+        let isLog = scaleKind(channel)?.0 == .log
+        var lowBelow = Double.infinity, highBelow = -Double.infinity
+        func add(_ v: Double?) {
+            guard let v, v.isFinite else { return }
+            if isLog, v <= 0 {
+                if v < 0 { lowBelow = min(lowBelow, v); highBelow = max(highBelow, v) }
+                return
+            }
+            lo = min(lo, v); hi = max(hi, v)
+        }
         let second: Channel? = channel == .x ? .x2 : channel == .y ? .y2 : nil
         for (unit, r) in uses(channel) {
             if r.isDatum { add(datumNumber(r)); continue }
@@ -101,6 +122,7 @@ struct ScaleBuilder {
             }
             for row in unit.rows { for f in fields { add(InMemoryTransformer.valid(row[f])) } }
         }
+        if isLog, lo > hi { lo = lowBelow; hi = highBelow }
         guard lo <= hi else { return nil }
         return (lo, hi, bins)
     }

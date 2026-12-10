@@ -9,25 +9,31 @@ import Testing
 /// A result that counts what is asked of its statistics.
 private final class WatchedResult: ResultHandle, @unchecked Sendable {
     final class Statistics: ColumnStatistics, @unchecked Sendable {
-        var calls: [String] = []
-        var basis: StatisticsBasis { calls.append("basis"); return .allRows(0) }
-        func summary() async throws -> [ColumnSummary] { calls.append("summary"); return [] }
-        func histograms(binCount: Int) async throws -> [ColumnHistogram] { calls.append("histograms"); return [] }
-        func topValues(limit: Int) async throws -> [ColumnTopValues] { calls.append("topValues"); return [] }
-        func cancel() { calls.append("cancel") }
+        // (Asked from the model's task, read by the test: behind a lock.)
+        private let lock = NSLock()
+        private var made: [String] = []
+        var calls: [String] { lock.withLock { made } }
+        private func note(_ call: String) { lock.withLock { made.append(call) } }
+        var basis: StatisticsBasis { note("basis"); return .allRows(0) }
+        func summary() async throws -> [ColumnSummary] { note("summary"); return [] }
+        func histograms(binCount: Int) async throws -> [ColumnHistogram] { note("histograms"); return [] }
+        func topValues(limit: Int) async throws -> [ColumnTopValues] { note("topValues"); return [] }
+        func cancel() { note("cancel") }
     }
     let columns: [ResultColumn]
     let rowCount: Int
     let isComplete = true
     let watched = Statistics()
-    var statisticsAsked = 0
+    private let lock = NSLock()
+    private var asked = 0
+    var statisticsAsked: Int { lock.withLock { asked } }
 
     init(like other: ResultHandle, rowCount: Int, columns: [ResultColumn]? = nil) {
         self.columns = columns ?? other.columns
         self.rowCount = rowCount
     }
 
-    var statistics: ColumnStatistics { statisticsAsked += 1; return watched }
+    var statistics: ColumnStatistics { lock.withLock { asked += 1 }; return watched }
     func page(offset: Int, count: Int) async throws -> ResultPage { throw EngineError.closed }
     func page(offset: Int, count: Int, structured: Bool, textLimit: Int?) async throws -> ResultPage { throw EngineError.closed }
     func cell(row: Int, column: Int) async throws -> NestedValue { throw EngineError.closed }

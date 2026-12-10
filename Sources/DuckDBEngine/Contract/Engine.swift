@@ -52,6 +52,10 @@ public enum ResultStoreState: Sendable, Equatable {
     /// or another window, holds it): this instance works with an ephemeral one. Not an error;
     /// the reason is for a log.
     case fallback(reason: String)
+    /// There is no place on disk where results can be written (the folder for them cannot be made or written
+    /// to): the rows of results are held in memory, and are gone when the instance closes. Not an error; the
+    /// reason is DuckDB's or the system's words for what went wrong.
+    case inMemory(reason: String)
 }
 
 /// How an instance is opened. These cannot be changed afterwards.

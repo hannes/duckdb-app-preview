@@ -397,7 +397,9 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
     func viewWords(after handle: ResultHandle, sql: String = "") async -> String {
         // (Without a conversation whose files they would be, nothing is made.)
         guard let instance, let own = viewFiles, let operators = handle.profile?.operators else { return "" }
-        let found = AskFileViews.reads(in: operators, home: homeDirectory)
+        var found = AskFileViews.reads(in: operators, home: homeDirectory)
+        // (A Parquet file that was only counted is in no scan: DuckDB had the answer from its footer.)
+        for read in AskFileViews.footerReads(in: operators, of: sql, home: homeDirectory) where !found.contains(where: { $0.plan.source == read.plan.source }) { found.append(read) }
         guard !found.isEmpty else { return "" }
         let known = AskFileViews.names(in: await snapshot())
         var reads = found.filter { read in known[read.plan.source] == nil && !own.contains { read.plan.source.hasPrefix($0 + "/") } }
@@ -1089,37 +1091,204 @@ public final class AskTools: ToolExecutor, @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// The reading part of a statement that changes something, as a query DuckDB can bind without running anything:
-    /// the SELECT of CREATE TABLE/VIEW ... AS and of COPY (...) TO, the rows a DELETE or an UPDATE would touch.
-    /// `nil`: the statement has no such part that is known (ALTER, INSERT ... VALUES, ATTACH).
-    static func readingPart(of statement: String) -> String? {
-        let text = statement.trimmingCharacters(in: .whitespacesAndNewlines)
-        func match(_ pattern: String) -> [String]? {
-            guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-                  let found = expression.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else { return nil }
-            return (1..<found.numberOfRanges).map { found.range(at: $0).location == NSNotFound ? "" : (text as NSString).substring(with: found.range(at: $0)) }
+    /// What the look at a proposal takes from the statement, read from DuckDB's own tokens (so that a comment, a
+    /// name in quotes, a string or a subquery is what DuckDB takes it for): the queries DuckDB can bind without
+    /// running anything, and the table or view the statement needs to be there, with which of the two it has to be.
+    struct ProposalReading: Equatable {
+        enum Object: String { case table, view }
+        /// The SELECT of CREATE ... AS, of COPY (...) TO and of an INSERT; the rows a DELETE or an UPDATE would touch;
+        /// a look at the table an INSERT, ALTER or DROP works on.
+        var queries: [String] = []
+        /// DROP TABLE, DROP VIEW, ALTER TABLE, ALTER VIEW without IF EXISTS: the name as written, in its parts.
+        var named: (parts: [String], kind: Object)?
+
+        static func == (a: ProposalReading, b: ProposalReading) -> Bool {
+            a.queries == b.queries && a.named?.parts == b.named?.parts && a.named?.kind == b.named?.kind
         }
-        if let parts = match("^CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TEMP(?:ORARY)?\\s+)?(?:TABLE|VIEW)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?[^\\s(]+\\s+AS\\s+((?:SELECT|FROM|WITH)\\b.*)$") { return parts[0] }
-        if let parts = match("^COPY\\s*\\((.*)\\)\\s*TO\\s") { return parts[0] }
-        if let parts = match("^DELETE\\s+FROM\\s+(.*)$") { return "SELECT 1 FROM " + parts[0] }
-        if let parts = match("^UPDATE\\s+(\\S+(?:\\s+(?:AS\\s+)?(?!SET\\b)\\w+)?)\\s+SET\\s+.*?(\\sWHERE\\s.*)?$") { return "SELECT 1 FROM " + parts[0] + parts[1] }
-        return nil
     }
 
-    /// DuckDB's error for the reading part of a proposal (bound, nothing run): a function that does not exist, a column
-    /// that is not there. A proposal that would fail when the person runs it is not shown: the model repairs it first
+    static func proposalReading(of statement: String, syntax: SQLSyntax) -> ProposalReading {
+        let text = statement as NSString
+        var tokens = syntax.tokens(in: statement).filter { $0.kind != .comment }
+        while tokens.last?.kind == .terminator { tokens.removeLast() }
+        guard !tokens.isEmpty else { return ProposalReading() }
+        let end = tokens[tokens.count - 1].range.upperBound
+        func raw(_ index: Int) -> String { index < tokens.count ? text.substring(with: NSRange(location: tokens[index].range.lowerBound, length: tokens[index].range.count)) : "" }
+        func word(_ index: Int) -> String { index < tokens.count && tokens[index].kind != .string ? raw(index).uppercased() : "" }
+        func isName(_ index: Int) -> Bool { index < tokens.count && (tokens[index].kind == .identifier || tokens[index].kind == .keyword) }
+        /// The text from one token to before another (or to the end), as it was written.
+        func slice(_ from: Int, _ to: Int? = nil) -> String {
+            guard from < tokens.count else { return "" }
+            let upper = to.map { $0 < tokens.count ? tokens[$0].range.lowerBound : end } ?? end
+            return text.substring(with: NSRange(location: tokens[from].range.lowerBound, length: max(0, upper - tokens[from].range.lowerBound))).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        /// After the bracket that closes the one at `index`.
+        func afterBrackets(_ index: Int) -> Int {
+            var depth = 0, at = index
+            while at < tokens.count {
+                if word(at) == "(" { depth += 1 } else if word(at) == ")" { depth -= 1; if depth == 0 { return at + 1 } }
+                at += 1
+            }
+            return at
+        }
+        /// A name of one or more parts joined by dots, from `index`: its parts as written, and what follows it.
+        func name(_ index: Int) -> (parts: [String], next: Int)? {
+            guard isName(index) else { return nil }
+            var parts = [raw(index)], at = index + 1
+            while word(at) == ".", isName(at + 1) { parts.append(raw(at + 1)); at += 2 }
+            return (parts, at)
+        }
+        /// The first of these words from `index` on that belongs to the statement itself, not to something in brackets.
+        func topLevel(_ words: Set<String>, from index: Int) -> Int? {
+            var depth = 0, at = index
+            while at < tokens.count {
+                let here = word(at)
+                if here == "(" { depth += 1 } else if here == ")" { depth -= 1 } else if depth == 0, words.contains(here) { return at }
+                at += 1
+            }
+            return nil
+        }
+        func startsQuery(_ index: Int) -> Bool { ["SELECT", "FROM", "WITH"].contains(word(index)) }
+
+        // WITH name [(columns)] AS [[NOT] MATERIALIZED] (...), ... before the statement's own first word.
+        var at = 0
+        var with = ""
+        if word(0) == "WITH" {
+            at = word(1) == "RECURSIVE" ? 2 : 1
+            while at < tokens.count {
+                guard isName(at) else { return ProposalReading() }
+                at += 1
+                if word(at) == "(" { at = afterBrackets(at) }
+                guard word(at) == "AS" else { return ProposalReading() }
+                at += 1
+                if word(at) == "NOT" { at += 1 }
+                if word(at) == "MATERIALIZED" { at += 1 }
+                guard word(at) == "(" else { return ProposalReading() }
+                at = afterBrackets(at)
+                if word(at) == "," { at += 1 } else { break }
+            }
+            with = slice(0, at) + " "
+        }
+        var reading = ProposalReading()
+        let look = "SELECT 1 FROM "
+        switch word(at) {
+        case "CREATE":
+            var next = at + 1
+            if word(next) == "OR", word(next + 1) == "REPLACE" { next += 2 }
+            if ["TEMP", "TEMPORARY", "PERSISTENT"].contains(word(next)) { next += 1 }
+            guard ["TABLE", "VIEW"].contains(word(next)) else { break }
+            next += 1
+            if word(next) == "IF", word(next + 1) == "NOT", word(next + 2) == "EXISTS" { next += 3 }
+            guard let made = name(next) else { break }
+            next = made.next
+            if word(next) == "(" { next = afterBrackets(next) }
+            if word(next) == "AS", startsQuery(next + 1) { reading.queries = [slice(next + 1)] }
+        case "COPY":
+            guard word(at + 1) == "(" else { break }
+            let close = afterBrackets(at + 1)
+            if word(close) == "TO", close - 1 > at + 2 { reading.queries = [slice(at + 2, close - 1)] }
+        case "INSERT":
+            var next = at + 1
+            if word(next) == "OR" { next += 2 }
+            guard word(next) == "INTO", let into = name(next + 1) else { break }
+            next = into.next
+            reading.queries = [look + into.parts.joined(separator: ".")]
+            if word(next) == "AS", isName(next + 1) { next += 2 }
+            // (A bracket here is the list of columns, or the query itself in brackets.)
+            if word(next) == "(", !startsQuery(next + 1), word(next + 1) != "VALUES" { next = afterBrackets(next) }
+            if word(next) == "BY", ["NAME", "POSITION"].contains(word(next + 1)) { next += 2 }
+            // What it inserts, when that is a query (without what follows a query only in an INSERT).
+            if startsQuery(next) || (word(next) == "(" && startsQuery(next + 1)) {
+                let stop = topLevel(["ON", "RETURNING"], from: next).flatMap { word($0) == "ON" && word($0 + 1) != "CONFLICT" ? nil : $0 }
+                reading.queries.append(with + slice(next, stop))
+            }
+        case "UPDATE":
+            guard let table = name(at + 1), let set = topLevel(["SET"], from: table.next) else { break }
+            let target = slice(at + 1, set)
+            if !with.isEmpty { reading.queries.append(look + table.parts.joined(separator: ".")) }
+            let stop = topLevel(["RETURNING"], from: set)
+            // (With a second table, FROM, its condition names what this look does not have: the table alone.)
+            if topLevel(["FROM"], from: set) == nil, let condition = topLevel(["WHERE"], from: set), condition < stop ?? tokens.count {
+                reading.queries.append(with + look + target + " " + slice(condition, stop))
+            } else {
+                reading.queries.append(look + target)
+            }
+        case "DELETE":
+            guard word(at + 1) == "FROM", let table = name(at + 2) else { break }
+            if !with.isEmpty { reading.queries.append(look + table.parts.joined(separator: ".")) }
+            let stop = topLevel(["RETURNING"], from: table.next)
+            if let using = topLevel(["USING"], from: table.next) {
+                reading.queries.append(look + slice(at + 2, using))
+            } else {
+                reading.queries.append(with + look + slice(at + 2, stop))
+            }
+        case "ALTER", "DROP":
+            guard ["TABLE", "VIEW"].contains(word(at + 1)), word(at + 2) != "IF", let object = name(at + 2) else { break }
+            reading.queries = [look + object.parts.joined(separator: ".")]
+            reading.named = (object.parts, word(at + 1) == "TABLE" ? .table : .view)
+        default: break
+        }
+        return reading
+    }
+
+    /// The queries of `proposalReading`.
+    static func readingParts(of statement: String, syntax: SQLSyntax) -> [String] { proposalReading(of: statement, syntax: syntax).queries }
+
+    /// DROP TABLE on a view, DROP VIEW on a table, ALTER TABLE on a view: the name is there, and the statement
+    /// fails all the same. Asked of the catalog by the name's parts; said only when what is there under the name is
+    /// of the other kind and nothing of the kind the statement names is.
+    private func wrongKindWords(_ named: (parts: [String], kind: ProposalReading.Object), session: Session) async -> String? {
+        func plain(_ part: String) -> (text: String, exact: Bool) {
+            part.hasPrefix("\"") && part.hasSuffix("\"") && part.count >= 2 ? (String(part.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\""), true) : (part, false)
+        }
+        func equals(_ column: String, _ part: String) -> String {
+            let value = plain(part)
+            let literal = "'" + value.text.replacingOccurrences(of: "'", with: "''") + "'"
+            return value.exact ? "\(column) = \(literal)" : "lower(\(column)) = lower(\(literal))"
+        }
+        let parts = named.parts
+        func condition(_ nameColumn: String) -> String {
+            var all = [equals(nameColumn, parts[parts.count - 1])]
+            if parts.count == 2 { all.append("(" + equals("schema_name", parts[0]) + " OR " + equals("database_name", parts[0]) + ")") }
+            if parts.count >= 3 { all += [equals("schema_name", parts[parts.count - 2]), equals("database_name", parts[parts.count - 3])] }
+            return all.joined(separator: " AND ")
+        }
+        let question = "SELECT (SELECT count(*) FROM duckdb_tables() WHERE \(condition("table_name"))) AS tables, (SELECT count(*) FROM duckdb_views() WHERE NOT internal AND \(condition("view_name"))) AS views"
+        guard case .result(let handle) = await session.run(question, options: RunOptions(readOnly: true), onProgress: nil).status else { return nil }
+        defer { handle.dispose() }
+        guard let page = try? await handle.page(offset: 0, count: 1), page.rowCount == 1,
+              let tables = page.text(row: 0, column: 0).flatMap({ Int($0) }), let views = page.text(row: 0, column: 1).flatMap({ Int($0) }) else { return nil }
+        let name = parts.joined(separator: ".")
+        switch named.kind {
+        case .table where tables == 0 && views > 0: return "\(name) is a view, not a table: a view is changed with ALTER VIEW and removed with DROP VIEW."
+        case .view where views == 0 && tables > 0: return "\(name) is a table, not a view: a table is changed with ALTER TABLE and removed with DROP TABLE."
+        default: return nil
+        }
+    }
+
+    /// DuckDB's error for the reading parts of a proposal (bound, nothing run): a function that does not exist, a column
+    /// that is not there, a table to insert into that is not there. A proposal that would fail when the person runs it is not shown: the model repairs it first
     /// (evaluation: COPY (SELECT * FROM read_csv_gzip(...)) was offered with a Run button).
     func proposalError(_ statement: String) async -> String? {
-        guard let session, let reading = AskTools.readingPart(of: statement) else { return nil }
-        // DESCRIBE binds the query and runs nothing (of a file it reads the beginning, as any look at it does).
-        let describe = "DESCRIBE " + reading
+        guard let session else { return nil }
         var error: String?
-        switch await session.run(describe, options: RunOptions(readOnly: true), onProgress: nil).status {
-        case .result(let handle): handle.dispose()
-        case .failed(let failure):
-            if failure.isReadOnlyRefusal { error = await unknownFunctionWords(for: failure, session: session) }
-            else { error = AskSQL.words(for: failure, in: describe, shownAs: reading) }
-        default: break
+        let proposal = AskTools.proposalReading(of: statement, syntax: syntax)
+        for reading in proposal.queries where error == nil {
+            // DESCRIBE binds the query and runs nothing (of a file it reads the beginning, as any look at it does).
+            let describe = "DESCRIBE " + reading
+            switch await session.run(describe, options: RunOptions(readOnly: true), onProgress: nil).status {
+            case .result(let handle): handle.dispose()
+            case .failed(let failure):
+                // (The statement itself was parsed before this: what does not parse here is this look's own reading
+                // of it, and says nothing about the statement.)
+                if failure.kind == .syntax { break }
+                if failure.isReadOnlyRefusal { error = await unknownFunctionWords(for: failure, session: session) }
+                else { error = AskSQL.words(for: failure, in: describe, shownAs: reading) }
+            default: break
+            }
+        }
+        if error == nil, let named = proposal.named, let words = await wrongKindWords(named, session: session) {
+            return "Not shown to the person: this statement would fail when it is run. " + words + "\nRepair it and propose the whole statement again."
         }
         guard let error else { return nil }
         return "Not shown to the person: this statement would fail when it is run. DuckDB says about its reading part:\n" + error

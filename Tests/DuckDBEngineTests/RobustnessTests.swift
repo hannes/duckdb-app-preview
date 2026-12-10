@@ -164,7 +164,7 @@ import DuckDBEngineMock
         guard case .result(let handle) = await third else { Issue.record("the third preview did not run"); return }
         #expect(try await handle.page(offset: 0, count: 1).text(row: 0, column: 0) == "3")
         #expect(Date().timeIntervalSince(started) < TestTiming.patience)           // the second did not run (it would for two minutes)
-        // A run that waits is not cancelled by an interrupt.
+        // A run that waits behind a preview is not cancelled by an interrupt: the preview gives way to it.
         async let running = session.preview(slow, policy: policy)
         for _ in 0..<Int(TestTiming.patience * 50) where !session.isBusy { try await Task.sleep(nanoseconds: 20_000_000) }
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -189,5 +189,23 @@ import DuckDBEngineMock
         session.interrupt()
         guard case .interrupted = await first, case .interrupted = await second else { Issue.record("the mock ran a stale preview"); return }
         guard case .result = await session.preview("SELECT * FROM customers", policy: policy) else { Issue.record("no preview"); return }
+    }
+}
+
+@Suite struct AStatementThatGoesDeep {
+    /// DuckDB binds and plans some statements as deep as they are wide; the threads of a queue have little stack.
+    @Test func someHundredDistinctCountsAreCheckedPreviewedAndRun() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let count = 400
+        let sql = "SELECT " + (0..<count).map { "count(DISTINCT range + \($0)) AS n\($0)" }.joined(separator: ", ") + " FROM range(10)"
+        _ = await session.check(sql, policy: .standard)
+        _ = await session.preview(sql, policy: .patient)
+        let result = try #require(await session.run(sql, onProgress: nil).result)
+        #expect(result.columns.count == count)
+        let page = try await result.page(offset: 0, count: 1)
+        #expect(page.text(row: 0, column: 0) == "10" && page.text(row: 0, column: count - 1) == "10")
+        await instance.close()
     }
 }

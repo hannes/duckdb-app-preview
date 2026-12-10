@@ -10,10 +10,13 @@ final class Scratch {
     let directory: URL
     let engine: LocalEngine
 
-    init(inMemoryRowLimit: Int = 100_000) throws {
+    /// - Parameter minimumFreeDiskSpace: what is to stay free on the disk (`nil`: the engine's own figure).
+    init(inMemoryRowLimit: Int = 100_000, minimumFreeDiskSpace: Int? = nil) throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("duckdb-engine-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("home"), withIntermediateDirectories: true)
-        engine = try LocalEngine(configuration: .init(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit, threads: TestTiming.threads))
+        var configuration = LocalEngine.Configuration(resultStoreDirectory: directory.appendingPathComponent("results"), inMemoryRowLimit: inMemoryRowLimit, threads: TestTiming.threads)
+        if let minimumFreeDiskSpace { configuration.minimumFreeDiskSpace = minimumFreeDiskSpace }
+        engine = try LocalEngine(configuration: configuration)
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
 
@@ -469,6 +472,51 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         #expect(Date().timeIntervalSince(closing) < TestTiming.bound(3))
     }
 
+    /// The interrupt comes at any moment of the statement's beginning: before DuckDB has it, while the pipe is
+    /// being opened, after. A statement that was asked to stop does not come back with a result.
+    @Test(.timeLimit(.minutes(2))) func anInterruptAtAnyMomentOfAStatementThatWaitsForANamedPipe() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let pipe = scratch.directory.appendingPathComponent("feed.csv").path
+        #expect(mkfifo(pipe, 0o600) == 0)
+        func poke() { let writer = Darwin.open(pipe, O_WRONLY | O_NONBLOCK); if writer >= 0 { Darwin.close(writer) } }
+        for round in 0..<40 {
+            async let running = session.run(round % 2 == 0 ? "SELECT * FROM read_csv('\(pipe)')" : "CREATE TABLE fed\(round) AS FROM '\(pipe)'", onProgress: nil)
+            while (session as? LocalSession)?.isRunningForTests != true { await Task.yield() }
+            try await Task.sleep(nanoseconds: UInt64(round) * 100_000)
+            session.interrupt()
+            let rescue = Task { try await Task.sleep(nanoseconds: 8_000_000_000); while !Task.isCancelled { poke(); try await Task.sleep(nanoseconds: 50_000_000) } }
+            let outcome = await running
+            rescue.cancel()
+            #expect(outcome.isInterrupted, "round \(round): \(outcome.status)")
+        }
+        // No table was made of a pipe that was let go.
+        #expect(try await scalar(session, "SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'fed%'") == "0")
+        await instance.close()
+    }
+
+    /// A statement that still waits its turn behind another when the stop comes is not begun: it ends as a stopped one.
+    @Test(.timeLimit(.minutes(2))) func anInterruptTakesAStatementThatWaitsItsTurnOutOfTheQueue() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try #require(try instance.newSession() as? LocalSession)
+        _ = await session.run("CREATE TABLE t (a INTEGER)", onProgress: nil)
+        async let first = session.run(TestTiming.endless, onProgress: nil)
+        while !session.isRunningForTests { await Task.yield() }
+        async let second = session.run("INSERT INTO t VALUES (1)", onProgress: nil)
+        while session.waitingForTests < 2 { await Task.yield() }
+        session.interrupt()
+        #expect(await first.isInterrupted)
+        let outcome = await second
+        #expect(outcome.isInterrupted, "\(outcome.status)")
+        #expect(try await scalar(session, "SELECT count(*) FROM t") == "0")
+        // What is asked after the stop runs.
+        #expect(await session.run("INSERT INTO t VALUES (2)", onProgress: nil).error == nil)
+        #expect(try await scalar(session, "SELECT count(*) FROM t") == "1")
+        await instance.close()
+    }
+
     @Test func progressIsReportedAndAnInterruptEndsTheStatement() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()
@@ -653,8 +701,20 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         // An interrupt.
         _ = await session.run("BEGIN", onProgress: nil)
         _ = await session.run("INSERT INTO t VALUES (3)", onProgress: nil)
-        async let running = session.run("SELECT max(md5(i::VARCHAR)) FROM range(2000000000) r(i)", onProgress: nil)
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // Once DuckDB is at it (it reports how far it is): a statement that is stopped before it began ends nothing.
+        final class Begun: @unchecked Sendable {
+            private let lock = NSLock()
+            private var reports = 0
+            func add() { lock.withLock { reports += 1 } }
+            var count: Int { lock.withLock { reports } }
+        }
+        let begun = Begun()
+        async let running = session.run("SELECT max(md5(i::VARCHAR)) FROM range(2000000000) r(i)", onProgress: { _ in begun.add() })
+        var waited = 0.0
+        while begun.count < 2, waited < 30 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            waited += 0.05
+        }
         session.interrupt()
         #expect(await running.isInterrupted)
         #expect(await session.run("SELECT count(*) FROM t", onProgress: nil).error?.kind == .transactionAborted)
@@ -739,6 +799,52 @@ func substring(_ text: String, _ range: UTF16Range?) -> String? {
         // How far past the budget: within the minute on any machine, within 3 s on one that is free.
         #expect(Date().timeIntervalSince(started) < TestTiming.patience)
         #expect(Date().timeIntervalSince(started) < TestTiming.bound(3))
+        #expect(try await scalar(session, "SELECT 1") == "1")
+        await instance.close()
+    }
+
+    /// Interrupts that keep coming while the transaction of a read-only run or a preview is ended (every try to
+    /// end it is interrupted then) do not leave the session inside that transaction: the next statement ends it first.
+    @Test func aTransactionThatInterruptsKeptFromEndingIsEndedBeforeTheNextStatement() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try #require(try instance.newSession() as? LocalSession)
+        final class Asking: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            var isDone: Bool { lock.withLock { done } }
+            func finish() { lock.withLock { done = true } }
+        }
+        let connection = session.worker.connection
+        // (Whether an interrupt reaches every one of the eight tries is a matter of the moment: on a machine that
+        // is busy one ROLLBACK may get through. Then the case is set up again, until it is the case.)
+        let left: Bool = try await session.worker.perform { connection in
+            for _ in 0..<200 {
+                #expect(session.beginGuard() == nil)
+                let asking = Asking()
+                let stopped = DispatchSemaphore(value: 0)
+                for _ in 0..<2 {
+                    Thread.detachNewThread {
+                        while !asking.isDone { connection.interrupt() }
+                        stopped.signal()
+                    }
+                }
+                usleep(20_000)
+                session.endGuard()
+                asking.finish()
+                stopped.wait()
+                stopped.wait()
+                if session.guardLeftOpen { return true }
+            }
+            return false
+        }
+        _ = connection
+        #expect(left, "every ROLLBACK was interrupted: the case this test is about")
+        // The transaction could not write, and is still open: what runs next is not inside it.
+        let after = await session.run("CREATE TABLE made AS SELECT 1 AS one", onProgress: nil)
+        #expect(after.error == nil, "\(String(describing: after.error))")
+        #expect(try await scalar(session, "SELECT count(*) FROM made") == "1")
+        // A transaction of the person's own is not ended by a read-only run that cannot open one.
         #expect(try await scalar(session, "SELECT 1") == "1")
         await instance.close()
     }

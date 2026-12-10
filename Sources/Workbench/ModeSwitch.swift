@@ -67,11 +67,15 @@ public enum ModeSwitch {
     /// - Parameter attached: the names of the database files attached in the editor. The
     ///   editor keeps them open (and DuckDB lets one process have a file), so the terminal
     ///   starts without them.
-    public static func banner(for location: DatabaseLocation, attached: [String] = []) -> String? {
-        guard location.fileURL == nil else { return nil }
-        guard !attached.isEmpty else { return memoryBanner }
-        let names = attached.count <= 3 ? attached.joined(separator: ", ") : attached.prefix(3).joined(separator: ", ") + " and \(attached.count - 3) more"
-        return memoryBanner + " The attached \(attached.count == 1 ? "database" : "databases") \(names) \(attached.count == 1 ? "stays" : "stay") open in the editor and \(attached.count == 1 ? "is" : "are") not attached here."
+    /// - Parameter fileViews: the views of dropped files as they are typed (`files.penguins`). They are in a
+    ///   database of the editor's, in memory: the terminal has none of them, whatever the window's database is.
+    public static func banner(for location: DatabaseLocation, attached: [String] = [], fileViews: [String] = []) -> String? {
+        func some(_ names: [String]) -> String { names.count <= 3 ? names.joined(separator: ", ") : names.prefix(3).joined(separator: ", ") + " and \(names.count - 3) more" }
+        let views = fileViews.isEmpty ? nil : "the views of dropped files (\(some(fileViews)))"
+        guard location.fileURL == nil else { return views.map { "This terminal has the database file: it does not see \($0)." } }
+        let first = views.map { String(memoryBanner.dropLast()) + ", nor \($0)." } ?? memoryBanner
+        guard !attached.isEmpty else { return first }
+        return first + " The attached \(attached.count == 1 ? "database" : "databases") \(some(attached)) \(attached.count == 1 ? "stays" : "stay") open in the editor and \(attached.count == 1 ? "is" : "are") not attached here."
     }
 }
 

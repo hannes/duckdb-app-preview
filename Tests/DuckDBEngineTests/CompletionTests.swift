@@ -100,6 +100,38 @@ import Testing
         await instance.close()
     }
 
+    /// A table or view of another database that is attached (the views of dropped files are in one, `files`): it is
+    /// offered by its name where a table goes, and what is put in is the name that runs, `files.penguins`.
+    @Test func aViewOfAnAttachedDatabaseIsOfferedWithItsDatabase() async throws {
+        let (scratch, instance) = try await Suggestions.prepared()
+        defer { _ = scratch }
+        let session = try instance.newSession()
+        for sql in ["ATTACH ':memory:' AS files", "CREATE VIEW files.penguins AS SELECT 1 AS island, 2 AS \"body mass\"", "CREATE TABLE files.\"pen pals\" (a INTEGER)"] {
+            #expect(await session.run(sql, onProgress: nil).error == nil)
+        }
+        let (text, items) = await Suggestions.ask(instance, "SELECT * FROM pen|")
+        let view = try #require(items.first { $0.label == "penguins" }, "\(items.map(\.label))")
+        #expect(view.kind == .table || view.kind == .view)
+        #expect(view.insertText == "files.penguins")
+        #expect(view.detail?.contains("files") == true, "\(view.detail ?? "")")
+        #expect(view.replace == (text as NSString).length - 3..<(text as NSString).length)
+        #expect(items.first { $0.label == "pen pals" }?.insertText == "files.\"pen pals\"")
+        // The statement that is completed that way runs, and its columns are known behind it.
+        let ran = await session.run("SELECT island FROM files.penguins", onProgress: nil)
+        #expect(ran.error == nil)
+        let columns = await Suggestions.ask(instance, "SELECT isl| FROM files.penguins").items
+        #expect(columns.first?.label == "island")
+        // Behind the database's name: its tables, as they are.
+        let behind = await Suggestions.ask(instance, "SELECT * FROM files.pen|").items
+        #expect(behind.map(\.label).sorted() == ["pen pals", "penguins"] && behind.first { $0.label == "penguins" }?.insertText == "penguins")
+        // A table of the window's own database stays as it is; one in another schema of it is written with the schema.
+        let own = await Suggestions.ask(instance, "SELECT * FROM cust|").items
+        #expect(own.first { $0.label == "customers" }?.insertText == "customers")
+        let other = await Suggestions.ask(instance, "SELECT * FROM ord|").items
+        #expect(other.first { $0.label == "orders" }?.insertText == "sales.orders")
+        await instance.close()
+    }
+
     @Test func aNewTableIsKnownAfterTheStatementThatMadeIt() async throws {
         let (_, instance) = try await Suggestions.prepared()
         #expect(!(await Suggestions.ask(instance, "SELECT * FROM brand_n|").items.contains { $0.label == "brand_new" }))

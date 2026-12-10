@@ -46,6 +46,9 @@ open class SQLPreviewViewController: NSViewController {
     private var shownName = ""
     private let scroll = NSScrollView()
     public var limits = SQLPreviewLimits()
+    /// Without the line about the file: for SQL that is shown inside another preview. Set
+    /// before the view is loaded.
+    public var showsHeader = true
     /// The size of the editor's text in the app, unless the person chose another there.
     public static let fontSize: CGFloat = 13
 
@@ -93,6 +96,7 @@ open class SQLPreviewViewController: NSViewController {
         message.isSelectable = false
         message.translatesAutoresizingMaskIntoConstraints = false
         message.isHidden = true
+        header.isHidden = !showsHeader
         root.addSubview(header)
         root.addSubview(scroll)
         root.addSubview(message)
@@ -102,7 +106,7 @@ open class SQLPreviewViewController: NSViewController {
             header.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5),
+            showsHeader ? scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5) : scroll.topAnchor.constraint(equalTo: root.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             message.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             message.centerYAnchor.constraint(equalTo: root.centerYAnchor),

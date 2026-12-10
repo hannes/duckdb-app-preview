@@ -315,6 +315,9 @@ final class ChartReadoutView: NSView {
 
     override func layout() {
         super.layout()
-        label.frame = bounds.insetBy(dx: 6, dy: 4)
+        // (Before the box has a size, the rectangle inside its margins is the one that stands for "none", which
+        // lies at infinity: as a frame it gave the layout a constant past its limits, logged at every start.)
+        let inside = bounds.insetBy(dx: 6, dy: 4)
+        label.frame = inside.isNull || inside.isInfinite ? .zero : inside
     }
 }

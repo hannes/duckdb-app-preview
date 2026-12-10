@@ -107,7 +107,8 @@ public final class ResultEntry {
 
     /// A few words for the card: what the statement is and what it is about ("SELECT orders",
     /// "INSERT notes", "CREATE trips"), else its beginning.
-    public var title: String { ResultEntry.title(for: sql) }
+    /// (Worked out once: it reads the whole statement, and the strip asks for it at every change of the tab.)
+    public private(set) lazy var title: String = ResultEntry.title(for: sql)
 
     /// "1.2M rows", "42 rows inserted", "error", "expired".
     public var summary: String {
@@ -225,6 +226,8 @@ public final class ResultHistory {
     public var onChange: (() -> Void)?
     public private(set) var budget: ResultBudget
     private let now: () -> Date
+    /// The time as the history has it (a test gives it a clock of its own).
+    var currentDate: Date { now() }
     /// Where kept results outlive the session, if anywhere, and the tab they belong to there.
     public private(set) var persistence: ResultPersisting?
     public private(set) var tabID = UUID()
@@ -296,7 +299,7 @@ public final class ResultHistory {
         var bytes = 0
         if case .rows(let slot) = content { bytes = budget.sizing.approximateBytes(of: slot.base) }
         let entry = ResultEntry(sql: sql, kind: kind, origin: origin, date: now(), elapsed: elapsed, content: content, trace: trace, bytes: bytes)
-        entry.isPinned = pinned
+        entry.isPinned = pinned && canPin
         entry.lastViewed = budget.tick()
         if let slot = entry.slot {
             entry.persistedID = persistence?.keep(slot.base, sql: sql, date: entry.date, elapsed: elapsed, clientInfo: clientInfo(for: entry))
@@ -308,10 +311,13 @@ public final class ResultHistory {
         return entry
     }
 
-    /// At most `entriesPerTab`: the oldest go first, expired stubs before live ones, pinned last.
+    /// At most `entriesPerTab`: the oldest go first, expired stubs before live ones, one that is looked at after
+    /// those; a pinned one is not taken (there are never so many of them that one would have to go).
     private func trim() {
         while entries.count > max(1, budget.entriesPerTab) {
-            let index = entries.lastIndex { $0.isExpired && !$0.isPinned } ?? entries.lastIndex { !$0.isPinned && !isProtected($0) } ?? entries.count - 1
+            // (A pinned one never, while there is another: `pinLimit` sees to it that there is. The newest never.)
+            let index = entries.lastIndex { $0.isExpired && !$0.isPinned && !isProtected($0) } ?? entries.lastIndex { !$0.isPinned && !isProtected($0) }
+                ?? entries.lastIndex { !$0.isPinned && $0 !== entries.first } ?? entries.count - 1
             let entry = entries.remove(at: index)
             forget(entry)
             if viewed === entry { viewed = nil }
@@ -405,11 +411,24 @@ public final class ResultHistory {
 
     // MARK: pinning, removing
 
-    public func setPinned(_ entry: ResultEntry, _ pinned: Bool) {
+    /// The most results of this tab that can be pinned: one place stays for the latest result, so that a new
+    /// result never takes a pinned one's place.
+    public var pinLimit: Int { max(0, max(1, budget.entriesPerTab) - 1) }
+    public var canPin: Bool { entries.filter(\.isPinned).count < pinLimit }
+    /// What is said when a pin is refused.
+    public var pinRefusal: String {
+        "This tab has \(pinLimit) pinned result\(pinLimit == 1 ? "" : "s"), the most it keeps beside the latest one. Unpin or remove one to pin another."
+    }
+
+    /// False: it was not pinned, because the tab has as many pinned results as it keeps (`pinRefusal` says so).
+    @discardableResult
+    public func setPinned(_ entry: ResultEntry, _ pinned: Bool) -> Bool {
+        if pinned, !entry.isPinned, !canPin { return false }
         entry.isPinned = pinned
         if let id = entry.persistedID { persistence?.update(clientInfo: clientInfo(for: entry), for: id) }
         if !pinned { budget.enforce() }
         onChange?()
+        return true
     }
 
     public func remove(_ entry: ResultEntry) {
@@ -486,6 +505,14 @@ public final class ResultHistory {
         onChange?()
     }
 
+    /// An entry of an earlier session that is not from the store (`restore(cards:)`).
+    func append(restored entry: ResultEntry) {
+        entries.append(entry)
+        entries.sort { $0.date > $1.date }
+        trim()
+        onChange?()
+    }
+
     /// The session is going away (the tab or the window closes, the terminal takes the
     /// database): every handle is disposed of. With `keepSQL` the entries stay as expired stubs.
     public func releaseAll(keepSQL: Bool) {
@@ -501,6 +528,128 @@ public final class ResultHistory {
         viewed = nil
         hasNewerPreview = false
         onChange?()
+    }
+}
+
+// MARK: - what a run left that has no rows
+
+/// The card of a run that left no rows: an error, "42 rows changed", "Cancelled". It is in no result store (that
+/// keeps rows); the tab keeps it with its text, so that the strip comes back whole: a failed statement beside
+/// the results around it, with its words. A build that does not know the field leaves it out.
+public struct PersistedCard: Codable, Equatable, Sendable {
+    public var sql: String
+    /// The statement's kind by its name ("select", "create", ...; `PersistedCard.kind(named:)`).
+    public var kind: String
+    /// Seconds since 1970, with their fraction: cards of one run are in their order.
+    public var at: Double
+    public var elapsed: Double
+    /// "42 rows changed"; `nil` for an error.
+    public var message: String?
+    public var error: PersistedError?
+    public var isPinned: Bool?
+
+    /// An error as it was shown: DuckDB's words, the place, what it proposes, and which of the usual causes it is.
+    public struct PersistedError: Codable, Equatable, Sendable {
+        public var kind: String
+        public var type: String
+        public var subtype: String?
+        public var message: String
+        public var location: Int?
+        public var length: Int?
+        public var missingExtension: String?
+        /// The cause by its name, and what it names (`cause(_:)`); `nil` for none of the usual ones.
+        public var cause: [String]?
+        public var name: String?
+        public var candidates: [String]?
+        public var lineContext: String?
+
+        init(_ error: SQLError) {
+            kind = error.kind.rawValue
+            type = error.type
+            subtype = error.subtype
+            message = error.message
+            location = error.range?.lowerBound
+            length = error.range?.count
+            missingExtension = error.missingExtension
+            switch error.cause {
+            case .fileNotFound(let path): cause = ["fileNotFound", path]
+            case .noFilesMatch(let pattern): cause = ["noFilesMatch", pattern]
+            case .permissionDenied(let path): cause = ["permissionDenied", path]
+            case .missingExtension(let name): cause = ["missingExtension", name]
+            case .fileTooLargeToRead(let path, let size, let limit): cause = ["fileTooLargeToRead", path, String(size), String(limit)]
+            case .fileSizeUnknown(let location): cause = ["fileSizeUnknown", location]
+            case .other: cause = nil
+            }
+            name = error.name
+            candidates = error.candidates.isEmpty ? nil : error.candidates
+            lineContext = error.lineContext
+        }
+
+        var error: SQLError {
+            var read: SQLError.Cause = .other
+            if let cause, let first = cause.first {
+                let rest = Array(cause.dropFirst())
+                switch (first, rest.count) {
+                case ("fileNotFound", 1): read = .fileNotFound(rest[0])
+                case ("noFilesMatch", 1): read = .noFilesMatch(rest[0])
+                case ("permissionDenied", 1): read = .permissionDenied(rest[0])
+                case ("missingExtension", 1): read = .missingExtension(rest[0])
+                case ("fileTooLargeToRead", 3): read = .fileTooLargeToRead(path: rest[0], size: Int(rest[1]) ?? 0, limit: Int(rest[2]) ?? 0)
+                case ("fileSizeUnknown", 1): read = .fileSizeUnknown(location: rest[0])
+                default: break
+                }
+            }
+            let range: UTF16Range? = location.flatMap { start in length.map { start..<(start + max(0, $0)) } }
+            return SQLError(kind: SQLError.Kind(rawValue: kind) ?? .other, type: type, subtype: subtype, message: message, range: range,
+                            missingExtension: missingExtension, cause: read, name: name, candidates: candidates ?? [], lineContext: lineContext)
+        }
+    }
+
+    private static let kinds: [(String, StatementKind)] = [
+        ("select", .select), ("insert", .insert), ("update", .update), ("delete", .delete), ("merge", .merge), ("create", .create), ("drop", .drop),
+        ("alter", .alter), ("copy", .copy), ("export", .export), ("attach", .attach), ("detach", .detach), ("set", .set), ("pragma", .pragma), ("call", .call),
+        ("explain", .explain), ("transaction", .transaction), ("load", .load), ("updateExtensions", .updateExtensions), ("prepare", .prepare),
+        ("execute", .execute), ("vacuum", .vacuum), ("analyze", .analyze), ("multi", .multi), ("invalid", .invalid)]
+    static func name(of kind: StatementKind) -> String {
+        if case .other(let word) = kind { return "other:" + word }
+        return kinds.first { $0.1 == kind }?.0 ?? "other:"
+    }
+    static func kind(named name: String) -> StatementKind {
+        if name.hasPrefix("other:") { return .other(String(name.dropFirst(6))) }
+        return kinds.first { $0.0 == name }?.1 ?? .other("")
+    }
+}
+
+extension ResultHistory {
+    /// The cards of runs that left no rows, newest first: what the tab writes with its text.
+    public var cards: [PersistedCard] {
+        entries.compactMap { entry in
+            guard entry.origin == .run else { return nil }
+            var card = PersistedCard(sql: entry.sql, kind: PersistedCard.name(of: entry.kind), at: entry.date.timeIntervalSince1970, elapsed: entry.elapsed)
+            switch entry.content {
+            case .message(let text): card.message = text
+            case .failed(let error): card.error = PersistedCard.PersistedError(error)
+            case .rows, .expired: return nil
+            }
+            card.isPinned = entry.isPinned ? true : nil
+            return card
+        }
+    }
+
+    /// At launch: the cards the tab wrote, as entries of an earlier session, in the order of their times with
+    /// whatever is there already. (The kept results follow from the store: `restore(_:)` orders them all.)
+    public func restore(cards: [PersistedCard]) {
+        guard !cards.isEmpty else { return }
+        for card in cards {
+            let content: ResultEntry.Content
+            if let error = card.error { content = .failed(error.error) } else if let message = card.message { content = .message(message) } else { continue }
+            let entry = ResultEntry(sql: card.sql, kind: PersistedCard.kind(named: card.kind), origin: .run, date: Date(timeIntervalSince1970: card.at), elapsed: card.elapsed,
+                                    content: content, trace: nil, bytes: 0)
+            entry.isPinned = card.isPinned ?? false
+            entry.isFromPreviousSession = true
+            entry.lastViewed = 0
+            append(restored: entry)
+        }
     }
 }
 

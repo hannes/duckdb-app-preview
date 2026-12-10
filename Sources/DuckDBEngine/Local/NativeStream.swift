@@ -188,7 +188,7 @@ extension NativeConnection {
         try withHandle { handle in
             var statement: duckdb_prepared_statement?
             defer { duckdb_destroy_prepare(&statement) }
-            guard duckdb_prepare(handle, sql, &statement) == DuckDBSuccess else {
+            guard try DeepStack.run({ duckdb_prepare(handle, sql, &statement) }) == DuckDBSuccess else {
                 throw NativeError(text: duckdb_prepare_error(statement).map { String(cString: $0) } ?? "The statement could not be prepared.")
             }
             var pending: duckdb_pending_result?

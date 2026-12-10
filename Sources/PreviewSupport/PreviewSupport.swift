@@ -20,6 +20,9 @@ public enum PreviewDuckDB {
         return ok
     }()
 
+    /// "v2.0.1": what the DuckDB in the app says it is.
+    public static var version: String { String(cString: duckdb_library_version()) }
+
     /// The names under which DuckDB lists what `registered` registers.
     public static let extensions = ["autocomplete", "core_functions", "icu", "parquet"]
 }
@@ -84,6 +87,49 @@ public enum PreviewText {
     }
 }
 
+/// The scratch folders of previews: one per read, inside `root` (the extension's own temporary
+/// directory, in its sandbox container). A read removes its folder when it ends; what an
+/// earlier process left behind (it was killed, it crashed) is removed when the next one starts.
+public enum PreviewScratch {
+    static let prefix = "preview-"
+
+    /// "preview-<pid>-<uuid>": the process that owns it is in the name.
+    public static func make(in root: URL) throws -> URL {
+        let folder = root.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // As the system spells it (/private/var/..., not /var/...): DuckDB compares paths resolved.
+        guard let resolved = realpath(folder.path, nil) else { return folder }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+    }
+
+    /// Removes the folders of processes that are gone. Returns how many were removed.
+    @discardableResult public static func sweep(_ root: URL) -> Int {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return 0 }
+        var removed = 0
+        for name in names where name.hasPrefix(prefix) {
+            let parts = name.dropFirst(prefix.count).split(separator: "-", maxSplits: 1)
+            guard let first = parts.first, let pid = Int32(first), pid > 0, pid != getpid() else { continue }
+            // Gone: no such process. (EPERM means there is one that is not ours to signal.)
+            if kill(pid, 0) == -1, errno == ESRCH, (try? FileManager.default.removeItem(at: root.appendingPathComponent(name))) != nil { removed += 1 }
+        }
+        return removed
+    }
+
+    /// What is in `root` now (for the tests and the checks).
+    public static func leftovers(in root: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { $0.hasPrefix(prefix) }.sorted()
+    }
+
+    /// A path of our own making that may stand in a statement or be handed to a library:
+    /// nothing in it that SQL, a glob or a URI could read differently.
+    public static func isPlain(_ path: String) -> Bool {
+        !path.isEmpty && path.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F && !"'\"*?[]{}\\;%#".unicodeScalars.contains(scalar)
+        }
+    }
+}
+
 public struct PreviewFailure: Error, Sendable {
     public let message: String
     public init(message: String) { self.message = message }
@@ -100,21 +146,43 @@ public final class PreviewConnection {
 
     /// Opens a database in memory with `settings`; nil when DuckDB does not take one of them
     /// or does not start.
-    public init?(settings: [(String, String)]) {
-        guard PreviewDuckDB.registered else { return nil }
+    public convenience init?(settings: [(String, String)]) {
+        guard case .success(let opened) = Self.opening(path: nil, settings: settings) else { return nil }
+        self.init(database: opened.0, connection: opened.1)
+    }
+
+    private init(database: duckdb_database?, connection: duckdb_connection?) {
+        self.database = database
+        self.connection = connection
+    }
+
+    /// Opens the database file at `path` (a path of the caller's own making) with `settings`,
+    /// or says in DuckDB's words why not.
+    public static func open(path: String, settings: [(String, String)]) -> Result<PreviewConnection, PreviewFailure> {
+        opening(path: path, settings: settings).map { PreviewConnection(database: $0.0, connection: $0.1) }
+    }
+
+    private static func opening(path: String?, settings: [(String, String)]) -> Result<(duckdb_database?, duckdb_connection?), PreviewFailure> {
+        guard PreviewDuckDB.registered else { return .failure(PreviewFailure(message: "DuckDB's parts could not be registered.")) }
         var config: duckdb_config?
-        guard duckdb_create_config(&config) == DuckDBSuccess else { return nil }
+        guard duckdb_create_config(&config) == DuckDBSuccess else { return .failure(PreviewFailure(message: "DuckDB could not be configured.")) }
         defer { duckdb_destroy_config(&config) }
-        for (name, value) in settings where duckdb_set_config(config, name, value) != DuckDBSuccess { return nil }
+        for (name, value) in settings where duckdb_set_config(config, name, value) != DuckDBSuccess {
+            return .failure(PreviewFailure(message: "DuckDB does not take the setting \(name)."))
+        }
+        var database: duckdb_database?
+        var connection: duckdb_connection?
         var message: UnsafeMutablePointer<CChar>?
-        guard duckdb_open_ext(nil, &database, config, &message) == DuckDBSuccess else {
+        guard duckdb_open_ext(path, &database, config, &message) == DuckDBSuccess else {
+            let said = message.map { String(cString: $0) } ?? "DuckDB could not be started."
             duckdb_free(message)
-            return nil
+            return .failure(PreviewFailure(message: said))
         }
         guard duckdb_connect(database, &connection) == DuckDBSuccess, connection != nil else {
             duckdb_close(&database)
-            return nil
+            return .failure(PreviewFailure(message: "DuckDB could not be connected to."))
         }
+        return .success((database, connection))
     }
 
     /// One statement with `values` bound to its parameters, in order; every value of the

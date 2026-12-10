@@ -183,12 +183,21 @@ plutil -lint "$QL_PLIST" >/dev/null || fail "the Quick Look extension's Info.pli
   fail "the Quick Look extension is not a preview extension"
 nm -arch arm64 "$QUICKLOOK/Contents/MacOS/QuickLook" | grep "_OBJC_CLASS_\$_$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPrincipalClass' "$QL_PLIST")\$" >/dev/null ||
   fail "the Quick Look extension has no class of the name its Info.plist gives as principal"
-for type in org.apache.parquet org.iso.sql; do
+for type in org.apache.parquet org.iso.sql org.sqlite.sqlite3 org.duckdb.database-file; do
   /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionAttributes:QLSupportedContentTypes' "$QL_PLIST" | grep -x "[[:space:]]*$type" >/dev/null ||
     fail "the Quick Look extension does not preview $type"
   /usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations' "$PLIST" | grep "UTTypeIdentifier = $type\$" >/dev/null ||
     fail "the app does not declare $type, which its Quick Look extension previews"
 done
+/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionAttributes:QLSupportedContentTypes' "$QL_PLIST" | grep -x "[[:space:]]*org.duckdb.database" >/dev/null ||
+  fail "the Quick Look extension does not preview org.duckdb.database"
+/usr/libexec/PlistBuddy -c 'Print :UTExportedTypeDeclarations' "$PLIST" | grep 'UTTypeIdentifier = org.duckdb.database$' >/dev/null ||
+  fail "the app does not declare org.duckdb.database, which its Quick Look extension previews"
+# SQLite is the system's (/usr/lib/libsqlite3.dylib), used by the extension for SQLite files
+# and by nothing else: the app's own executable does not load it, and none is in the bundle.
+otool -L "$QUICKLOOK/Contents/MacOS/QuickLook" | grep -F '/usr/lib/libsqlite3.dylib' >/dev/null || fail "the Quick Look extension does not load the system's SQLite"
+if otool -L "$APP/Contents/MacOS/DuckDB" | grep -i sqlite >/dev/null; then fail "the app's executable loads SQLite, which only its Quick Look extension is to use"; fi
+if find "$APP" -iname '*sqlite*' | grep . >/dev/null; then fail "there is a SQLite in the bundle"; fi
 [ -n "${SPARKLE_PUBLIC_ED_KEY:-}" ] && plist_set SUPublicEDKey "$SPARKLE_PUBLIC_ED_KEY"
 [ -n "${PUBLIC_FEED_URL:-}" ] && plist_set SUFeedURL "$PUBLIC_FEED_URL"
 
@@ -242,6 +251,9 @@ done
 #   SQL: a file of statements that write, read, attach, install, load and change settings is
 #   previewed, and nothing may have happened: no file made, the locked database unchanged;
 #   and each of them, run on that database on purpose, must be refused.
+#   Databases: a DuckDB and a SQLite file with views, a trigger, a virtual table and computed
+#   columns are previewed; nothing in them may have run, no file may have changed or been
+#   made, and everything of two lists, run on their connections on purpose, must be refused.
 QL_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/quicklook-check.XXXXXX")"
 QL_CHECK="$(swift build -c release --arch "$(uname -m)" --scratch-path ".build/$(uname -m)" --show-bin-path)/quicklook-check"
 [ -x "$QL_CHECK" ] || fail "swift build produced no quicklook-check"
@@ -253,6 +265,11 @@ echo "    Quick Look: $(printf '%s\n' "$QL_SAYS" | tail -1)"
 if ! QL_SAYS="$(QUICKLOOK_CHECK_SCRATCH="$QL_SCRATCH" "$QL_CHECK" --sql-lockdown 2>&1)"; then
   printf '%s\n' "$QL_SAYS" | grep -v '^refused' >&2
   fail "the Quick Look preview of SQL files is not locked down"
+fi
+echo "    Quick Look: $(printf '%s\n' "$QL_SAYS" | tail -1)"
+if ! QL_SAYS="$(QUICKLOOK_CHECK_SCRATCH="$QL_SCRATCH" "$QL_CHECK" --db-lockdown 2>&1)"; then
+  printf '%s\n' "$QL_SAYS" | grep -v '^refused' >&2
+  fail "the Quick Look preview of database files is not locked down"
 fi
 echo "    Quick Look: $(printf '%s\n' "$QL_SAYS" | tail -1)"
 rmdir "$QL_SCRATCH" || fail "the Quick Look checks left something in $QL_SCRATCH"

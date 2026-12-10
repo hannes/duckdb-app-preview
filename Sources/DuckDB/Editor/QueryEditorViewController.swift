@@ -1902,6 +1902,10 @@ final class QueryEditorViewController: NSViewController, QueryEditing, NSTextVie
         return nil
     }
     var errorFixTitle: String? { errorFix?.title }
+    /// For checks: what is said beside the line of a run's error.
+    var runErrorBesideForChecks: String? { runError.map { EditorErrorMark.beside($0.message) } }
+    /// For checks: where the words of the errors are (`EditorTextView.messagePlacesForChecks`).
+    var errorWordsPlacesForChecks: [String] { textView.messagePlacesForChecks }
 
     @discardableResult func applyErrorFix() -> Bool {
         guard let fix = errorFix else { return false }

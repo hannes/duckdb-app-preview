@@ -102,6 +102,131 @@ import DuckDBEngineMock
         await own.close()
         await one.close()
     }
+
+    /// A second name of the same file (a hard link) is the same file: one instance, not two that write over each other.
+    @Test func aFileUnderASecondNameOfItsOwnIsTheSameFile() async throws {
+        let scratch = try Scratch()
+        let file = scratch.file("ducks.duckdb")
+        let other = scratch.file("geese.duckdb")
+        let one = try await scratch.open(.file(file))
+        _ = await (try one.newSession()).run("CREATE TABLE t AS SELECT 1 AS x", onProgress: nil)
+        try FileManager.default.linkItem(at: file, to: other)
+        #expect(scratch.engine.openInstance(at: other) === one)
+        do {
+            let second = try await scratch.open(.file(other))
+            await second.close()
+            Issue.record("opened a file a second time under its other name")
+        } catch EngineError.alreadyOpen {}
+        let two = try await scratch.open()
+        #expect(await (try two.newSession()).run("ATTACH '\(other.path)' AS mine", onProgress: nil).error?.message.contains("open in another window") == true)
+        await two.close()
+        await one.close()
+        // Closed: free under either name.
+        let again = try await scratch.open(.file(other))
+        await again.close()
+    }
+
+    /// Where the volume takes capitals and small letters for the same (as a Mac's does unless made otherwise),
+    /// a name written the other way is the same file: one instance, not two that write over each other.
+    @Test func aFileUnderItsNameWrittenTheOtherWayIsTheSameFile() async throws {
+        let scratch = try Scratch()
+        let file = scratch.file("Ducks.duckdb")
+        let other = scratch.file("DUCKS.DUCKDB")
+        let one = try await scratch.open(.file(file))
+        _ = await (try one.newSession()).run("CREATE TABLE t AS SELECT 1 AS x", onProgress: nil)
+        guard FileManager.default.fileExists(atPath: other.path) else {
+            // (A volume that tells them apart: they are two files.)
+            await one.close()
+            return
+        }
+        #expect(LocalEngine.key(other) == LocalEngine.key(file))
+        #expect(scratch.engine.openInstance(at: other) === one)
+        do {
+            let second = try await scratch.open(.file(other))
+            await second.close()
+            Issue.record("opened a file a second time under its name in capitals")
+        } catch EngineError.alreadyOpen {}
+        let two = try await scratch.open()
+        #expect(await (try two.newSession()).run("ATTACH '\(other.path)' AS mine", onProgress: nil).error?.message.contains("open in another window") == true)
+        await two.close()
+        await one.close()
+    }
+}
+
+@Suite struct ADiskThatIsNearlyFull {
+    /// The room on a volume is read anew each time, also through the same address (the result store's folder is one
+    /// address for as long as the app runs). Runs when DUCKDB_APP_SMALL_VOLUME names a folder on a small volume of
+    /// the test's own: on the disk everything else uses the figure moves by itself.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DUCKDB_APP_SMALL_VOLUME"] != nil))
+    func theRoomOnAVolumeIsReadAnewEachTime() throws {
+        let volume = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["DUCKDB_APP_SMALL_VOLUME"]), isDirectory: true)
+        let before = try #require(DiskSpace.available(at: volume))
+        let filler = volume.appendingPathComponent("filler-\(UUID().uuidString)")
+        try Data(count: 3_000_000).write(to: filler)
+        defer { try? FileManager.default.removeItem(at: filler) }
+        let after = try #require(DiskSpace.available(at: volume))
+        #expect(before - after >= 2_900_000 && before - after < 3_200_000, "\(before) then \(after)")
+    }
+
+    /// Less free than is to stay free: a result that is small is kept all the same (a count, a few rows are what
+    /// one looks at on such a Mac too), one that grows is stopped, and with next to nothing free none is begun.
+    @Test func aSmallResultIsKeptAndOneThatGrowsIsStopped() async throws {
+        let probe = try Scratch()
+        let free = DiskSpace.available(at: probe.directory).map { Int($0) } ?? 0
+        // (Not on a machine whose disk is that full itself.)
+        guard free > 4 << 30 else { return }
+        let scratch = try Scratch(minimumFreeDiskSpace: free + (1 << 30))
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        #expect(try await scalar(session, "SELECT 42") == "42")
+        let looked = await session.run("SELECT range FROM range(1000)", options: RunOptions(readOnly: true), onProgress: nil)
+        #expect(looked.result?.rowCount == 1_000, "\(looked.status)")
+        looked.result?.dispose()
+        let before = instance.resultStoreByteSize
+        let large = await session.run("SELECT md5(range::VARCHAR) AS a, md5((range + 1)::VARCHAR) AS b FROM range(6000000)", onProgress: nil)
+        #expect(large.error?.kind == .resources && large.error?.message.contains("free space") == true)
+        #expect(instance.resultStoreByteSize - before < 200 << 20)
+        // What changes the database and keeps no result is not held up.
+        let made = await session.run("CREATE TABLE t AS SELECT 1 AS x", onProgress: nil)
+        #expect(made.error == nil, "\(made.status)")
+        await instance.close()
+
+        let full = try Scratch(minimumFreeDiskSpace: free * 16)
+        let other = try await full.open()
+        let refused = await (try other.newSession()).run("SELECT 42", onProgress: nil)
+        #expect(refused.error?.kind == .resources && refused.error?.message.contains("free space") == true)
+        await other.close()
+    }
+}
+
+@Suite struct AHomeThatCannotBeWrittenTo {
+    /// Nowhere to keep results on disk (a home folder on a volume that is read-only, a folder that was locked):
+    /// a database opens all the same and statements run; the rows of results are held in memory, and that is said.
+    @Test func aDatabaseOpensAndRunsWithItsResultsInMemory() async throws {
+        let scratch = try Scratch()
+        let locked = scratch.directory.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+        let engine = try LocalEngine(configuration: .init(resultStoreDirectory: locked.appendingPathComponent("Caches/results"), threads: TestTiming.threads))
+        for key in [ResultStoreKey?.none, .named("scratch")] {
+            var options = scratch.options()
+            options.resultStoreKey = key
+            let instance = try await engine.open(.memory, options: options)
+            guard case .inMemory(let reason) = instance.resultStoreState else { Issue.record("\(instance.resultStoreState)"); return }
+            #expect(!reason.isEmpty)
+            let session = try instance.newSession()
+            #expect(await session.run("CREATE TABLE ducks AS SELECT range AS id FROM range(5000)", onProgress: nil).error == nil)
+            let outcome = await session.run("SELECT id, id * 2 AS twice FROM ducks ORDER BY id", onProgress: nil)
+            let result = try #require(outcome.result, "\(outcome.status)")
+            #expect(result.rowCount == 5_000)
+            #expect(try await result.page(offset: 4_990, count: 10).text(row: 9, column: 1) == "9998")
+            #expect(result.persistentID == nil)
+            result.dispose()
+            await instance.close()
+        }
+        #expect((try? FileManager.default.contentsOfDirectory(atPath: locked.path)) == [])
+    }
 }
 
 @Suite struct TheCatalogsFingerprint {

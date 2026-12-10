@@ -429,4 +429,19 @@ func mixedScene() -> Scene {
         #expect(view.accessibilityChartDescriptor?.series.count == 1)
         #expect(view.isAccessibilityElement())
     }
+
+    /// The box beside the pointer is laid out before it has a size (it is made with the chart, and sized when the
+    /// pointer first rests on an item): its text then has no frame, not one at infinity. (Every start of the app
+    /// logged "NSLayoutConstraint is being configured with a constant that exceeds internal limits" for it.)
+    @MainActor @Test func theReadoutWithoutASizeGivesItsTextNoFrameAtInfinity() {
+        for size in [NSSize.zero, NSSize(width: 5, height: 3), NSSize(width: 12, height: 8), NSSize(width: 120, height: 40)] {
+            let readout = ChartReadoutView(frame: NSRect(origin: .zero, size: size))
+            readout.lines = ["x: 1", "y: 2"]
+            readout.layoutSubtreeIfNeeded()
+            readout.layout()
+            let frame = readout.subviews[0].frame
+            #expect(frame.origin.x.isFinite && frame.origin.y.isFinite && frame.origin.x <= 6 && frame.origin.y <= 4 && frame.width >= 0 && frame.height >= 0, "\(size): \(frame)")
+            if size.width > 12 { #expect(frame == NSRect(x: 6, y: 4, width: size.width - 12, height: size.height - 8)) }
+        }
+    }
 }

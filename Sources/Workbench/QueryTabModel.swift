@@ -306,8 +306,8 @@ public final class QueryTabModel {
     public var previewTarget: PreviewTargetInfo? { didSet { if previewTarget != oldValue { onChange?(.results) } } }
     /// The editor's own line about the preview (`QueryEditing.previewNote`): "Fetching preview
     /// from example.org…", why a statement is not previewed, that a chosen part fell back to
-    /// the whole query. The status line under the rows says it too, while the pane is about
-    /// the preview.
+    /// the whole query. It stands there only: the status line under the rows does not say it
+    /// a second time.
     public var editorNote: String? { didSet { if editorNote != oldValue { onChange?(.results) } } }
     /// Whether the line over the grid repeats why a statement is not previewed. The editor
     /// says so itself, along its own lower edge; a window without that line switches this on.
@@ -378,6 +378,19 @@ public final class QueryTabModel {
         return runs.contains { if case .result(let shown) = $0.outcome { return shown === slot } else { return false } }
     }
 
+    /// The cards an earlier session wrote, until the window has opened its database (`restoreSavedCards`).
+    private var savedCards: [PersistedCard]?
+    private var awaitsCards = false
+
+    /// The window has its database: the cards of an earlier session come back when it keeps results, with the
+    /// kept results that follow from the store; when it does not, they are let go as those are.
+    public func restoreSavedCards(kept: Bool) {
+        guard awaitsCards else { return }
+        awaitsCards = false
+        if kept { history.restore(cards: savedCards ?? []) }
+        savedCards = nil
+    }
+
     public convenience init(_ persisted: PersistedTab) {
         let length = (persisted.text as NSString).length
         let start = min(max(0, persisted.selectionLocation), length)
@@ -389,6 +402,8 @@ public final class QueryTabModel {
         // (Versions before kept the first character on screen: the line it is in.)
         scrollPosition = persisted.scroll ?? persisted.scrollLocation.map { EditorScrollPosition(line: LineIndex(persisted.text).line(at: $0)) }
         savedPreviewTarget = persisted.previewTarget
+        savedCards = persisted.cards
+        awaitsCards = persisted.cards != nil
         savedShownResult = persisted.shownResult
         awaitsKeptResults = persisted.shownResult != nil
         savedPaneMode = persisted.paneMode
@@ -409,6 +424,10 @@ public final class QueryTabModel {
         saved.paneMode = savedPaneMode
         saved.previewView = previewView
         saved.hasResultsArea = resultsArea.isShown
+        // The cards of runs without rows are kept where results are kept (not with the setting off, or an engine
+        // without a store); until the window knows which, what was read stays as it was.
+        let cards = awaitsCards ? savedCards ?? [] : (history.persistence == nil ? [] : history.cards)
+        saved.cards = cards.isEmpty ? nil : cards
         return saved
     }
 
@@ -862,7 +881,7 @@ public final class QueryTabModel {
     /// the next keystroke does not replace it. False when there is no preview to keep.
     @discardableResult
     public func keepPreview(sql: String) -> Bool {
-        guard let slot = previewSlot, !history.owns(slot) else { return false }
+        guard let slot = previewSlot, !history.owns(slot), history.canPin else { return false }
         history.add(sql: sql, kind: .select, origin: .preview, elapsed: previewElapsed, content: .rows(slot), trace: slot.base.profile.map(ExecutionTrace.init), pinned: true)
         return true
     }
@@ -979,9 +998,6 @@ public final class QueryTabModel {
             state.trace = estimate.map { ExecutionTrace(kind: .estimated, operators: $0.plan) }
             if state.trace == nil { state.traceNote = "This statement is not previewed, and there is no plan for it without running it.\n⌘↩ runs it and shows how it was executed." }
         default: break
-        }
-        if let editorNote, !editorNote.isEmpty {
-            state.status = state.status.isEmpty ? editorNote : state.status + " — " + editorNote
         }
         switch previewNote {
         case .none:

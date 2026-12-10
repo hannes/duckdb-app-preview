@@ -11,12 +11,14 @@ public enum AppName {
 
 /// How much memory a Mac has, in the steps models are recommended for.
 public enum MemoryTier: Int, Codable, Sendable, Comparable, CaseIterable {
-    case gb8 = 8, gb16 = 16, gb32 = 32, gb64 = 64
+    /// (48 GB is a step of its own: Macs are sold with it, and a model that needs well over
+    /// half of 32 GB runs there with room to spare.)
+    case gb8 = 8, gb16 = 16, gb32 = 32, gb48 = 48, gb64 = 64
 
     public static func < (a: MemoryTier, b: MemoryTier) -> Bool { a.rawValue < b.rawValue }
 
-    /// The tier of a Mac with this much memory (a 24 GB Mac is of the 16 GB tier; anything
-    /// under 16 GB is of the lowest).
+    /// The tier of a Mac with this much memory (a 24 GB Mac is of the 16 GB tier, a 36 GB
+    /// Mac of the 32 GB tier; anything under 16 GB is of the lowest).
     public static func tier(forPhysicalMemory bytes: UInt64) -> MemoryTier {
         let gigabytes = Double(bytes) / Double(1 << 30)
         // (A Mac sold as "16 GB" reports a little less than 16 GiB on some configurations.)
@@ -170,6 +172,17 @@ public enum ModelChoice {
     /// Whether the model can run here at all: it needs no more than three quarters of the memory.
     public static func fits(_ entry: ModelEntry, physicalMemory: UInt64) -> Bool {
         UInt64(max(0, entry.memoryBytes)) <= physicalMemory / 4 * 3
+    }
+
+    /// A model of the catalogue that is for a larger Mac than the smallest one that is offered a model.
+    public static func isLarger(_ entry: ModelEntry) -> Bool { !entry.isImported && entry.recommendedTier > minimumTier }
+
+    /// The models to list on a Mac with this much memory. The larger models are listed only
+    /// where they can run: a Mac they do not fit is shown the list it was always shown, not
+    /// rows it can do nothing with. `isHere`: the model's file, or part of it, is on this
+    /// Mac (then it is listed whatever its size, so that it can be removed).
+    public static func listed(_ entries: [ModelEntry], physicalMemory: UInt64, isHere: (ModelEntry) -> Bool = { _ in false }) -> [ModelEntry] {
+        entries.filter { !isLarger($0) || fits($0, physicalMemory: physicalMemory) || isHere($0) }
     }
 }
 

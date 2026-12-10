@@ -38,6 +38,17 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         #expect(AnswerText.pieces(of: "{{result:}}x") == [.prose("x")])
     }
 
+    /// A name in code inside words in bold is the name in code, and a source cited there is the source: both stood
+    /// there as they were typed, with their marks.
+    @Test func codeAndASourceInsideBoldAreWhatTheyAre() {
+        #expect(AnswerText.blocks(of: "**The `orders` table** has **`o_custkey`** and **more {{doc:csv/options}}**.", citations: ["csv/options"]) == [
+            .paragraph([.bold("The "), .code("orders"), .bold(" table"), .text(" has "), .code("o_custkey"), .text(" and "), .bold("more"), .citation(id: "csv/options", number: 1), .text(".")]),
+        ])
+        #expect(AnswerText.plainText("**the `orders` table**") == "the orders table")
+        // A lone mark inside bold is a character, as it is outside.
+        #expect(AnswerText.blocks(of: "**5` wide**") == [.paragraph([.bold("5` wide")])])
+    }
+
     @Test func proseHasParagraphsListsCodeAndCitations() {
         let blocks = AnswerText.blocks(of: """
             # Reading it
@@ -444,7 +455,8 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         await setup.reload()
         let offer = try #require(setup.offer)
         #expect(offer.entry.id == "slide-rule-12b" && offer.isRecommended && offer.fits)
-        #expect(offer.facts == "7.4 GB download · needs 10.5 GB of memory · Apache 2.0")
+        // The sizes on one line, which is short enough to be read whole; the licence on the next, never cut off behind them.
+        #expect(offer.facts == "7.4 GB download · needs 10.5 GB of memory" && offer.terms == "Licence: Apache 2.0.")
         #expect(setup.rows.map(\.fits) == [true, true, false] && setup.rows[2].status == "Needs more memory than this Mac has")
         #expect(setup.memoryLine == "This Mac has 16 GB of memory.")
         setup.dismissOffer()
@@ -471,8 +483,14 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         #expect(setup.activeModel?.id == "abacus-4b")
         setup.choose("difference-engine-32b")                              // not downloaded, and too large: not chosen
         #expect(setup.activeModel?.id == "abacus-4b")
+        // A model that cannot be removed says why, and is still there; the next thing that works takes the words away.
+        library.cannotDelete["abacus-4b"] = .other("Another copy of DuckDB is downloading this model.")
+        await setup.delete("abacus-4b")
+        #expect(setup.problem == "Another copy of DuckDB is downloading this model." && setup.activeModel?.id == "abacus-4b" && setup.rows[0].state == .ready)
+        library.cannotDelete = [:]
         // The chosen model is deleted: the other ready one answers from now on.
         await setup.delete("abacus-4b")
+        #expect(setup.problem == nil)
         for _ in 0..<200 where setup.activeModel?.id != "slide-rule-12b" { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(setup.activeModel?.id == "slide-rule-12b")
         // After a relaunch the choice is the same.
@@ -488,7 +506,7 @@ private func query(_ sql: String) -> MockStep { .call(ToolName.runQuery, ["sql":
         setup.start()
         library.set(.downloading(received: 3_100_000_000, total: 7_400_000_000, isPaused: false), for: "slide-rule-12b")
         for _ in 0..<200 where setup.downloading == nil { try await Task.sleep(nanoseconds: 5_000_000) }
-        #expect(setup.downloading?.status == "3.1 GB of 7.4 GB" && setup.downloading?.state.fraction.map { abs($0 - 0.4189) < 0.001 } == true)
+        #expect(setup.downloading?.status == "3.1 GB of 7.4 GB · estimating the time left…" && setup.downloading?.state.fraction.map { abs($0 - 0.4189) < 0.001 } == true)
         library.set(.failed(.network("The network connection was lost."), received: 3_100_000_000), for: "slide-rule-12b")
         for _ in 0..<200 where setup.downloading != nil { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(setup.rows[1].status == "The download stopped: The network connection was lost. 3.1 GB are kept.")

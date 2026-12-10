@@ -517,8 +517,40 @@ public enum OpenedFile: Equatable, Sendable {
         }
     }
 
-    /// The statement for a data file, with the path as a string literal.
+    /// The statement for a data file, with the path as a string literal. DuckDB reads such a
+    /// path as a pattern: the characters of the name that a pattern would take for something
+    /// else are written so that they are themselves, or another file would be read.
+    ///
+    /// DuckDB chooses a reader by the file's name. A file of text whose name tells it nothing
+    /// (.txt, .dat, .log, no ending at all) is given to the reader of separated values, which
+    /// finds out what separates them: `FROM read_csv('<path>')`. A Parquet file under another
+    /// name (.pq, none) is known by its first bytes: `FROM read_parquet('<path>')`.
     public static func query(for file: URL) -> String {
-        "FROM '" + file.path.replacingOccurrences(of: "'", with: "''", options: .literal) + "';"
+        let literal = "'" + asItself(file.path).replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
+        guard !hasAReaderByName(file), let head = head(of: file) else { return "FROM \(literal);" }
+        if head.starts(with: Array("PAR1".utf8)) { return "FROM read_parquet(\(literal));" }
+        return head.contains(0) ? "FROM \(literal);" : "FROM read_csv(\(literal));"
+    }
+
+    /// The endings DuckDB (2.0) has a reader for after FROM, its own or one it loads; also
+    /// under the ending of a compression.
+    static let endingsWithAReader: Set<String> = ["csv", "tsv", "json", "jsonl", "ndjson", "geojson", "parquet", "xlsx", "avro"]
+
+    static func hasAReaderByName(_ file: URL) -> Bool {
+        var name = file
+        if ["gz", "zst"].contains(name.pathExtension.lowercased()) { name = name.deletingPathExtension() }
+        return endingsWithAReader.contains(name.pathExtension.lowercased())
+    }
+
+    /// The first bytes of a regular file that is there (text has no zero among them).
+    static func head(of file: URL) -> Data? {
+        guard AskFileFacts.isRegularFile(file.path), let handle = FileHandle(forReadingAtPath: file.path) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: 4_096)
+    }
+
+    /// A path in which no character counts as a pattern's.
+    public static func asItself(_ path: String) -> String {
+        path.replacingOccurrences(of: "[", with: "[[]").replacingOccurrences(of: "*", with: "[*]").replacingOccurrences(of: "?", with: "[?]")
     }
 }

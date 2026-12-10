@@ -132,6 +132,27 @@ private final class Stream: @unchecked Sendable {
         if stream.ending == nil { stream.process.hangUp(killAfter: 0.1); _ = stream.waitForEnd(within: 5) }
     }
 
+    /// What waits to be written waits asleep: a piece that a program does not take is given to the terminal once,
+    /// and not again and again.
+    @Test func whatWaitsToBeWrittenWaitsAsleep() throws {
+        // Lines for a program that reads lines, and bytes without a line end for one that reads keys.
+        for (program, typed) in [("echo ready; sleep 30", String(repeating: "SELECT 42;\n", count: 20_000)),
+                                 ("stty raw -echo; echo ready; sleep 30", String(repeating: "x", count: 220_000))] {
+            let stream = try Stream("/bin/sh", ["-c", program])
+            #expect(stream.expect("ready"))
+            usleep(200_000)
+            stream.type(typed)
+            usleep(500_000)
+            let before = stream.process.piecesGiven
+            usleep(1_000_000)
+            let given = stream.process.piecesGiven - before
+            #expect(before > 0 && before < typed.utf8.count / 256, "\(before) pieces: the terminal took all of it, nothing waits")
+            #expect(given == 0, "\(given) pieces given in a second of waiting")
+            stream.process.hangUp(killAfter: 0.1)
+            #expect(stream.waitForEnd(within: 5) != nil)
+        }
+    }
+
     /// And at a program that reads its keys itself (as a line editor does), Ctrl-C stays the key it is, in its place
     /// among what was typed.
     @Test func controlCIsAKeyInItsPlaceForAProgramThatReadsKeys() throws {

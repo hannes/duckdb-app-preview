@@ -157,8 +157,25 @@ public final class LocalEngine: Engine, @unchecked Sendable {
 
     public func openInstance(at file: URL) -> Instance? {
         lock.lock(); defer { lock.unlock() }
-        let key = LocalEngine.key(file)
-        return instances[key]?.instance ?? attached[key]?.instance
+        return holders(of: LocalEngine.key(file)).first
+    }
+
+    /// Which file a path is on its volume, whatever it is called: a file has one of these and may have several
+    /// names (hard links). `nil` for a file that is not there.
+    static func identity(of path: String) -> String? {
+        var status = stat()
+        guard stat(path, &status) == 0 else { return nil }
+        return "\(status.st_dev):\(status.st_ino)"
+    }
+
+    /// The instances that have the file, as their own database or attached: under this path, or under another
+    /// name of the same file. (With the lock held.)
+    private func holders(of path: String) -> [LocalInstance] {
+        var found = [instances[path]?.instance, attached[path]?.instance].compactMap { $0 }
+        guard found.isEmpty, let identity = LocalEngine.identity(of: path) else { return found }
+        for (other, holder) in instances where other != path { if let instance = holder.instance, LocalEngine.identity(of: other) == identity { found.append(instance) } }
+        for (other, holder) in attached where other != path { if let instance = holder.instance, LocalEngine.identity(of: other) == identity { found.append(instance) } }
+        return found
     }
 
     /// The files that instances have attached (ATTACH), by resolved path: a file is in one
@@ -168,10 +185,7 @@ public final class LocalEngine: Engine, @unchecked Sendable {
     /// The instance other than `asker` that has the file, as its own database or attached.
     func holder(of path: String, otherThan asker: LocalInstance?) -> LocalInstance? {
         lock.withLock {
-            for candidate in [instances[path]?.instance, attached[path]?.instance] {
-                if let candidate, candidate !== asker { return candidate }
-            }
-            return nil
+            holders(of: path).first { $0 !== asker }
         }
     }
     func setAttached(_ paths: Set<String>, of instance: LocalInstance) {
@@ -188,7 +202,9 @@ public final class LocalEngine: Engine, @unchecked Sendable {
             key = path
             // The place is taken before the file is opened, so that two opens at once cannot both win.
             let taken: Bool = lock.withLock {
-                if instances[path]?.instance != nil || attached[path]?.instance != nil || reserved.contains(path) { return true }
+                if !holders(of: path).isEmpty || reserved.contains(path) { return true }
+                // (One that is being opened this moment under another name of the file.)
+                if let identity = LocalEngine.identity(of: path), reserved.contains(where: { LocalEngine.identity(of: $0) == identity }) { return true }
                 reserved.insert(path)
                 return false
             }
@@ -434,7 +450,8 @@ final class LocalInstance: Instance, @unchecked Sendable {
         sorter = Worker(try storeDatabase.connect(), label: "sorter")
         extensionWatcher = ExtensionWatcher(meta: meta)
 
-        try FileManager.default.createDirectory(at: configuration.resultStoreDirectory, withIntermediateDirectories: true)
+        // (A folder that cannot be made is found out below, where the store is attached.)
+        try? FileManager.default.createDirectory(at: configuration.resultStoreDirectory, withIntermediateDirectories: true)
         storeFile = ResultStoreFiles.ephemeralFile(in: configuration.resultStoreDirectory)
         do {
             for connection in [meta.connection, storeMeta.connection, reader.connection, analysis.connection, janitor.connection, sorter.connection] { _ = try connection.execute("SET errors_as_json = true") }
@@ -512,7 +529,18 @@ final class LocalInstance: Instance, @unchecked Sendable {
                 }
             }
         }
-        try attach(storeFile)
+        do {
+            try attach(storeFile)
+        } catch let error as NativeError {
+            // No place on disk for results: they are held in memory, as the rows of a database in memory are.
+            // (Only where the folder is the trouble: any other failure is the open's.)
+            let directory = configuration.resultStoreDirectory.path
+            var isDirectory: ObjCBool = false
+            let usable = FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory) && isDirectory.boolValue && FileManager.default.isWritableFile(atPath: directory)
+            guard !usable else { throw error }
+            _ = try storeMeta.connection.execute("ATTACH ':memory:' AS \(LocalInstance.storeName)")
+            resultStoreState = .inMemory(reason: SQLErrorParser.parse(error.text, sql: "").description)
+        }
     }
 
     func remoteCacheStatistics() async -> RemoteCacheStatistics {

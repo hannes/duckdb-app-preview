@@ -13,6 +13,10 @@ final class AskActions {
     /// A question offered under an answer was clicked: it is asked.
     var askSuggestion: (String, AskTurn) -> Void = { _, _ in }
     var setAttemptsShown: (Bool, UUID) -> Void = { _, _ in }
+    /// The rows under a step were opened or shut (open, the step, the turn); the statement of a result was opened or
+    /// folded (open, the result's place in the answer, the turn): kept with the turn (AskTurnViewState).
+    var setRowsOpen: (Bool, String, UUID) -> Void = { _, _, _ in }
+    var setStatementShown: (Bool, String, UUID) -> Void = { _, _, _ in }
     var edit: (AskTurn) -> Void = { _ in }
     var openInEditor: (String) -> Void = { _ in }
     var runProposal: (String) -> Void = { _ in }
@@ -30,7 +34,7 @@ final class AskActions {
 
 /// A result in an answer.
 @MainActor
-final class AskDataView: NSView {
+final class AskDataView: NSView, NSPopoverDelegate, ColumnExplorerDelegate {
     private let actions: AskActions
     private var block: AskDataBlock
     private let stack = AskTheme.stack(spacing: 6)
@@ -49,6 +53,8 @@ final class AskDataView: NSView {
     private var showsSQL = false
     private var shownSlot: ResultSlot?
     private var popover: NSPopover?
+    /// The result the open Column Explorer is about.
+    private var explorerSlot: ResultSlot?
 
     init(_ block: AskDataBlock, actions: AskActions) {
         self.block = block
@@ -100,6 +106,16 @@ final class AskDataView: NSView {
             if let slot, slot !== shownSlot { showGrid(slot) }
         }
         shownSlot = slot
+        // The rows the open Column Explorer is about were kept anew (the same result, held by another handle): it is about
+        // those now. They are gone: it closes.
+        if let popover, slot !== explorerSlot {
+            if let slot, let explorer = popover.contentViewController as? ColumnExplorerViewController {
+                explorerSlot = slot
+                explorer.show(slot.base)
+            } else {
+                closeStatistics()
+            }
+        }
         // The result as a chart when its switch is on: above its table, or in its place when the chart was asked for.
         let charted = block.style == .table || block.style == .chart
         let showsChart = charted && block.chart?.isShown == true && slot != nil
@@ -145,14 +161,35 @@ final class AskDataView: NSView {
         let visible = min(max(slot.base.rowCount, 1), isCompact ? 6 : 10)
         gridHeight?.constant = ResultGridViewController.headerHeight + CGFloat(visible) * ResultGridViewController.rowHeight + (slot.base.rowCount > visible ? 12 : 3)
         grid.show(slot)
+        if let kept = keptGrid {
+            keptGrid = nil
+            grid.restore(kept)
+        }
     }
 
     var gridForShots: ResultGridViewController? { grid }
+    var showsSQLForChecks: Bool { showsSQL }
+    var showsValueForChecks: Bool { !valueLabel.isHidden }
+    /// As a click on "SQL".
+    func toggleSQLForChecks() { toggleSQL(nil) }
 
     @objc private func toggleSQL(_ sender: Any?) {
         showsSQL.toggle()
         update(block)
+        statementToggled(showsSQL)
     }
+    /// The person opened or folded the statement.
+    var statementToggled: (Bool) -> Void = { _ in }
+    /// How the grid was left by the views this turn had before: given to the grid, now or when it is made.
+    var keptGrid: AskGridState? {
+        didSet {
+            guard let kept = keptGrid, let grid else { return }
+            keptGrid = nil
+            grid.restore(kept)
+        }
+    }
+    /// How the grid is left now; nil when there is none or nothing in it was touched.
+    var gridState: AskGridState? { grid?.leftState ?? keptGrid }
     func setShowsSQL(_ shows: Bool) { showsSQL = shows; update(block) }
 
     /// One of several tables of an answer: at most six rows in sight (more scroll inside), the statement folded.
@@ -193,21 +230,74 @@ final class AskDataView: NSView {
     var chartBoxForShots: AskChartBox { chartBox }
     /// For pictures and their checks: the buttons under the result that are in sight, and whether its Column Explorer is up.
     var buttonsForShots: [String] { [chartButton, statsButton, rerunButton].filter { !$0.isHidden }.map(\.title) }
-    var explorerForShots: ColumnExplorerViewController? { popover?.contentViewController as? ColumnExplorerViewController }
+    var explorerForShots: ColumnExplorerViewController? { popover?.isShown == true ? popover?.contentViewController as? ColumnExplorerViewController : nil }
+    /// "Columns" is scrolled to (a popover opens on a button that is in sight) and pressed.
+    func showStatisticsForShots() {
+        statsButton.scrollToVisible(statsButton.bounds)
+        showStatistics(nil)
+    }
     var showsRowsForShots: Bool { !card.isHidden }
+    /// For pictures and their checks: the popover of the Column Explorer is closed as a click beside it closes it.
+    /// (Without its animation, which does not end for a window that is on no screen.)
+    func closeStatisticsForShots() {
+        popover?.animates = false
+        popover?.performClose(nil)
+    }
     @objc private func rerun(_ sender: Any?) { actions.rerun(block.id) }
 
-    /// The Column Explorer of this result, in a popover: the statistics of its columns.
+    /// The Column Explorer of this result, in a popover: the statistics of its columns. They are computed while the
+    /// popover is open, and for the result it was opened on; a click on a card shows that column in the result's rows.
     @objc func showStatistics(_ sender: Any?) {
         guard let slot = actions.slot(block.id) else { return }
+        closeStatistics()
         let explorer = ColumnExplorerViewController()
         explorer.preferredContentSize = NSSize(width: 290, height: min(460, CGFloat(110 + slot.base.columns.count * 120)))
+        explorer.delegate = self
         explorer.show(slot.base)
+        // The column that is selected in the rows is the card that is marked, as beside the SQL editor's grid.
+        if !card.isHidden, let selection = grid?.selection, selection.columns.count == 1 { explorer.highlight(column: selection.focus.column) }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = explorer
-        popover.show(relativeTo: statsButton.bounds, of: statsButton, preferredEdge: .maxY)
+        popover.delegate = self
         self.popover = popover
+        explorerSlot = slot
+        popover.show(relativeTo: statsButton.bounds, of: statsButton, preferredEdge: .maxY)
+        // Nothing is computed for an explorer that is not on screen (StatisticsModel): this one is, from here until its popover closes.
+        // (A popover does not open on a button that is out of sight: then there is no explorer either.)
+        guard popover.isShown else { closeStatistics(); return }
+        explorer.model.isActive = true
+    }
+
+    /// The popover goes, however it was closed: its explorer computes nothing more (what runs for it is cancelled).
+    private func closeStatistics() {
+        guard let popover else { return }
+        self.popover = nil
+        explorerSlot = nil
+        (popover.contentViewController as? ColumnExplorerViewController)?.model.isActive = false
+        popover.delegate = nil
+        if popover.isShown { popover.close() }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === popover else { return }
+        closeStatistics()
+    }
+
+    func columnExplorer(_ explorer: ColumnExplorerViewController, didChoose column: Int) {
+        guard !card.isHidden else { return }
+        grid?.reveal(column: column)
+        explorer.highlight(column: column)
+    }
+
+    // The answer goes (asked again, the conversation closed or changed for another) or is hidden with its surface: so does the explorer.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { closeStatistics() }
+    }
+    override func viewDidHide() {
+        super.viewDidHide()
+        closeStatistics()
     }
 }
 
@@ -318,6 +408,8 @@ final class AskTurnView: NSView {
     init(_ turn: AskTurn, actions: AskActions) {
         self.turn = turn
         self.actions = actions
+        // (As the views this turn had before left it.)
+        openResults = Set(turn.viewState?.openRows ?? [])
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -350,6 +442,26 @@ final class AskTurnView: NSView {
     }
 
     func dataView(_ id: String) -> AskDataView? { blockViews["data-" + id] as? AskDataView }
+    /// Every view of a result the answer names more than once, in the answer's order.
+    func dataViews(_ id: String) -> [AskDataView] { blockKeys.filter { $0 == "data-" + id || $0.hasPrefix("data-" + id + "#") }.compactMap { blockViews[$0] as? AskDataView } }
+
+    var openRowsForChecks: Set<String> { openResults }
+
+    /// How the grids of this turn's results are left, by the result's place in the answer: those that were touched.
+    var gridStates: [String: AskGridState] {
+        var states: [String: AskGridState] = [:]
+        for key in blockKeys {
+            guard let view = blockViews[key] as? AskDataView, let state = view.gridState, !state.isUntouched else { continue }
+            states[String(key.dropFirst("data-".count))] = state
+        }
+        return states
+    }
+    /// As a click on "Rows" beside a step.
+    func toggleRowsForChecks(of stepID: String) {
+        let button = NSButton()
+        button.identifier = NSUserInterfaceItemIdentifier(stepID)
+        toggleRows(button)
+    }
 
     /// For pictures: the rows of a step's result are opened.
     func openRowsForShots(of stepID: String) {
@@ -357,9 +469,23 @@ final class AskTurnView: NSView {
         update(turn, force: true)
     }
 
+    /// Light or dark, as the statements of the query log were last coloured for.
+    private var paintedFor: NSAppearance.Name?
+
+    /// Light became dark or dark light: the statements in the query log are coloured for one of them, and are coloured again.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard let paintedFor, paintedFor != effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) else { return }
+        update(turn, force: true)
+    }
+
     func update(_ new: AskTurn, force: Bool = false) {
         let old = turn
         turn = new
+        // (Whatever brings the turn here first after light became dark: all of it is made for what it is now.)
+        let appearance = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        let force = force || (paintedFor != nil && paintedFor != appearance)
+        paintedFor = appearance
         // What the person revealed in this turn's log is the turn's (kept across launches).
         if new.attemptsShown == true { showsFailedAttempts = true }
         if force || old.question != new.question {
@@ -417,9 +543,19 @@ final class AskTurnView: NSView {
                 blockViews[key] = view
                 keys.append(key)
             case .data(let data):
-                let key = "data-" + data.id
+                // (An answer may name one result more than once, as a number and then as its rows, or as a chart and
+                // as a table: each is a view of its own. Under one key the second took the first one's view, and
+                // the number, or the rows, were not shown at all.)
+                let again = keys.filter { $0 == "data-" + data.id || $0.hasPrefix("data-" + data.id + "#") }.count
+                let key = "data-" + data.id + (again > 0 ? "#\(again + 1)" : "")
+                var kept: Bool?
                 if let view = blockViews[key] as? AskDataView { view.update(data) } else {
                     let view = AskDataView(data, actions: actions)
+                    // As the views this turn had before left it: the statement open or folded, the grid where it was.
+                    let place = String(key.dropFirst("data-".count)), id = new.id
+                    kept = new.viewState?.statements?[place]
+                    view.keptGrid = new.viewState?.grids?[place]
+                    view.statementToggled = { [weak self] shown in self?.actions.setStatementShown(shown, place, id) }
                     // The statement is in the query log already, as its last entry, and the log is open: it is not shown a second time (its box is folded, one click away).
                     let normal: (String) -> String = { $0.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == ";" }).joined(separator: " ") }
                     if expanded, let last = new.steps.last(where: { $0.kind == .query && !$0.isError })?.sql, normal(last) == normal(data.sql) { view.setShowsSQL(false) }
@@ -427,6 +563,7 @@ final class AskTurnView: NSView {
                 }
                 // Several tables in one answer: each a few rows high with its statement folded, so that the answer stays readable.
                 (blockViews[key] as? AskDataView)?.setCompact(new.dataBlocks.filter { $0.style == .table }.count > 1)
+                if let kept { (blockViews[key] as? AskDataView)?.setShowsSQL(kept) }
                 keys.append(key)
             case .proposal(let proposal):
                 guard proposal.state != .dismissed || true else { continue }
@@ -582,6 +719,7 @@ final class AskTurnView: NSView {
     @objc private func toggleRows(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         if openResults.contains(id) { openResults.remove(id) } else { openResults.insert(id) }
+        actions.setRowsOpen(openResults.contains(id), id, turn.id)
         update(turn, force: true)
     }
 }

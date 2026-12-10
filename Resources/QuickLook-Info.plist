@@ -51,6 +51,13 @@
 				<string>org.vim.sql-file</string>
 				<string>org.n8gray.structured-query-language-source</string>
 				<string>com.oracle.sql</string>
+				<!-- Database files: DuckDB's own type (".duckdb", exported by the app), and
+				     the two the app imports for SQLite's endings and for ".db" and ".ddb".
+				     Not public.database: that would be every app's databases. What a file
+				     is, the preview tells by its first bytes, not by its type. -->
+				<string>org.duckdb.database</string>
+				<string>org.sqlite.sqlite3</string>
+				<string>org.duckdb.database-file</string>
 			</array>
 			<key>QLSupportsSearchableItems</key>
 			<false/>

@@ -377,6 +377,144 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
         #expect(AskFileFacts.facts(of: folder.path).below == nil)
     }
 
+    /// A check of a larger model: asked to save some rows as a new table, it wrote INSERT INTO that table, which was not
+    /// there, and the statement was shown with a Run button that could only fail.
+    @Test func aProposalThatNamesATableThatIsNotThereIsNotShown() async throws {
+        let scratch = try QAScratch()
+        let (tools, folder) = try await exploring(scratch)
+        let file = "\(folder.path)/ais-2025-07-01.csv"
+        func propose(_ sql: String) async -> ToolResult { await tools.call(ToolCall(id: UUID().uuidString, name: ToolName.proposeStatement, arguments: ["sql": sql])) }
+        // The statement as it was written then (the file is this test's own).
+        let recorded = await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE speed IS NOT NULL;")
+        #expect(recorded.isError && recorded.text.hasPrefix("Not shown to the person") && recorded.text.contains("penguins_clean") && recorded.text.contains("does not exist"), "\(recorded.text)")
+        // The same asked through run_query (refused as a change, and shown from there): not kept for the person either.
+        let asked = ToolCall(id: "c1", name: ToolName.runQuery, arguments: ["sql": "INSERT INTO penguins_clean SELECT * FROM '\(file)'"])
+        let run = await tools.call(asked)
+        #expect(run.isError && run.text.hasPrefix("Not shown to the person") && tools.takeRefused("c1") == nil, "\(run.text)")
+        // What makes the table is shown; and so is an INSERT once the table is there, unless what it reads is wrong.
+        #expect(!(await propose("CREATE TABLE penguins_clean AS SELECT * FROM '\(file)' WHERE speed IS NOT NULL")).isError)
+        if case .failed(let error) = await try #require(tools.session).run("CREATE TABLE penguins_clean AS FROM '\(file)' LIMIT 0", onProgress: nil).status { Issue.record("\(error)") }
+        #expect(!(await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE speed IS NOT NULL;")).isError)
+        #expect(!(await propose("INSERT INTO penguins_clean (mmsi, speed) VALUES (1, 2.5)")).isError)
+        let wrongColumn = await propose("INSERT INTO penguins_clean SELECT * FROM '\(file)' WHERE velocity > 3")
+        #expect(wrongColumn.isError && wrongColumn.text.contains("velocity"), "\(wrongColumn.text)")
+        // A table to change or to drop has to be there too; "IF EXISTS" says that it need not be.
+        for statement in ["ALTER TABLE penguins_cleaned ADD COLUMN note VARCHAR", "DROP TABLE penguins_cleaned", "INSERT OR REPLACE INTO main.penguins_cleaned BY NAME FROM '\(file)'"] {
+            let result = await propose(statement)
+            #expect(result.isError && result.text.contains("penguins_cleaned"), "\(statement): \(result.text)")
+        }
+        for statement in ["ALTER TABLE penguins_clean ADD COLUMN note VARCHAR", "DROP TABLE penguins_clean", "DROP TABLE IF EXISTS penguins_cleaned", "DROP VIEW IF EXISTS nothing"] {
+            let result = await propose(statement)
+            #expect(!result.isError, "\(statement): \(result.text)")
+        }
+        #expect(AskTools.readingParts(of: "INSERT INTO t (a, b) SELECT 1, 2;", syntax: tools.syntax) == ["SELECT 1 FROM t", "SELECT 1, 2"])
+        #expect(AskTools.readingParts(of: "INSERT INTO t VALUES (1)", syntax: tools.syntax) == ["SELECT 1 FROM t"] && AskTools.readingParts(of: "DROP TABLE IF EXISTS t", syntax: tools.syntax) == [])
+        #expect(AskTools.readingParts(of: "ALTER TABLE s.t RENAME TO u", syntax: tools.syntax) == ["SELECT 1 FROM s.t"] && AskTools.readingParts(of: "CREATE VIEW v AS SELECT 1 AS x", syntax: tools.syntax) == ["SELECT 1 AS x"])
+        tools.disposeRemaining()
+    }
+
+    /// The look at a proposal's table reads the statement with patterns, not with DuckDB's parser: a statement that is
+    /// right must not be kept from the person because the pattern read it wrongly (a name in quotes with a space, a
+    /// second table in an UPDATE or a DELETE, RETURNING, a WHERE inside a subquery), and one that is wrong is still caught.
+    @Test func aRightProposalIsShownHoweverItsTableIsNamed() async throws {
+        let scratch = try QAScratch()
+        let (tools, _) = try await exploring(scratch)
+        let session = try #require(tools.session)
+        for statement in ["CREATE TABLE \"monthly totals\" (id INTEGER, total DOUBLE, note VARCHAR)", "CREATE SCHEMA \"my reports\"", "CREATE TABLE \"my reports\".\"q1 (draft)\" (id INTEGER, total DOUBLE)",
+                          "CREATE TABLE rates (id INTEGER, rate DOUBLE)", "CREATE TABLE keyed (id INTEGER PRIMARY KEY)", "CREATE TEMP TABLE scratchpad (id INTEGER)", "CREATE VIEW \"all totals\" AS SELECT * FROM \"monthly totals\"",
+                          "ATTACH ':memory:' AS \"other db\"", "CREATE TABLE \"other db\".main.kept (id INTEGER)"] {
+            if case .failed(let error) = await session.run(statement, onProgress: nil).status { Issue.record("\(statement): \(error)") }
+        }
+        func propose(_ sql: String) async -> ToolResult { await tools.call(ToolCall(id: UUID().uuidString, name: ToolName.proposeStatement, arguments: ["sql": sql])) }
+        let right = [
+            "INSERT INTO \"monthly totals\" VALUES (1, 2.5, 'x')",
+            "INSERT INTO \"monthly totals\" (id, total) SELECT id, rate FROM rates",
+            "INSERT INTO main.\"monthly totals\" BY NAME SELECT 1 AS id",
+            "INSERT INTO \"my reports\".\"q1 (draft)\" VALUES (1, 2.5)",
+            "INSERT INTO \"my reports\" . \"q1 (draft)\"(id) VALUES (1)",
+            "INSERT INTO temp.scratchpad VALUES (1)",
+            "INSERT INTO scratchpad SELECT id FROM rates",
+            "INSERT INTO \"other db\".main.kept VALUES (1)",
+            "INSERT INTO \"other db\".kept SELECT id FROM rates RETURNING id",
+            "INSERT INTO rates WITH rates AS (SELECT 1 AS id, 2.0 AS rate) SELECT * FROM rates",
+            "INSERT INTO keyed VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT INTO keyed SELECT id FROM rates ON CONFLICT (id) DO NOTHING RETURNING id",
+            "ALTER TABLE \"monthly totals\" ADD COLUMN checked BOOLEAN",
+            "ALTER TABLE \"my reports\".\"q1 (draft)\" RENAME TO q1",
+            "ALTER TABLE IF EXISTS \"not there\" ADD COLUMN c INTEGER",
+            "DROP TABLE \"monthly totals\" CASCADE",
+            "DROP TABLE \"my reports\".\"q1 (draft)\"",
+            "DROP VIEW \"all totals\"",
+            "DROP TABLE IF EXISTS \"not there\"",
+            "DROP TABLE scratchpad",
+            "CREATE TABLE IF NOT EXISTS \"new totals\" AS SELECT * FROM \"monthly totals\"",
+            "CREATE OR REPLACE TEMP TABLE scratchpad AS SELECT id FROM rates",
+            "UPDATE \"monthly totals\" SET total = 0 WHERE id = 1",
+            "UPDATE \"monthly totals\" AS m SET total = r.rate FROM rates r WHERE m.id = r.id",
+            "UPDATE \"monthly totals\" SET total = (SELECT max(rate) FROM rates WHERE rates.id = \"monthly totals\".id)",
+            "UPDATE rates SET rate = rate * 2 WHERE id > 3 RETURNING id",
+            "DELETE FROM \"monthly totals\" WHERE id = 1",
+            "DELETE FROM \"monthly totals\" USING rates WHERE \"monthly totals\".id = rates.id",
+            "DELETE FROM rates WHERE id = 1 RETURNING *",
+            "DELETE FROM rates",
+            // With a comment before it or in it, and with a WITH before it.
+            "-- save the rate\nINSERT INTO rates VALUES (1, 2.0)",
+            "/* the old totals go */ DROP TABLE \"monthly totals\"",
+            "insert into rates -- one row\n values (1, 2.0)",
+            "WITH fresh AS (SELECT 1 AS id, 2.0 AS rate) INSERT INTO rates SELECT * FROM fresh",
+            "WITH doomed AS (SELECT id FROM rates WHERE rate > 3) DELETE FROM \"monthly totals\" WHERE id IN (SELECT id FROM doomed)",
+            "WITH r (id) AS MATERIALIZED (SELECT id FROM rates), s AS (SELECT 1) UPDATE \"monthly totals\" SET total = 0 WHERE id IN (SELECT id FROM r)",
+            "INSERT INTO rates (SELECT id, rate FROM rates)",
+            "ALTER VIEW \"all totals\" RENAME TO totals_view",
+        ]
+        for statement in right {
+            let result = await propose(statement)
+            #expect(!result.isError, "\(statement): \(result.text)")
+        }
+        let wrong = [
+            ("INSERT INTO \"monthly total\" VALUES (1, 2.5, 'x')", "monthly total"),
+            ("INSERT INTO \"my reports\".q2 VALUES (1)", "q2"),
+            ("INSERT INTO \"monthly totals\" SELECT id, speed FROM rates", "speed"),
+            ("ALTER TABLE \"monthly total\" ADD COLUMN c INTEGER", "monthly total"),
+            ("DROP TABLE \"other db\".main.gone", "gone"),
+            ("DROP VIEW \"no totals\"", "no totals"),
+            ("UPDATE \"monthly total\" SET total = 0 WHERE id = 1", "monthly total"),
+            ("UPDATE \"monthly totals\" SET total = 0 WHERE ident = 1", "ident"),
+            ("DELETE FROM \"monthly totals\" WHERE ident = 1", "ident"),
+            ("DELETE FROM gone USING rates WHERE gone.id = rates.id", "gone"),
+            ("UPDATE gone SET total = r.rate FROM rates r WHERE gone.id = r.id", "gone"),
+            ("-- save the rate\nINSERT INTO gone VALUES (1)", "gone"),
+            ("WITH fresh AS (SELECT 1 AS id) INSERT INTO gone SELECT * FROM fresh", "gone"),
+            // (A name the statement gives a WITH part is not a table to insert into.)
+            ("WITH gone AS (SELECT 1 AS id) INSERT INTO gone SELECT * FROM gone", "gone"),
+            ("WITH r AS (SELECT 1 AS id) DELETE FROM rates WHERE ident IN (SELECT id FROM r)", "ident"),
+            ("WITH r AS (SELECT 1 AS id) UPDATE rates SET rate = 1 WHERE id IN (SELECT ident FROM r)", "ident"),
+            // A view is not dropped or altered as a table, nor a table as a view.
+            ("DROP TABLE \"all totals\"", "is a view"),
+            ("DROP TABLE main.\"all totals\"", "is a view"),
+            ("DROP VIEW rates", "is a table"),
+            ("ALTER TABLE \"all totals\" ADD COLUMN c INTEGER", "is a view"),
+        ]
+        // (What this test calls right and wrong is what DuckDB does with each statement: run, and taken back.)
+        func runs(_ statement: String) async -> Bool {
+            _ = await session.run("BEGIN", onProgress: nil)
+            let outcome = await session.run(statement, onProgress: nil)
+            _ = await session.run("ROLLBACK", onProgress: nil)
+            if case .failed = outcome.status { return false }
+            return true
+        }
+        for statement in right { #expect(await runs(statement), "DuckDB does not run: \(statement)") }
+        for (statement, _) in wrong { #expect(!(await runs(statement)), "DuckDB runs: \(statement)") }
+        for (statement, word) in wrong {
+            let result = await propose(statement)
+            #expect(result.isError && result.text.hasPrefix("Not shown to the person") && result.text.contains(word), "\(statement): \(result.text)")
+        }
+        // Through run_query, which is given the text as the model wrote it, comment and all.
+        let asked = await tools.call(ToolCall(id: "c9", name: ToolName.runQuery, arguments: ["sql": "-- add it\nINSERT INTO gone VALUES (1)"]))
+        #expect(asked.isError && asked.text.hasPrefix("Not shown to the person") && tools.takeRefused("c9") == nil, "\(asked.text)")
+        tools.disposeRemaining()
+    }
+
     /// evaluation: a COPY from read_csv_gzip(...) was shown with a Run button; a count of 4 GB that nobody asked for.
     @Test func aProposalIsBoundBeforeItIsShownAndAnUnaskedCountIsNotRun() async throws {
         let scratch = try QAScratch()
@@ -389,9 +527,9 @@ private func run(_ sql: String) -> ToolCall { ToolCall(id: UUID().uuidString, na
         #expect(wrongColumn.isError && wrongColumn.text.contains("velocity"))
         let right = await propose("CREATE TABLE fast AS SELECT * FROM '\(file)' WHERE speed > 3")
         #expect(!right.isError && right.text.contains("NOT been run"))
-        #expect(AskTools.readingPart(of: "DELETE FROM orders WHERE year(o_orderdate) = 1992") == "SELECT 1 FROM orders WHERE year(o_orderdate) = 1992")
-        #expect(AskTools.readingPart(of: "UPDATE supplier SET s_acctbal = 0 WHERE s_acctbal < 0") == "SELECT 1 FROM supplier WHERE s_acctbal < 0")
-        #expect(AskTools.readingPart(of: "CREATE OR REPLACE VIEW v AS SELECT 1 AS x") == "SELECT 1 AS x" && AskTools.readingPart(of: "ALTER TABLE t ADD COLUMN c INTEGER") == nil)
+        #expect(AskTools.readingParts(of: "DELETE FROM orders WHERE year(o_orderdate) = 1992", syntax: tools.syntax) == ["SELECT 1 FROM orders WHERE year(o_orderdate) = 1992"])
+        #expect(AskTools.readingParts(of: "UPDATE supplier SET s_acctbal = 0 WHERE s_acctbal < 0", syntax: tools.syntax) == ["SELECT 1 FROM supplier WHERE s_acctbal < 0"])
+        #expect(AskTools.readingParts(of: "CREATE OR REPLACE VIEW v AS SELECT 1 AS x", syntax: tools.syntax) == ["SELECT 1 AS x"] && AskTools.readingParts(of: "ALTER VIEW IF EXISTS t RENAME TO u", syntax: tools.syntax) == [])
         // A bare count over text files is only refused when they are large and the question does not ask for rows.
         #expect(AskLargeCount.isBareCount("SELECT count(*) FROM '~/d/*.csv.zst'") && !AskLargeCount.isBareCount("SELECT count(*) FROM '~/d/a.csv' WHERE x > 1"))
         #expect(AskLargeCount.asksForRows("how many rows are there in all the files?") && !AskLargeCount.asksForRows("~/Documents/ais") && !AskLargeCount.asksForRows("what's in this folder"))

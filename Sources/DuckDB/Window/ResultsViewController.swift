@@ -33,7 +33,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     var history: (() -> ResultHistory?)?
     /// The pinned results alone are over the budget: the stack says so.
     var pinsExceedBudget = false { didSet { if pinsExceedBudget != oldValue, isViewLoaded { render() } } }
-    private let stack = ResultStackView()
+    let stack = ResultStackView()
     private var headerHeight: NSLayoutConstraint!
     /// What the pane shows, in a word, while there is no strip of results to say it.
     private let paneLabel = WorkbenchTheme.label("", size: 11, weight: .medium, color: .secondaryLabelColor)
@@ -413,6 +413,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
     func reloadProgress() {
         guard let current = source?() else { return }
         showProgress(current.progress, isRunning: current.state.isRunning)
+        execution.executionIsChosen = showsExecution
         if case .running = current.state.body {
             execution.show(trace: nil, pipelines: current.pipelines, isRunning: true)
         } else if showsExecution {
@@ -453,6 +454,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
         errorPanel.isHidden = !showsError || executionUp
         messagePanel.isHidden = !showsMessage || executionUp
         execution.view.isHidden = !executionUp
+        execution.executionIsChosen = showsExecution
         execution.show(trace: state.trace, note: state.traceNote, pipelines: current.pipelines, isRunning: state.isRunning)
         // Beside a result without rows there is nothing to explain either: the grid has its
         // column names and one calm line, and the explorer is away until there are rows again.
@@ -496,7 +498,7 @@ final class ResultsViewController: NSViewController, ResultGridDelegate, ColumnE
         stack.isHidden = entries.isEmpty
         paneLabel.isHidden = !entries.isEmpty
         paneLabel.stringValue = state.paneTitle
-        stack.show(entries, viewed: past?.viewed, hasNewerPreview: past?.hasNewerPreview ?? false, pinsExceedBudget: pinsExceedBudget)
+        stack.show(entries, rows: past?.listRows() ?? [], viewed: past?.viewed, hasNewerPreview: past?.hasNewerPreview ?? false, pinsExceedBudget: pinsExceedBudget)
         var isPreviewGrid = false
         if case .grid = state.body, state.source == .preview { isPreviewGrid = true }
         previewBadge.stringValue = isPreviewGrid ? "PREVIEW" : ""

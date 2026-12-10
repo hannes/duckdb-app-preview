@@ -254,6 +254,45 @@ private func write(_ text: String, _ url: URL) throws {
         await again.close()
     }
 
+    /// The sidebar is told to open the database of the views the first time one is there, once for the window; a
+    /// window that comes back knows that it was done, and is told nothing for the views that are made again.
+    @Test func theFirstViewOpensItsDatabaseInTheSidebarOnceAlsoAcrossARelaunch() async throws {
+        let scratch = try QAScratch()
+        let file = scratch.file("window.duckdb")
+        var window = try await scratch.window(.file(file))
+        let folder = try pond(scratch)
+        var ask = conversation(window)
+        await window.waitForCatalog()
+        #expect(window.fileViewsToOpen().isEmpty && !window.fileViewsReveal.isDone)
+        ask.investigate([folder.appendingPathComponent("ducks.csv")])
+        await ask.waitUntilIdle()
+        await ask.waitForFileViews()
+        await window.waitForCatalog()
+        #expect(window.fileViewsToOpen() == [["files"], ["files", "main"]])
+        #expect(window.fileViewsToOpen().isEmpty)
+        // A second file: its view is in the catalog, and nothing is opened for it (the row is the person's by now).
+        ask.investigate([folder.appendingPathComponent("ponds.csv")])
+        await ask.waitUntilIdle()
+        await ask.waitForFileViews()
+        await window.waitForCatalog()
+        #expect(window.catalog.databases.first { $0.name == "files" }?.schemas.flatMap(\.tables).map(\.name).sorted() == ["ducks", "ponds"])
+        #expect(window.fileViewsToOpen().isEmpty)
+        #expect(window.persisted.sidebarFilesOpened == true)
+        // The person folded the row shut: that is what the window keeps, and what it comes back with.
+        window.sidebarExpanded = [["window"]]
+        window.saveNow()
+        await window.close()
+
+        window = try await scratch.window(.file(file))
+        ask = window.ask
+        await ask.waitForFileViews()
+        await window.waitForCatalog()
+        #expect(window.catalog.databases.contains { AskFileViews.holdsViews($0) && !$0.schemas.flatMap(\.tables).isEmpty }, "the views did not come back: \(window.catalog.databases.map(\.name))")
+        #expect(window.fileViewsReveal.isDone && window.fileViewsToOpen().isEmpty)
+        #expect(window.sidebarExpanded == [["window"]])
+        await window.close()
+    }
+
     @Test func aFileNoViewCanBeMadeOfDoesNotStopTheDrop() async throws {
         let scratch = try QAScratch()
         let window = try await scratch.window()
@@ -737,6 +776,40 @@ private final class Counter: @unchecked Sendable {
         let turn = try #require(ask.turns.first { $0.id == id })
         #expect(turn.state == .finished)
         return turn.steps.filter { $0.sql != nil }.map { $0.seen ?? $0.outcome ?? "" }
+    }
+
+    /// A Parquet file whose rows are only counted: DuckDB takes the count from the file's footer, and the profile of
+    /// such a statement names no file. It is a read of the file all the same, and the file is the view from there on.
+    @Test func aParquetFileThatIsOnlyCountedIsAViewToo() async throws {
+        let scratch = try QAScratch()
+        let window = try await scratch.window()
+        let folder = try pond(scratch)
+        let file = folder.appendingPathComponent("penguins.parquet"), other = folder.appendingPathComponent("more penguins.parquet")
+        let session = try #require(window.selectedTab?.session)
+        for target in [file, other] {
+            _ = await session.run("COPY (SELECT i AS id, 'p' || i AS name FROM range(344) t(i)) TO '\(target.path)' (FORMAT parquet)", onProgress: nil)
+            #expect(FileManager.default.fileExists(atPath: target.path))
+        }
+        let ask = conversation(window)
+        let seen = try await turn(ask, "how many penguins?", ["SELECT count(*) FROM '\(file.path)'", "SELECT count(*) AS n FROM read_parquet('\(other.path)')",
+                                                               "SELECT count(*) AS n FROM files.penguins"])
+        #expect(seen == ["Result r1: 1 row.\ncount_star() (BIGINT)\n344\nNote: \(file.path) is now the view files.penguins.",
+                         "Result r2: 1 row.\nn (BIGINT)\n344\nNote: \(other.path) is now the view files.more_penguins.",
+                         "Result r3: 1 row.\nn (BIGINT)\n344"], "\(seen)")
+        #expect(try await views(window) == ["more_penguins", "penguins"])
+        // From the home folder as it is written; and nothing where the profile has a scan, the file is not there, is
+        // no Parquet file, is a pattern, or is read with options.
+        let answered = OperatorProfile(name: "COLUMN_DATA_SCAN", seconds: 0, rows: 1, rowsScanned: nil, details: [:], children: [])
+        let home = folder.path
+        #expect(AskFileViews.footerReads(in: answered, of: "select count(*)\nfrom '~/penguins.parquet'", home: home).map(\.plan.source) == [file.path])
+        #expect(AskFileViews.footerReads(in: answered, of: "SELECT min(id) FROM a JOIN '~/more penguins.parquet' USING (id), PARQUET_SCAN( '~/penguins.parquet' )", home: home).map(\.plan.source) == [other.path, file.path])
+        for sql in ["SELECT count(*) FROM '~/gone.parquet'", "SELECT count(*) FROM '~/ducks.csv'", "SELECT count(*) FROM '~/*.parquet'", "SELECT count(*) FROM read_parquet('~/penguins.parquet', union_by_name = true)",
+                    "SELECT '~/penguins.parquet'"] {
+            #expect(AskFileViews.footerReads(in: answered, of: sql, home: home).isEmpty, "\(sql)")
+        }
+        let scanned = OperatorProfile(name: "UNGROUPED_AGGREGATE", seconds: 0, rows: 1, rowsScanned: nil, details: [:], children: [])
+        #expect(AskFileViews.footerReads(in: scanned, of: "SELECT count(*) FROM '~/penguins.parquet'", home: home).isEmpty)
+        await window.close()
     }
 
     @Test func aFileReadByItsPathIsAViewFromThereOnAndNothingSaidBeforeChanges() async throws {

@@ -798,3 +798,36 @@ private final class FakeInstall {
         #expect(String(argument) == Paths.canonical(install.app.path))
     }
 }
+
+/// The app's own folders under Library are for their owner only, also those an earlier version made open.
+@Suite struct TheAppsOwnFoldersArePrivate {
+    private func mode(_ url: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1 }
+
+    @Test func aFolderIsMadeForItsOwnerOnlyAndAnOpenOneIsClosed() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("private-folder-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // Made new, with what leads to it.
+        let new = root.appendingPathComponent("Library/Application Support/DuckDB")
+        #expect(PrivateFolder.keep(new) && mode(new) == 0o700)
+        // One that an earlier version made, open to all: closed, and what is in it stays.
+        let old = root.appendingPathComponent("Caches")
+        try FileManager.default.createDirectory(at: old.appendingPathComponent("results"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        try Data("kept".utf8).write(to: old.appendingPathComponent("results/store"))
+        #expect(mode(old) == 0o755)
+        #expect(PrivateFolder.keep(old) && mode(old) == 0o700)
+        #expect(try String(contentsOf: old.appendingPathComponent("results/store"), encoding: .utf8) == "kept")
+        // Already private, also more closed than that: untouched.
+        #expect(chmod(old.path, 0o500) == 0 && PrivateFolder.keep(old) && mode(old) == 0o500)
+        #expect(chmod(old.path, 0o700) == 0)
+        // What is no folder is left alone: a file, and a link (to a folder that is not the app's).
+        let file = root.appendingPathComponent("file")
+        try Data().write(to: file)
+        #expect(chmod(file.path, 0o644) == 0 && !PrivateFolder.keep(file) && mode(file) == 0o644)
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        #expect(!PrivateFolder.keep(link) && mode(elsewhere) == 0o755)
+    }
+}

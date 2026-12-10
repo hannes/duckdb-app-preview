@@ -82,15 +82,32 @@ public enum SQLPreview {
     /// The whole of a preview's reading. Blocks for `limits.seconds + limits.graceSeconds` at
     /// most (and for as long as reading the first bytes of the file takes).
     public static func read(_ file: URL, limits: SQLPreviewLimits = .init()) -> Result<SQLPreviewDocument, SQLPreviewError> {
-        let started = Date()
-        let source: Source
         switch Source.read(file, limits: limits) {
-        case .success(let read): source = read
+        case .success(let read): return show(read, limits: limits)
         case .failure(let error): return .failure(error)
         }
+    }
+
+    /// The same for SQL that is not a file's whole text but stands in one: the statement of a
+    /// view in a database, say. It is as hostile as a file, and is treated as one: laid out
+    /// and coloured, never run.
+    public static func read(text: String, limits: SQLPreviewLimits = .init()) -> Result<SQLPreviewDocument, SQLPreviewError> {
+        let bytes = Data(text.utf8)
+        switch Source.decode(bytes, fileSize: bytes.count, limits: limits) {
+        case .success(let read): return show(read, limits: limits)
+        case .failure(let error): return .failure(error)
+        }
+    }
+
+    private static func show(_ source: Source, limits: SQLPreviewLimits) -> Result<SQLPreviewDocument, SQLPreviewError> {
+        let started = Date()
         let box = Box()
         let done = DispatchSemaphore(value: 0)
+        // (Watched from beside it for what it takes of the process: PreviewGuard. One that is over its memory is
+        // interrupted, and the text is then shown as it is written.)
+        let reading = PreviewGuard.begin(most: limits.seconds + limits.graceSeconds) { (try? syntax.get())?.interrupt() }
         let thread = Thread {
+            defer { PreviewGuard.end(reading) }
             box.set(Result { try lay(out: source, limits: limits) }.mapError { ($0 as? SQLPreviewError) ?? .engine("DuckDB could not be started.") })
             done.signal()
         }
@@ -207,8 +224,47 @@ struct Source: Sendable, Equatable {
         return decode(data, fileSize: Int(status.st_size), limits: limits)
     }
 
-    /// Bytes to text: UTF-8, with or without its mark, or UTF-16 with its mark. Anything
-    /// else, and anything with a zero byte in it, is not text.
+    /// Bytes that are not UTF-8, read in the one-byte encoding of Windows (Latin 1 with
+    /// quotes, dashes and the euro): only what looks like text in it. No control codes but
+    /// tabs and line ends, none of the five bytes that encoding has no character for, and
+    /// far more plain letters than others, as SQL has.
+    static func oneByteText(_ data: Data) -> String? {
+        var others = 0
+        for byte in data {
+            if byte < 0x20, ![0x09, 0x0A, 0x0C, 0x0D].contains(byte) { return nil }
+            if byte == 0x7F || [0x81, 0x8D, 0x8F, 0x90, 0x9D].contains(byte) { return nil }
+            if byte >= 0x80 { others += 1 }
+        }
+        guard others * 4 <= data.count else { return nil }
+        return String(data: data, encoding: .windowsCP1252)
+    }
+
+    /// Sixteen bits a character without the mark that says so, where it can be told: every second byte is a
+    /// zero and the others are plain letters, tabs and line ends. (Text with other characters in it, written so,
+    /// is not told apart from bytes that are no text, and stays what it was: not text.)
+    static func wideWithoutMark(_ data: Data) -> String.Encoding? {
+        guard data.count >= 4, data.count % 2 == 0 else { return nil }
+        func holds(zeroAt place: Int) -> Bool {
+            var index = 0
+            for byte in data {
+                if index % 2 == place {
+                    if byte != 0 { return false }
+                } else if !(byte >= 0x20 && byte < 0x7F || byte == 0x09 || byte == 0x0A || byte == 0x0D) {
+                    return false
+                }
+                index += 1
+            }
+            return true
+        }
+        if holds(zeroAt: 1) { return .utf16LittleEndian }
+        if holds(zeroAt: 0) { return .utf16BigEndian }
+        return nil
+    }
+
+    /// Bytes to text: UTF-8, with or without its mark, UTF-16 with its mark (or without, where
+    /// every second byte is a zero between plain letters), or else a
+    /// one-byte encoding where the bytes look like text in it. Anything else, and anything
+    /// with a zero byte in it, is not text.
     static func decode(_ bytes: Data, fileSize: Int, limits: SQLPreviewLimits) -> Result<Source, SQLPreviewError> {
         guard !bytes.isEmpty else { return .failure(.empty) }
         let wanted = max(1, limits.bytes)
@@ -222,6 +278,8 @@ struct Source: Sendable, Equatable {
             // (A pair cut in half at the end.)
             if decoded == nil, data.count > 4 { decoded = String(data: data.dropLast(2), encoding: .utf16) }
             if let text = decoded, text.unicodeScalars.contains(where: { $0.value == 0 }) { return .failure(.notText) }
+        } else if let wide = wideWithoutMark(data.count > wanted ? data.prefix(wanted & ~1) : data) {
+            decoded = String(data: data.count > wanted ? data.prefix(wanted & ~1) : data, encoding: wide)
         } else {
             if data.starts(with: [0xEF, 0xBB, 0xBF]) { data = data.dropFirst(3) }
             guard !data.contains(0) else { return .failure(.notText) }
@@ -236,7 +294,7 @@ struct Source: Sendable, Equatable {
                     if let last = data.last, last & 0xC0 == 0xC0 { data = data.dropLast() }
                 }
             }
-            decoded = String(data: data, encoding: .utf8)
+            decoded = String(data: data, encoding: .utf8) ?? oneByteText(data)
         }
         guard var text = decoded else { return .failure(.notText) }
         guard !text.isEmpty else { return .failure(.empty) }

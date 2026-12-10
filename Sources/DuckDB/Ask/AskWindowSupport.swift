@@ -193,6 +193,8 @@ extension DatabaseWindowController {
     /// The list of models as a sheet on this window.
     func showModels() {
         guard let setup = surfaces.services.setup, window.attachedSheet == nil, let host = window.contentViewController else { return }
+        // (The files are looked at again: one that was taken away or put there while the app ran is said as it is.)
+        Task { await setup.reload() }
         let models = ModelsViewController(setup: setup)
         models.onDone = { [weak host, weak models] in
             guard let models else { return }
