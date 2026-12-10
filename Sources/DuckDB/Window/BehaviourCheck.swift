@@ -8,6 +8,9 @@
 //   words     a question with "mean/var" in it reaches the assistant as it was typed, with no file of the system
 //   ready     a file that is asked for before the windows may open is opened when they may, without a first window being asked for
 //   mixed     a file of data and a file of SQL opened together: the conversation takes the one, the other is a query tab, and the window stays with the conversation
+//   settings  the Column Explorer is switched in Settings: the window that is open follows
+//   backspace Backspace at the beginning of a line, as a key in the SQL editor: in lines of the person's own the line break goes; in a statement
+//             the formatter laid out the cursor goes to the end of the word before; and what forward Delete and Option-Backspace do there
 //   session   a session that cannot be read: the window that opens in its place says so
 //   quit      a file and a new window that are asked for while the clean-up of a quit runs are not opened
 //
@@ -171,6 +174,100 @@ extension Shots {
         expect(!schema.contains("/var") && !schema.contains("/dev") && !asked.contains("File "), "files of the system were told to the assistant")
         expect(schema.contains("ducks"), "the assistant was not told of the table")
 
+        // MARK: a setting that windows have a switch for
+        step("settings: the Column Explorer is switched in Settings while a window is open")
+        let explorerBefore = window.results.isExplorerWanted
+        coordinator.settings.showColumnExplorer = !coordinator.settings.showColumnExplorer
+        await pause(0.2)
+        let explorerSet = coordinator.settings.showColumnExplorer
+        print("behaviours: settings: the explorer was \(explorerBefore) in the window; the setting is \(explorerSet) now, the window \(window.results.isExplorerWanted)")
+        expect(window.results.isExplorerWanted == explorerSet, "the open window did not follow the setting")
+        coordinator.settings.showColumnExplorer = !explorerSet
+        await pause(0.2)
+        expect(window.results.isExplorerWanted == !explorerSet, "the open window did not follow the setting back")
+
+        // MARK: Backspace at the beginning of a line
+        step("backspace: at the beginning of a line, in the editor, as a key")
+        if window.surfaces.surface != .sql { window.surfaces.show(.sql) }
+        await pause(0.3)
+        /// The key as an event to the window; when a window that is not the key window does not pass it on, to the
+        /// text view itself. `nil` when there is no editor.
+        func press(_ characters: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) -> String? {
+            guard let editor = window.queryArea.editor else { return nil }
+            let before = (editor.text, editor.selectedRange)
+            window.window.makeFirstResponder(editor.textView)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                                               isARepeat: false, keyCode: code) else { return nil }
+            window.window.sendEvent(event)
+            if editor.text == before.0, editor.selectedRange == before.1 {
+                editor.textView.keyDown(with: event)
+                return "to the text view"
+            }
+            return "to the window"
+        }
+        func breaks(_ text: String) -> Int { text.filter(\.isNewline).count }
+        func marked() -> String {
+            guard let editor = window.queryArea.editor else { return "" }
+            return (editor.text as NSString).replacingCharacters(in: NSRange(location: min(editor.selectedRange.location, (editor.text as NSString).length), length: 0), with: "|").debugDescription
+        }
+        let backspace = "\u{7F}", delete = "\u{F728}"
+        // Lines of the person's own, in a statement the formatter has not laid out: the break goes, like any character.
+        setText(window, "SELECT 3\n\n2;", cursor: 10)
+        await pause(0.4)
+        var route = press(backspace, 51)
+        await pause(0.3)
+        var after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: own lines: \(marked()) (the key went \(route ?? "nowhere"))")
+        expect(breaks(after) == 1 && after.contains("3") && after.contains("2;"), "Backspace at the beginning of the third line left \(after.debugDescription)")
+        // A statement as the formatter writes it: the break is the formatter's; the key goes to the end of the word before and deletes nothing.
+        let laidOut = "SELECT id\nFROM ducks"
+        setText(window, laidOut, cursor: 10)
+        await pause(0.4)
+        route = press(backspace, 51)
+        await pause(0.3)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: laid out: \(marked()) (the key went \(route ?? "nowhere"))")
+        expect(after == laidOut && window.queryArea.editor?.selectedRange.location == 9, "Backspace before FROM of a laid out statement gave \(marked())")
+        // Its neighbours. Forward Delete at the end of a line, Option-Backspace across a break, Backspace behind indentation:
+        // in lines of the person's own each deletes what it says.
+        setText(window, "SELECT 3\n\n2;", cursor: 8)
+        await pause(0.4)
+        _ = press(delete, 117, [.function])
+        await pause(0.3)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: forward Delete at the end of a line: \(marked())")
+        expect(breaks(after) == 1, "forward Delete at the end of the first line left \(after.debugDescription)")
+        setText(window, "SELECT 3\n\n2;", cursor: 10)
+        await pause(0.4)
+        _ = press(backspace, 51, [.option])
+        await pause(0.3)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: Option-Backspace at the beginning of a line: \(marked())")
+        expect(after != "SELECT 3\n\n2;" && after.hasSuffix("2;"), "Option-Backspace at the beginning of the third line did nothing, or took what is behind the cursor: \(after.debugDescription)")
+        setText(window, "SELECT 3\n\n    2;", cursor: 14)
+        await pause(0.4)
+        _ = press(backspace, 51)
+        await pause(0.3)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: behind indentation of the person's own: \(marked())")
+        expect(after != "SELECT 3\n\n    2;" && after.hasSuffix("2;"), "Backspace behind indentation did nothing: \(after.debugDescription)")
+        // And in a statement the formatter laid out: the same keys delete nothing they would get back, and take nothing else.
+        setText(window, laidOut, cursor: 9)
+        await pause(0.4)
+        _ = press(delete, 117, [.function])
+        await pause(0.4)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: forward Delete before the break of a laid out statement: \(marked())")
+        expect(after.contains("id") && after.uppercased().contains("FROM DUCKS"), "forward Delete at the end of the line of a laid out statement took a letter: \(after.debugDescription)")
+        setText(window, laidOut, cursor: 10)
+        await pause(0.4)
+        _ = press(backspace, 51, [.option])
+        await pause(0.4)
+        after = window.queryArea.editor?.text ?? ""
+        print("behaviours: backspace: Option-Backspace before FROM of a laid out statement: \(marked())")
+        expect(after.uppercased().contains("FROM DUCKS"), "Option-Backspace before FROM took what is behind the cursor: \(after.debugDescription)")
+
         // MARK: a mixed selection
         step("mixed: a file of data and a file of SQL are opened together while the conversation shows")
         let mixedData = options.home.appendingPathComponent("mixed.csv"), mixedQuery = options.home.appendingPathComponent("mixed.sql")
@@ -187,7 +284,37 @@ extension Shots {
         expect(mixedTexts.contains { $0.contains("mixed in") }, "the file of SQL did not become a query tab")
         expect(window.surfaces.surface == .ask, "the window left the conversation that had just taken the file, for \(window.surfaces.surface)")
 
-        // MARK: opened while quitting
+        // MARK: Save Database As onto another window's file
+        step("save: onto the file of a window that has handed it to the terminal")
+        let held = options.home.appendingPathComponent("held.duckdb")
+        for suffix in ["", ".wal"] { try? FileManager.default.removeItem(atPath: held.path + suffix) }
+        coordinator.open(held)
+        func onHeld() -> DatabaseWindowController? { coordinator.windows.first { $0 !== window && $0.model.location.fileURL?.lastPathComponent == "held.duckdb" } }
+        try await wait("the window on the file") { onHeld() != nil }
+        try await settle(coordinator)
+        if let other = onHeld() {
+            if other.surfaces.surface != .sql { other.surfaces.show(.sql) }
+            await pause(0.3)
+            setText(other, "CREATE TABLE held_here AS SELECT 42 AS answer;\n")
+            try await runAndWait(other, all: true)
+            // (As the switch to the Terminal does: the window keeps the file, the engine has let go of it.)
+            await other.model.suspend()
+            func inode() -> UInt64 { ((try? FileManager.default.attributesOfItem(atPath: held.path))?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0 }
+            let before = inode()
+            let began = window.saveDatabase(onto: held)
+            if began { try await wait("the save to end", timeout: 30) { window.window.attachedSheet == nil } }
+            if let sheet = window.window.attachedSheet { window.window.endSheet(sheet) }
+            await pause(0.5)
+            try? await settle(coordinator)
+            print("behaviours: save: begun: \(began); the file is \(inode() == before ? "the same" : "another"); the first window is on \(window.model.location.fileURL?.lastPathComponent ?? "no file")")
+            expect(!began && inode() == before, "the file of a window in the Terminal was replaced by another window's database")
+            expect(window.model.location.fileURL == nil || window.model.location.fileURL?.lastPathComponent != "held.duckdb", "two windows are on one file")
+            try? await other.model.resume()
+            try? await settle(coordinator)
+        } else {
+            expect(false, "no second window on the file")
+        }
+
         step("quit: a file and a new window are asked for while the app quits")
         let late = options.home.appendingPathComponent("opened-late.duckdb")
         try? FileManager.default.removeItem(at: late)

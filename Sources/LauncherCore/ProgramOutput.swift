@@ -121,6 +121,16 @@ public enum Paste {
     /// CR LF, and DuckDB took the CR for the end of the line and the LF for another, empty
     /// one (an empty line after every line). CR LF and a
     /// CR alone become LF, which is what a pasted line end already was.
+    /// What the terminal sends for a paste, as the program gets it: plain line ends, and of the text nothing
+    /// but text. (The marks the terminal puts around a paste come by themselves and pass.)
+    public static func forTheProgram(_ bytes: [UInt8]) -> [UInt8] {
+        if bytes == bracketBegin || bytes == bracketEnd { return bytes }
+        // An escape character in the text would end the paste where the text says, and what follows would be keys
+        // that were typed; a control character is a key as well (Ctrl-C, Ctrl-D). Tabs and line ends are text.
+        return withPlainLineEnds(bytes).filter { $0 == 0x09 || $0 == 0x0a || ($0 >= 0x20 && $0 != 0x7f) }
+    }
+    static let bracketBegin: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e], bracketEnd: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]
+
     public static func withPlainLineEnds(_ bytes: [UInt8]) -> [UInt8] {
         let carriageReturn = UInt8(ascii: "\r"), lineFeed = UInt8(ascii: "\n")
         guard bytes.contains(carriageReturn) else { return bytes }

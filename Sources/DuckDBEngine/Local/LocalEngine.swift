@@ -80,6 +80,11 @@ public final class LocalEngine: Engine, @unchecked Sendable {
     private var instances: [String: WeakInstance] = [:]
     private struct WeakInstance { weak var instance: LocalInstance? }
 
+    /// To be made on the thread that may call exit(), which for an app is the main thread: the first database
+    /// that DuckDB makes in a process (the syntax object's, here) starts the cryptography library it carries,
+    /// and that registers its clean-up for exit() before it has finished starting. No handler of the engine's
+    /// can be registered in between, so an exit from another thread in those milliseconds takes the library
+    /// apart under this one. A thread that is in here cannot be leaving.
     public init(configuration: Configuration = .standard) throws {
         self.configuration = configuration
         localSyntax = try ExitGuard.shared.during { try LocalSyntax() }
@@ -274,6 +279,37 @@ final class LocalInstance: Instance, @unchecked Sendable {
     private var keptTables: [String: WeakTable] = [:]
     private struct WeakTable { weak var table: StoreTable? }
     let lock = NSLock()
+    // Insertion order, on for as long as a query runs (LocalSession.run): a setting of the whole instance, so
+    // counted here. The first query that finds it off switches it on, the last one to end switches it off again;
+    // each for itself, one that ended put it back under another that was still being read.
+    private let orderLock = NSLock()
+    private var orderHolds = 0
+    private var orderHoldsBegun = 0
+
+    /// True when the person has insertion order off and it is now on for this query: to be released.
+    func holdInsertionOrder(on connection: NativeConnection) -> Bool {
+        orderLock.withLock {
+            if orderHolds == 0 {
+                guard (try? connection.execute("SELECT current_setting('preserve_insertion_order')::VARCHAR"))?.cells.first == "false",
+                      (try? connection.execute("SET preserve_insertion_order = true")) != nil else { return false }
+                orderHoldsBegun += 1
+            }
+            orderHolds += 1
+            return true
+        }
+    }
+
+    func releaseInsertionOrder(on connection: NativeConnection) {
+        orderLock.withLock {
+            orderHolds -= 1
+            if orderHolds == 0 { _ = try? connection.execute("SET preserve_insertion_order = false") }
+        }
+    }
+
+    /// Whether it is on for a query right now, and how often that began: what is read of the setting between
+    /// two looks that differ, or while it is held, is the engine's value for the moment and not the person's.
+    var insertionOrderHold: (isHeld: Bool, begun: Int) { orderLock.withLock { (orderHolds > 0, orderHoldsBegun) } }
+
     // Putting a state back (LocalSessionState.swift).
     var restoresRunning = 0
     var restoreListeners: [UUID: AsyncStream<RestoreEvent>.Continuation] = [:]
@@ -313,7 +349,17 @@ final class LocalInstance: Instance, @unchecked Sendable {
             do { _ = try worker.connection.execute("SET errors_as_json = true") } catch let error as NativeError {
                 throw EngineError.failed(SQLErrorParser.parse(error.text, sql: "").description)
             }
-            lock.withLock { extraWorkers.append(worker) }
+            // (Not for an instance that is closed or closing: `close` closes the connections it knows, and one made
+            // behind its back kept the database, and its file, open after the close had returned.)
+            let late: Bool = lock.withLock {
+                if closed { return true }
+                extraWorkers.append(worker)
+                return false
+            }
+            if late {
+                worker.connection.close()
+                throw EngineError.closed
+            }
             return worker
         }
     }

@@ -22,8 +22,10 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
     private let scrollView = NSScrollView()
     private let titleLabel = WorkbenchTheme.label("Columns", size: 11, weight: .semibold, color: .secondaryLabelColor)
     private let basisLabel = WorkbenchTheme.label("", size: 10.5, color: .tertiaryLabelColor)
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Reading the columns")
     private let notice = WorkbenchTheme.label("", size: 12, color: .secondaryLabelColor)
+    /// After a failure: asks for the statistics again.
+    private let retryButton = NSButton(title: "Try Again", target: nil, action: nil)
     private var cards: [ColumnCard] = []
     private(set) var highlighted: Int?
 
@@ -62,8 +64,19 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
         notice.maximumNumberOfLines = 0
         notice.isHidden = true
 
-        for sub in [titleLabel, basisLabel, spinner, scrollView, notice] { root.addSubview(sub) }
+        retryButton.target = self
+        retryButton.action = #selector(tryAgain(_:))
+        retryButton.bezelStyle = .rounded
+        retryButton.controlSize = .small
+        retryButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+        retryButton.isHidden = true
+
+        for sub in [titleLabel, basisLabel, spinner, scrollView, notice, retryButton] { root.addSubview(sub) }
         NSLayoutConstraint.activate([
+            retryButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            retryButton.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
+            basisLabel.leadingAnchor.constraint(greaterThanOrEqualTo: retryButton.trailingAnchor, constant: 6),
             titleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 9),
             titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
             spinner.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
@@ -91,6 +104,8 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
 
     @objc private func visibleCardsChanged(_ notification: Notification) { reportVisibleCards() }
 
+    @objc private func tryAgain(_ sender: Any?) { model.retry() }
+
     /// The cards on screen and a few beside them (so that a slow scroll finds them filled).
     private func reportVisibleCards() {
         guard !cards.isEmpty, tableView.numberOfRows == cards.count else { return }
@@ -112,7 +127,8 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
         var message: String?
         switch model.phase {
         case .unavailable(let text): message = text
-        case .failed(let text): message = "The statistics could not be computed.\n\(text)"
+        // (A failure after the counts and ranges were there takes nothing of them away: the cards stay, and say less.)
+        case .failed(let text) where !model.hasSummaries: message = "The statistics could not be computed.\n\(text)"
         case .idle where cards.isEmpty: message = "The columns of a result appear here."
         default: break
         }
@@ -122,6 +138,15 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
         scrollView.isHidden = message != nil && model.phase != .idle
         if case .unavailable = model.phase { scrollView.isHidden = true }
         basisLabel.stringValue = model.basis
+        basisLabel.toolTip = nil
+        retryButton.isHidden = true
+        if case .failed(let text) = model.phase {
+            retryButton.isHidden = false
+            if model.hasSummaries {
+                basisLabel.stringValue = "Not everything could be computed"
+                basisLabel.toolTip = text
+            }
+        }
         if old.map(\.index) == cards.map(\.index), old.map(\.column) == cards.map(\.column) {
             // The same columns with more numbers: heights change, the scroll position stays.
             let changed = IndexSet(cards.indices.filter { old[$0] != cards[$0] })
@@ -290,8 +315,9 @@ final class ColumnCardView: NSView {
             NSColor.separatorColor.setFill()
             NSRect(x: area.minX, y: area.maxY, width: area.width, height: 0.5).fill()
             y += Self.histogramHeight + 2
-            text(card.minimumText ?? "", Self.smallFont, .tertiaryLabelColor, in: NSRect(x: inner.minX, y: y, width: inner.width / 2 - 4, height: 13))
-            text(card.maximumText ?? histogram.bins.last.map { Words.bound($0.label, of: card.column) } ?? "", Self.smallFont, .tertiaryLabelColor, in: NSRect(x: inner.midX + 4, y: y, width: inner.width / 2 - 4, height: 13), alignment: .right)
+            let ends = card.histogramEnds
+            text(ends[0], Self.smallFont, .tertiaryLabelColor, in: NSRect(x: inner.minX, y: y, width: inner.width / 2 - 4, height: 13))
+            text(ends[1], Self.smallFont, .tertiaryLabelColor, in: NSRect(x: inner.midX + 4, y: y, width: inner.width / 2 - 4, height: 13), alignment: .right)
         } else if let top = card.topValues, ColumnCardView.isTelling(top) {
             y += 6
             let most = max(1, top.entries.map(\.count).max() ?? 1, top.otherCount)
@@ -326,5 +352,10 @@ final class ColumnCardView: NSView {
     }
 
     override func isAccessibilityElement() -> Bool { true }
-    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    // A click on the card shows its column in the grid: pressed without a mouse it does the same.
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityPerformPress() -> Bool {
+        chosen?()
+        return chosen != nil
+    }
 }

@@ -41,15 +41,21 @@ extension LocalSession {
             } catch { return .failed(LocalSession.closedError) }
             return .failed(LocalSession.refused("This statement could not be told to be a query, so it is not run read-only.", range: statement.range))
         }
-        if readOnlyChecksText, let refusal = readOnlyRefusal(of: statement, kind: kind) { return .failed(refusal) }
+        if readOnlyChecksText {
+            // What the database says about its functions is asked with a statement: an interrupt that arrives then
+            // ends this run as an interrupt, and not as a refusal of a function that "is not known".
+            guard previewRules().isRead else { return wasInterrupted ? .interrupted : .failed(LocalSession.closedError) }
+            if let refusal = readOnlyRefusal(of: statement, kind: kind) { return wasInterrupted ? .interrupted : .failed(refusal) }
+        }
         do { _ = try worker.connection.execute("BEGIN TRANSACTION READ ONLY") } catch let error as NativeError {
+            if wasInterrupted || SQLErrorParser.isInterrupt(error.text) { return .interrupted }
             return .failed(sqlError(error.text, statement: statement))
         } catch { return .failed(LocalSession.closedError) }
         defer {
             // An interrupt that arrives late must not leave the transaction open: ask again.
             for _ in 0..<3 { if (try? worker.connection.execute("ROLLBACK")) != nil { break } }
         }
-        if let cap = options.maxTextFileBytes, let tooLarge = fileOverCap(in: statement, cap: cap) { return .failed(tooLarge) }
+        if let cap = options.maxTextFileBytes, let tooLarge = fileOverCap(in: statement, cap: cap) { return wasInterrupted ? .interrupted : .failed(tooLarge) }
         let status = kind == .select ? query(statement, limit: nil, tick: tick) : toStore(statement, kind: kind, prepared: nil, limit: nil, tick: tick)
         if case .failed(var error) = status, error.type == "TransactionContext" || error.message.contains("read-only mode") {
             // DuckDB's own refusal: "Cannot write to database "x" - transaction is launched in read-only mode".

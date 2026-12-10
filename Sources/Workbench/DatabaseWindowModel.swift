@@ -497,8 +497,25 @@ public final class DatabaseWindowModel {
         while catalogReading { await catalogTask?.value }
     }
 
+    /// The name to attach a file under when the one DuckDB would take from the file's own is not free (the
+    /// window's database, an attached one, or one of DuckDB's own); `nil` when that one is free.
+    static func attachName(for file: URL, taken: Set<String>) -> String? {
+        let base = file.deletingPathExtension().lastPathComponent
+        guard !base.isEmpty, taken.contains(base.lowercased()) else { return nil }
+        var number = 2
+        while taken.contains("\(base)_\(number)".lowercased()) { number += 1 }
+        return "\(base)_\(number)"
+    }
+
     public func attach(_ file: URL, as alias: String? = nil, readOnly: Bool = false) async throws {
         guard let instance else { throw EngineError.closed }
+        var alias = alias
+        if alias == nil {
+            // (Without a name the file's own is the database's: the file could not be attached at all when a
+            // database of that name is there, and the panel has nowhere to give another.)
+            let names = (try? await instance.catalog.snapshot())?.databases.map(\.name) ?? catalog.databases.map(\.name)
+            alias = Self.attachName(for: file, taken: Set((names + ["temp", "system"]).map { $0.lowercased() }))
+        }
         try await instance.catalog.attach(file, as: alias, readOnly: readOnly)
         refreshCatalog()
     }

@@ -395,19 +395,17 @@ final class QueryEditorViewController: NSViewController, QueryEditing, NSTextVie
     }
 
     func editorBackspaceMove(from location: Int) -> Int? {
-        guard autoFormat == .asYouType, snapshotIsCurrent, location > 0 else { return nil }
-        let text = source
-        var start = location
-        var hasBreak = false
-        while start > 0, let scalar = UnicodeScalar(text.character(at: start - 1)), CharacterSet.whitespacesAndNewlines.contains(scalar) {
-            if CharacterSet.newlines.contains(scalar) { hasBreak = true }
-            start -= 1
+        guard autoFormat == .asYouType, snapshotIsCurrent else { return nil }
+        // Only where the statement stands as the formatter writes it is the line break the
+        // formatter's. One it has not laid out (it does not parse, it is left alone, it has
+        // lines of the person's own) loses the break like any other character.
+        return EditorCommands.backspaceMove(from: location, in: snapshot) { statement in
+            guard !isFormattingOff(for: statement), statement.range.count <= QueryEditorViewController.liveFormatLimit else { return false }
+            // (White space at the end of what is being typed is not the formatter's business.)
+            var text = statement.text
+            while let last = text.unicodeScalars.last, CharacterSet.whitespacesAndNewlines.contains(last) { text.unicodeScalars.removeLast() }
+            return formatter.guards(for: text).isEmpty && formatter.format(text, options: formatOptions) == text
         }
-        // Between two tokens of one statement, across a line break: that white space is laid
-        // out, not typed. (At the end of a statement it is the person's own, and is deleted.)
-        guard hasBreak, start > 0, start < location, let statement = snapshot.statement(at: start),
-              statement.range.lowerBound < start, statement.range.upperBound > location, !isFormattingOff(for: statement) else { return nil }
-        return start
     }
 
     // MARK: what was run, and what waits for it

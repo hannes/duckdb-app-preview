@@ -221,6 +221,14 @@ extension DatabaseWindowModel {
                 // What did not come back this time (a file that is gone, a remote database that
                 // was not allowed, the setting off) is kept for the next: only what was attached
                 // in this session and is not any more was detached by the user.
+                // Beside a database that is open read-only DuckDB attaches every other read-only too. That is this
+                // launch's doing: an attachment that was kept as writable stays that for the next.
+                if self.options.readOnly, let kept = self.instanceState?.attachments {
+                    for index in instancePart.attachments.indices where instancePart.attachments[index].readOnly {
+                        let now = instancePart.attachments[index]
+                        if kept.contains(where: { $0.name == now.name && $0.path == now.path && !$0.readOnly }) { instancePart.attachments[index].readOnly = false }
+                    }
+                }
                 let live = Set(instancePart.attachments.map(\.name))
                 self.attachedInThisSession.formUnion(live)
                 let waiting = (self.instanceState?.attachments ?? []).filter { !live.contains($0.name) && !self.attachedInThisSession.contains($0.name) }

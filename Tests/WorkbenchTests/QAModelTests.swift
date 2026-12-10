@@ -184,6 +184,27 @@ func qaRun(_ model: DatabaseWindowModel, _ sql: String, tab: QueryTabModel? = ni
         await model.close()
     }
 
+    /// "Keep results between launches" was switched off while the window was open: what it wrote goes as it closes,
+    /// and what a quit left goes at the next launch.
+    @Test func resultsThatAreNotKeptBetweenLaunchesDoNotOutliveTheSession() async throws {
+        #expect(KeptResults.goWithTheWindow(isScratch: false, discarded: false, keepsBetweenLaunches: false))
+        #expect(!KeptResults.goWithTheWindow(isScratch: false, discarded: false, keepsBetweenLaunches: true))
+        #expect(KeptResults.goWithTheWindow(isScratch: true, discarded: true, keepsBetweenLaunches: true) && !KeptResults.goWithTheWindow(isScratch: true, discarded: false, keepsBetweenLaunches: true))
+        #expect(KeptResults.sweepAtLaunch(keepsBetweenLaunches: true) == 30 && KeptResults.sweepAtLaunch(keepsBetweenLaunches: false) == nil)
+        let scratch = try QAScratch()
+        let file = scratch.file("notkept.duckdb")
+        var model = try await scratch.window(.file(file), persistent: true)
+        await qaRun(model, "SELECT range AS i FROM range(1000)")
+        // What the window does as it closes when the setting is off.
+        for tab in model.tabs { tab.history.discardAll() }
+        await model.close()
+        #expect(await scratch.engine.removeResultStores(unusedForDays: nil) >= 0)
+        model = try await scratch.window(.file(file), persistent: true)
+        #expect(model.selectedTab?.history.entries.isEmpty == true)
+        #expect((try await model.instance?.persistedResults() ?? []).isEmpty)
+        await model.close()
+    }
+
     @Test func closingATabDuringARunLeavesNothingBehind() async throws {
         let scratch = try QAScratch()
         let model = try await scratch.window()

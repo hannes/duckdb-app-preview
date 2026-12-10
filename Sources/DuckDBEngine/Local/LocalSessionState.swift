@@ -88,21 +88,30 @@ extension LocalSession {
 
     private func capture() async throws -> SessionState {
         let instance = self.instance
-        let read: Result<SessionPart, Error> = await enqueue("") { [self] _ in
+        let holdBefore = instance.insertionOrderHold
+        let own: Result<SessionPart, Error> = await enqueue("") { [self] _ in
             // From here on a new call gets a capture of its own: this one may miss what comes after it.
             lock.withLock { waitingCapture = nil }
             guard !isClosed else { return .failure(EngineError.closed) }
             return Result { try self.readSessionPart() }
         }
-        var part = try read.get()
+        var part = try own.get()
         // The instance's part, on a connection that has no settings of its own.
-        let (globals, loaded): ([String: String], [String]) = try await instance.meta.perform { connection in
+        let (read, loaded): ([String: String], [String]) = try await instance.meta.perform { connection in
             let settings = try connection.rows("SELECT name, value FROM duckdb_settings() WHERE name NOT IN (SELECT unnest(aliases) FROM duckdb_settings())")
             let extensions = try connection.rows("SELECT extension_name FROM duckdb_extensions() WHERE loaded AND install_mode IS DISTINCT FROM 'STATICALLY_LINKED' ORDER BY extension_name")
             return (Dictionary(settings.compactMap { row in row[0].map { ($0, row[1] ?? "") } }, uniquingKeysWith: { a, _ in a }), extensions.compactMap { $0[0] })
         }
         // (On the instance's queue like everything the engine asks of DuckDB: nothing of it runs on a thread that exit does not wait for.)
         let defaults = try await instance.meta.perform { _ in instance.defaultSettings(withExtensions: loaded) }
+        var globals = read
+        // While a query runs anywhere in the instance the engine has insertion order on (LocalSession.run). It
+        // does that only when the person has it off: that is what is captured, not the value of the moment.
+        let holdAfter = instance.insertionOrderHold
+        if holdBefore.isHeld || holdAfter.isHeld || holdBefore.begun != holdAfter.begun {
+            globals["preserve_insertion_order"] = "false"
+            part.settings["preserve_insertion_order"] = "false"
+        }
         var state = part.state
         state.extensions = loaded
         state.extensionDirectory = instance.options.extensionDirectory?.path
@@ -469,6 +478,7 @@ extension LocalEngine {
         let manager = FileManager.default
         if LocalEngine.key(destination) == LocalEngine.key(file) { throw EngineError.failed("That is the scratch database itself.") }
         if openInstance(at: destination) != nil { throw EngineError.alreadyOpen(destination) }
+        if SavedFile.holder(of: destination) != nil { throw EngineError.failed("\(destination.lastPathComponent) is open in another program. Close it there first, or save under another name.") }
         if let instance = openInstance(at: file) as? LocalInstance {
             // Attached in another window: that window's to let go of.
             guard instance.location.fileURL.map(LocalEngine.key) == LocalEngine.key(file) else { throw EngineError.alreadyOpen(file) }
@@ -487,10 +497,7 @@ extension LocalEngine {
         do {
             try manager.copyItem(at: file, to: staging)
             if hasWAL { try manager.copyItem(at: wal, to: stagingWAL) }
-            for stale in [destination, URL(fileURLWithPath: destination.path + ".wal")] where manager.fileExists(atPath: stale.path) { try manager.removeItem(at: stale) }
-            // (The log, when a checkpoint left one, before the file: DuckDB reads "<file>.wal".)
-            if hasWAL { try manager.moveItem(at: stagingWAL, to: URL(fileURLWithPath: destination.path + ".wal")) }
-            try manager.moveItem(at: staging, to: destination)
+            try SavedFile.place(staging, onto: destination)
         } catch {
             try? manager.removeItem(at: staging)
             try? manager.removeItem(at: stagingWAL)

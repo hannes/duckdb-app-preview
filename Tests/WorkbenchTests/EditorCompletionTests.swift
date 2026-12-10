@@ -78,6 +78,18 @@ import DuckDBEngineMock
         return CompletionContext.at(selection.location, in: snapshot(text))
     }
 
+    /// A quote written twice inside a quoted name or a string is a quote of the text, not its end.
+    @Test func aDoubledQuoteIsPartOfTheNameAndOfTheString() {
+        #expect(context("FROM \"a\"\"b\".c|")?.qualifier == ["a\"b"])
+        #expect(context("FROM s.\"it\"\"s\".\"x\".c|")?.qualifier == ["s", "it\"s", "x"])
+        // The string is still open after the doubled quote: nothing is offered in it.
+        #expect(context("SELECT 'it''|") == nil)
+        #expect(context("SELECT 'it'' sel|") == nil)
+        #expect(context("SELECT 'it''s' , cou|")?.word == "cou")
+        #expect(SyntaxSnapshot.isClosed(quoted: "'it'") && SyntaxSnapshot.isClosed(quoted: "''") && SyntaxSnapshot.isClosed(quoted: "'it''s'") && SyntaxSnapshot.isClosed(quoted: "''''"))
+        #expect(!SyntaxSnapshot.isClosed(quoted: "'it''") && !SyntaxSnapshot.isClosed(quoted: "'") && !SyntaxSnapshot.isClosed(quoted: "'''") && !SyntaxSnapshot.isClosed(quoted: "\"a\"\""))
+    }
+
     @Test func theWordAndWhatIsBeforeTheDot() {
         #expect(context("SELECT cou|")?.word == "cou")
         #expect(context("SELECT cou|")?.wordRange == 7..<10)

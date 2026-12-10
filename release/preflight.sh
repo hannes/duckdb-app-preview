@@ -58,9 +58,41 @@ for notice in duckdb-LICENSE.txt sparkle-LICENSE.txt swiftterm-LICENSE.txt; do
   [ -s "$APP/Contents/Resources/Licenses/$notice" ] || fail "Contents/Resources/Licenses/$notice is missing"
 done
 
-# Universal, all three pieces of code.
+# Universal, every piece of code.
 UNIVERSAL=("$EXE" "$CLI" "$APP/Contents/Helpers/bin/duckdb" "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle")
 [ -f "$APP/Contents/Helpers/llama-server" ] && UNIVERSAL+=("$APP/Contents/Helpers/llama-server")
+# DuckDB, the one library the app and its Quick Look extension load: there, loaded by both,
+# and nothing of either points out of the bundle (a development build finds the library in
+# build/engine/lib).
+DUCKDB_DYLIB="$APP/Contents/Frameworks/libduckdb-app.dylib"
+QUICKLOOK="$APP/Contents/PlugIns/QuickLook.appex"
+QUICKLOOK_EXE="$QUICKLOOK/Contents/MacOS/QuickLook"
+[ -f "$DUCKDB_DYLIB" ] || fail "Contents/Frameworks/libduckdb-app.dylib missing"
+[ -x "$QUICKLOOK_EXE" ] || fail "Contents/PlugIns/QuickLook.appex has no executable"
+UNIVERSAL+=("$DUCKDB_DYLIB" "$QUICKLOOK_EXE")
+LOADS_DUCKDB=("$EXE" "$QUICKLOOK_EXE")
+otool -l "$QUICKLOOK_EXE" | grep -A2 LC_RPATH | grep '@executable_path/../../../../Frameworks' >/dev/null ||
+  fail "the Quick Look extension has no rpath to Contents/Frameworks"
+# The extension: the app's versions, an identifier under the app's, a preview extension for
+# the two types, which the app declares; and no second DuckDB in it.
+ql_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$QUICKLOOK/Contents/Info.plist" 2>/dev/null || true; }
+[ "$(ql_get CFBundleIdentifier)" = "org.duckdb.DuckDB.QuickLook" ] || fail "the Quick Look extension's bundle id is not org.duckdb.DuckDB.QuickLook"
+[ "$(ql_get CFBundleShortVersionString)" = "$VERSION" ] || fail "the Quick Look extension's version is not $VERSION"
+[ "$(ql_get CFBundleVersion)" = "$BUILD" ] || fail "the Quick Look extension's build is not $BUILD"
+[ "$(ql_get NSExtension:NSExtensionPointIdentifier)" = "com.apple.quicklook.preview" ] || fail "the Quick Look extension is not a preview extension"
+for type in org.apache.parquet org.iso.sql; do
+  ql_get NSExtension:NSExtensionAttributes:QLSupportedContentTypes | grep -x "[[:space:]]*$type" >/dev/null || fail "the Quick Look extension does not preview $type"
+  plist_get UTImportedTypeDeclarations | grep "UTTypeIdentifier = $type\$" >/dev/null || fail "the app does not declare $type"
+done
+[ "$(ls -A "$APP/Contents/PlugIns" | tr '\n' ' ')" = "QuickLook.appex " ] || fail "Contents/PlugIns must hold QuickLook.appex and nothing else"
+QL_SIZE="$(stat -f %z "$QUICKLOOK_EXE")"
+[ "$QL_SIZE" -lt 60000000 ] || fail "the Quick Look extension is $QL_SIZE bytes: it must load DuckDB's library, not carry a DuckDB of its own"
+for binary in "${LOADS_DUCKDB[@]}"; do
+  otool -L "$binary" | grep '@rpath/libduckdb-app.dylib' >/dev/null || fail "$binary does not load the DuckDB library"
+  if otool -l "$binary" | awk '$1 == "path" {print $2}' | grep -v '^@' >/dev/null; then fail "$binary has an rpath outside the bundle"; fi
+done
+[ "$(ls -A "$APP/Contents/Frameworks" | tr '\n' ' ')" = "Sparkle.framework libduckdb-app.dylib " ] ||
+  fail "Contents/Frameworks must hold Sparkle.framework and libduckdb-app.dylib, nothing else"
 for item in "${UNIVERSAL[@]}"; do
   [ -f "$item" ] || fail "$item is missing"
   ARCHS=" $(lipo -archs "$item") "

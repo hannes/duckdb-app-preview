@@ -48,6 +48,17 @@ final class DuckTerminalView: TerminalView {
         appearanceChanged?()
     }
 
+    /// The bytes of a key that are not the ones the view would send (TerminalKeys says which and why); `nil`
+    /// for every other key, and while an input method is composing. (The view's own handling of keys cannot
+    /// be overridden: the window's key monitor asks here first.)
+    func ownBytes(for event: NSEvent) -> [UInt8]? {
+        guard event.type == .keyDown, !hasMarkedText() else { return nil }
+        let flags = event.modifierFlags, terminal = getTerminal()
+        return TerminalKeys.bytes(characters: event.characters, charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                                  option: flags.contains(.option), control: flags.contains(.control), command: flags.contains(.command), shift: flags.contains(.shift),
+                                  applicationCursor: terminal.applicationCursor, alternateScreen: terminal.isCurrentBufferAlternate)
+    }
+
     private var pacing = DisplayPacing()
 
     /// To be called when output has been fed to the view: output that follows a pause is
@@ -246,6 +257,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
             if let self, event.window === self.window || (self.hostWindow != nil && event.window === self.hostWindow),
                SessionEnd.keyCountsAsInput(withCommand: event.modifierFlags.contains(.command)) {
                 self.hadInput = true
+            }
+            if let self, let window = event.window, window.firstResponder === self.terminalView, let bytes = self.terminalView.ownBytes(for: event) {
+                self.terminalView.send(bytes)
+                return nil
             }
             return event
         }
@@ -805,7 +820,7 @@ extension TerminalWindowController: TerminalViewDelegate {
     /// why this is not where "something was typed" is noted.
     nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
         let bytes = Array(data)
-        MainActor.assumeIsolated { process?.write(terminalView.isPasting ? Paste.withPlainLineEnds(bytes) : bytes) }
+        MainActor.assumeIsolated { process?.write(terminalView.isPasting ? Paste.forTheProgram(bytes) : bytes) }
     }
 
     /// A program asks for a window title (OSC 0/2). The window stays "DuckDB".

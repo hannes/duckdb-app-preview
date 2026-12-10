@@ -25,6 +25,29 @@ macOS 13, arm64 and x86_64. No web views, no third-party editor or grid componen
 | `SHA256Fallback` | `Sources/SHA256Fallback` | SHA-256 where there is no CryptoKit; only Linux imports it | Foundation |
 | `DuckDB` (the app) | `Sources/DuckDB` | AppKit views and the existing terminal | `Workbench`, `DuckDBEngine`, AppKit |
 | `LauncherCore`, `CPty` | as before | The terminal side's logic | – |
+| `PreviewSupport` | `Sources/PreviewSupport` | Quick Look: which of DuckDB's built-in extensions the extension's process registers, a connection for fixed statements with bound values, the time limit | `CDuckDB`, Foundation |
+| `ParquetPreview` | `Sources/ParquetPreview` | Quick Look: the first rows of one Parquet file, with DuckDB locked down | `PreviewSupport` |
+| `SQLPreview` | `Sources/SQLPreview` | Quick Look: a SQL file laid out and coloured as the editor does it; the text is tokenized and parsed, never run | `Workbench`, `DuckDBEngine` (the contract), `PreviewSupport`, `CDuckDB` |
+| `QuickLookViews` | `Sources/QuickLookViews` | Quick Look: the table and the text view | `ParquetPreview`, `SQLPreview`, `LauncherCore` (the colours), AppKit |
+| `QuickLookPreview` | `Sources/QuickLookPreview` | The extension's executable (`Contents/PlugIns/QuickLook.appex`) | `QuickLookViews`, QuickLookUI |
+| `quicklook-check` | `Sources/QuickLookCheck` | The previews' reading as a program: the build's checks, pictures. Not in the bundle | the four above |
+
+DuckDB itself is one dynamic library on the Mac, `libduckdb-app.dylib` in `Contents/Frameworks`
+(`scripts/build-duckdb-dylib.sh` links it from the official static archives and the app's own
+httpfs and fts; it exports the C API only). `CDuckDB` links against it; in development and in
+tests it is loaded from `build/engine/lib`. On Linux the archives are linked statically.
+
+Quick Look (what the Finder shows for a Parquet file and for a SQL file when Space is pressed)
+is an app extension, a process of its own in the App Sandbox, on files somebody else made.
+It must not carry the app's engine there, so `PreviewSupport` and `SQLPreview` are the TWO
+exceptions to the rule below, on purpose. The Parquet preview opens DuckDB in memory, allows
+it the one file, turns external access off, locks the configuration and runs three fixed
+statements with the path bound. The SQL preview uses `Workbench`'s formatter and colouring
+over a syntax object of its own (`SealedSyntax`), which gives the file's text to DuckDB's
+tokenizer, parser and formatter and to nothing that could run it; the head comments of
+`ParquetPreview.swift` and `SealedSyntax.swift` have the whole of it. The extension's process
+registers only core_functions, parquet, icu and autocomplete with DuckDB. Nothing of the app
+imports these targets.
 
 Rules: only `DuckDBEngine` imports `CDuckDB`. Views and `Workbench` talk to
 `DuckDBEngine/Contract` and nothing else of the engine; they take an `Engine` from outside

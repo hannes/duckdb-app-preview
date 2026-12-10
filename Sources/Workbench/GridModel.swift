@@ -1,6 +1,7 @@
 // What the result grid needs besides views: which cells are selected, how a column is sorted,
 // and the selection as text for the clipboard (TSV, CSV, Markdown, SQL).
 import DuckDBEngine
+import CoreGraphics
 import Foundation
 
 public struct GridCell: Hashable, Sendable {
@@ -74,6 +75,17 @@ public struct GridSelection: Equatable, Sendable {
             GridCell(row: min(max(cell.row, 0), rowCount - 1), column: min(max(cell.column, 0), columnCount - 1))
         }
         return GridSelection(anchor: clamp(anchor), focus: clamp(focus))
+    }
+}
+
+public enum GridGutter {
+    /// The width of the column of row numbers for a result of `rowCount` rows: room for its largest number as it
+    /// is written, with the separators of its thousands. (It was sized for the digits alone, and only when the
+    /// columns were made: a run that followed a preview of the same columns kept the preview's narrow column, and
+    /// row 100,000 was shown cut.)
+    public static func width(rowCount: Int) -> CGFloat {
+        let characters = max(3, Words.count(max(1, rowCount)).count)
+        return ceil(CGFloat(characters) * 7.5 + 22)
     }
 }
 
@@ -401,6 +413,8 @@ public struct WholeRows {
 /// DECIMAL or HUGEINT must not pass through a Double); when a number does not parse exactly,
 /// or the result leaves the range of Decimal, the numbers are left out rather than rounded.
 public enum SelectionAggregate {
+    /// 10^38: from here on a Decimal has more digits than it holds, and gives the nearest number it has.
+    private static let beyondExact = Decimal(sign: .plus, exponent: 38, significand: 1)
     public static func summary(values: [String?], numeric: Bool) -> String {
         let present = values.compactMap { $0 }
         var parts = ["count \(Words.count(present.count))"]
@@ -414,8 +428,12 @@ public enum SelectionAggregate {
             }
             numbers.append(number)
         }
+        // (Added so that a sum that does not fit is known: `+` gives it rounded, which is another number.)
         var sum = Decimal(0)
-        for number in numbers { sum += number }
+        for number in numbers {
+            var left = sum, right = number
+            guard NSDecimalAdd(&sum, &left, &right, .plain) == .noError, sum.magnitude < Self.beyondExact else { return parts.joined(separator: " · ") }
+        }
         guard !sum.isNaN else { return parts.joined(separator: " · ") }
         var average = sum / Decimal(numbers.count), rounded = Decimal()
         NSDecimalRound(&rounded, &average, 6, .plain)

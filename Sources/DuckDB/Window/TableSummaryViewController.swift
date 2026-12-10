@@ -30,7 +30,7 @@ final class TableSummaryViewController: NSViewController, ResultGridDelegate {
     private let nameLabel = WorkbenchTheme.label("", size: 18, weight: .semibold)
     private let factsLabel = WorkbenchTheme.label("", size: 12, color: .secondaryLabelColor)
     private let commentLabel = WorkbenchTheme.label("", size: 12.5, color: .labelColor)
-    private let countSpinner = NSProgressIndicator()
+    private let countSpinner = WorkbenchTheme.progress("Counting the rows")
 
     private let columnsTitle = WorkbenchTheme.label("Columns", size: 13, weight: .semibold)
     private let basisLabel = WorkbenchTheme.label("", size: 11, color: .secondaryLabelColor)
@@ -373,7 +373,7 @@ final class SummaryStateView: NSView {
         case failed(String)
     }
     var onRun: (() -> Void)?
-    private let spinner = NSProgressIndicator()
+    private let spinner = WorkbenchTheme.progress("Reading the table")
     private let label = WorkbenchTheme.label("", size: 12, color: .secondaryLabelColor)
     private let run = NSButton(title: "Run", target: nil, action: nil)
 

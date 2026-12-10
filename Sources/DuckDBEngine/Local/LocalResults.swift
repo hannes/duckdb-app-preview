@@ -161,8 +161,10 @@ final class StoreResult: ResultHandle, @unchecked Sendable {
                 }
             }
         }
-        // Not nested: the whole text of the one cell (a page cuts nothing either, but this reads one column only).
-        let sql = rowsSQL("d.\(sqlIdentifier(storeColumns[column]))::VARCHAR", table: table, order: order, start: row, take: 1)
+        // Not nested: the text of the one cell, at the bound a leaf of a nested value has (its beginning and "…"
+        // when it is longer: `NestedValue.isCut`). A page without a limit has the whole of it.
+        let text = "d.\(sqlIdentifier(storeColumns[column]))::VARCHAR", bound = NestedBounds.cell.textLength
+        let sql = rowsSQL("CASE WHEN length(\(text)) > \(bound) THEN left(\(text), \(bound)) || '…' ELSE \(text) END", table: table, order: order, start: row, take: 1)
         let kind = TypeShape.scalarKind(columns[column].typeName)
         return try await instance.reader.perform { connection in
             do {
@@ -418,7 +420,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
                     entry.maximum = parts.count; parts.append("max(\(c))::VARCHAR")
                 }
                 if columns[index].typeClass == .number {
-                    entry.mean = parts.count; parts.append("avg(\(c)::DOUBLE)::VARCHAR")
+                    entry.mean = parts.count; parts.append("avg(TRY_CAST(\(c) AS DOUBLE))::VARCHAR")       // (TRY: a number beyond a double's range has no mean, and fails nobody else's)
                 }
                 layout.append(entry)
             }
@@ -442,7 +444,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
     private func numeric(_ column: Int) -> String? {
         let c = name(column)
         switch columns[column].typeClass {
-        case .number: return "\(c)::DOUBLE"
+        case .number: return "TRY_CAST(\(c) AS DOUBLE)"
         case .temporal:
             let type = columns[column].typeName.uppercased()
             return type == "DATE" || type.hasPrefix("TIMESTAMP") ? "epoch(\(c))::DOUBLE" : nil
@@ -543,7 +545,7 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
                                 let part = Double(bin + 1) / Double(counts.count)
                                 let bound = spreads ? (bin == counts.count - 1 ? item.high : item.low * (1 - part) + item.high * part) : item.high
                                 return ColumnHistogram.Bin(upperBound: bound, label: self.label(bound, column: item.index, span: item.high - item.low), count: count)
-                            })
+                            }, lowLabel: self.label(item.low, column: item.index, span: item.high - item.low))
                         }
                     })
                 }
@@ -555,6 +557,9 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
     }
 
     // Stage 3
+
+    /// The most characters of a frequent value that are kept: a card shows a line of each.
+    static let topValueLength = 1000
 
     func topValues(limit: Int) async throws -> [ColumnTopValues] {
         let limit = max(1, min(limit, 1000))
@@ -574,7 +579,9 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
         let result: [ColumnTopValues] = try await stage { [self] query, source in
             try wanted.map { index in
                 let c = name(index)
-                let rows = try query("SELECT \(c)::VARCHAR, count(*)::VARCHAR AS n FROM \(source) GROUP BY \(c) ORDER BY count(*) DESC, \(c) NULLS LAST LIMIT \(limit)")
+                // The few that are kept are cut in the engine: whole, texts of megabytes stayed for as long as the result.
+                let bound = Self.topValueLength
+                let rows = try query("SELECT CASE WHEN length(\(c)::VARCHAR) > \(bound) THEN left(\(c)::VARCHAR, \(bound)) || '…' ELSE \(c)::VARCHAR END, count(*)::VARCHAR AS n FROM \(source) GROUP BY \(c) ORDER BY count(*) DESC, \(c) NULLS LAST LIMIT \(limit)")
                 let entries = (0..<rows.rowCount).map { ColumnTopValues.Entry(value: rows.cell($0, 0), count: Int(rows.cell($0, 1) ?? "") ?? 0) }
                 let known = summaries[index].rowCount > 0 ? summaries[index].rowCount : total
                 return ColumnTopValues(column: index, entries: entries, otherCount: max(0, known - entries.reduce(0) { $0 + $1.count }))

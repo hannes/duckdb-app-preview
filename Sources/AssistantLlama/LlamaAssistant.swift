@@ -104,7 +104,7 @@ public final class LlamaAssistant: Assistant, @unchecked Sendable {
             let endpoint: LlamaEndpoint
             do {
                 let wasRunning = await helper.isRunning
-                endpoint = try await helper.ready(model: model.file, context: model.contextTokens) { yield(.status("Loading \(model.name)…")) }
+                endpoint = try await helper.ready(model: model.file, context: model.contextTokens, holding: true) { yield(.status("Loading \(model.name)…")) }
                 if !wasRunning { loadSeconds = await helper.lastLoadSeconds }
             } catch {
                 await helper.end()

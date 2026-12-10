@@ -110,6 +110,41 @@ private struct Folders {
         #expect(FileManager.default.fileExists(atPath: source.path) && !FileManager.default.fileExists(atPath: folders.own.appendingPathComponent("My-Own-7B.gguf").path))
     }
 
+    /// A file named like an installed model, with other contents: it is refused, and the installed model is as it was.
+    @Test func aWrongFileNamedLikeAnInstalledModelLeavesThatModelReady() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let library = LlamaModelLibrary(directory: folders.own, catalogue: folders.catalogue(payload: "the real weights"))
+        let good = try folders.gguf(folders.elsewhere.appendingPathComponent("Small-1B-Q4_K_M.gguf"), payload: "the real weights")
+        _ = try await library.importModel(at: good)
+        #expect(await library.state(of: "small-1b") == .ready)
+        let other = folders.elsewhere.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let wrong = try folders.gguf(other.appendingPathComponent("Small-1B-Q4_K_M.gguf"), payload: "the fake weights")
+        await #expect(throws: ModelFailure.self) { try await library.importModel(at: wrong) }
+        #expect(await library.state(of: "small-1b") == .ready)
+        #expect(FileManager.default.contentsEqual(atPath: good.path, andPath: folders.own.appendingPathComponent("Small-1B-Q4_K_M.gguf").path))
+    }
+
+    /// A copy that was cut short (the app ended under it) is under a name of its own: never a model, and gone with the next import.
+    @Test func aCopyThatWasCutShortIsNoModel() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let library = LlamaModelLibrary(directory: folders.own, catalogue: folders.catalogue())
+        try FileManager.default.createDirectory(at: folders.own, withIntermediateDirectories: true)
+        let leftover = folders.own.appendingPathComponent(".My-Own-7B.gguf.importing")
+        try Data("GGUF half of".utf8).write(to: leftover)
+        library.scan()
+        #expect(await library.entries().allSatisfy { $0.id != "file-my-own-7b" })
+        let source = try folders.gguf(folders.elsewhere.appendingPathComponent("My-Own-7B.gguf"), payload: "other weights")
+        _ = try await library.importModel(at: source)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folders.own.path) == ["My-Own-7B.gguf"])
+        // Imported once more over itself: the one that is there is replaced whole.
+        _ = try await library.importModel(at: source)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folders.own.path) == ["My-Own-7B.gguf"])
+        #expect(FileManager.default.contentsEqual(atPath: source.path, andPath: folders.own.appendingPathComponent("My-Own-7B.gguf").path))
+    }
+
     @Test func whatIsNoModelFileIsRefused() async throws {
         let folders = try Folders()
         defer { folders.remove() }

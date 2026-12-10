@@ -239,7 +239,9 @@ final class LlamaModelDownload: NSObject, URLSessionDataDelegate, @unchecked Sen
             case .broken(let text):
                 failures = received > before ? 1 : failures + 1
                 guard failures <= settings.retries else { return .failed(.network(text), received: received) }
-                try? await Task.sleep(nanoseconds: UInt64(settings.retryDelay * Double(1 << (failures - 1)) * 1e9))
+                // (In short steps: a pause or a removal that comes meanwhile is not kept waiting for the next try.)
+                let until = Date().addingTimeInterval(settings.retryDelay * Double(1 << (failures - 1)))
+                while !isCancelled, Date() < until { try? await Task.sleep(nanoseconds: 50_000_000) }
             }
         }
         if isCancelled { return .cancelled }

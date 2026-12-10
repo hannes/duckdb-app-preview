@@ -53,13 +53,13 @@ private final class Scene: @unchecked Sendable {
     }
 
     /// The library of a launch: the scratch folder, the test's server, no waiting between tries.
-    func library(free: Int64? = nil, retries: Int = 0) -> LlamaModelLibrary {
+    func library(free: Int64? = nil, retries: Int = 0, retryDelay: Double = 0) -> LlamaModelLibrary {
         var settings = LlamaDownloadSettings()
         let port = server.port
         settings.address = { URL(string: "http://127.0.0.1:\(port)/\($0.repository)/resolve/\($0.commit)/\($0.file)")! }
         settings.freeSpace = { _ in free }
         settings.retries = retries
-        settings.retryDelay = 0
+        settings.retryDelay = retryDelay
         settings.progressInterval = 0
         settings.userAgent = "DuckDB.app/1.2.3"
         return LlamaModelLibrary(directory: folder, catalogue: [model], downloadSettings: settings)
@@ -205,6 +205,24 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         let states = await download(scene.library(retries: 2))
         guard case .failed(.network(let text), received: 100_000) = states.last else { Issue.record("\(String(describing: states.last))"); return }
         #expect(text.contains("503") && scene.server.requests.count == 3 && scene.partialBytes == 100_000)
+    }
+
+    /// The connection broke and the next try is some seconds away: a pause does not wait for it, and the download
+    /// can be taken up again at once.
+    @Test func aPauseBetweenTwoTriesDoesNotWaitForTheNextOne() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        scene.server.set { $0.status = 503 }
+        let library = scene.library(retries: 3, retryDelay: 20)
+        await library.download(Scene.id)
+        for _ in 0..<400 where scene.server.requests.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let started = Date()
+        await library.pause(Scene.id)
+        #expect(Date().timeIntervalSince(started) < 5, "the pause waited for the next try")
+        #expect(LlamaDownloads.count == 0)
+        scene.server.set { $0.status = nil }
+        #expect(await download(library).last == .ready)
     }
 
     @Test func aServerWithoutRangesStartsOver() async throws {
@@ -365,6 +383,27 @@ private func downloadUpTo(_ bytes: Int, _ scene: Scene, _ library: LlamaModelLib
         await library.waitForDownload(Scene.id)
         #expect(LlamaDownloads.count == 0 && scene.partialBytes == 200_000 && !scene.hasFile)
         #expect(await library.state(of: Scene.id) == .downloading(received: 200_000, total: Int64(scene.body.count), isPaused: true))
+    }
+
+    /// A second copy of the app with the same folder removes the model while the first is downloading it: the
+    /// file the first is writing is not taken from under it.
+    @Test func removingInAnotherCopyLeavesTheDownloadOfTheFirstAlone() async throws {
+        let scene = try await Scene()
+        defer { scene.close() }
+        let library = scene.library()
+        await downloadUpTo(200_000, scene, library)
+        let other = scene.library()
+        do {
+            try await other.delete(Scene.id)
+            Issue.record("the other copy removed a download that is under way")
+        } catch let failure as ModelFailure {
+            #expect(failure.message.contains("Another copy"))
+        }
+        #expect(scene.hasPartial && scene.partialBytes == 200_000)
+        scene.server.set { $0.stallAt = nil }
+        // Its own download it removes as ever.
+        try await library.delete(Scene.id)
+        #expect(!scene.hasPartial && !scene.hasFile)
     }
 
     @Test func twoDownloadsOfOneModelAreOne() async throws {

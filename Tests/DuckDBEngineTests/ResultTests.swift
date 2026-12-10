@@ -148,6 +148,24 @@ import Testing
         await instance.close()
     }
 
+    /// A column with infinite values and values that are no number: its histogram is of the values that can be
+    /// placed, and says where it begins and ends. (The column's smallest and largest value, -inf and nan, stood under it.)
+    @Test func aHistogramSaysWhereItBeginsAndEndsWhenTheColumnHasInfiniteValues() async throws {
+        let scratch = try Scratch()
+        let instance = try await scratch.open()
+        let session = try instance.newSession()
+        let result = try #require(await session.run("SELECT x, d FROM (VALUES ('-inf'::DOUBLE, '-infinity'::DATE), (2.5, '2024-01-01'), (4, '2024-03-01'), (10, '2024-12-31'), ('inf', 'infinity'), ('nan', NULL)) v(x, d)", onProgress: nil).result)
+        let summary = try await result.statistics.summary()
+        #expect(summary[0].minimum == "-inf" && summary[0].maximum == "nan")
+        let histograms = try await result.statistics.histograms(binCount: 5)
+        let numbers = try #require(histograms.first { $0.column == 0 })
+        #expect(numbers.lowLabel == "2.5" && numbers.bins.last?.label == "10")
+        #expect(numbers.bins.reduce(0) { $0 + $1.count } == 3)
+        let days = try #require(histograms.first { $0.column == 1 })
+        #expect(days.lowLabel == "2024-01-01" && days.bins.last?.label == "2024-12-31")
+        await instance.close()
+    }
+
     @Test func aPreviewSaysThatItIsAboutTheFirstRows() async throws {
         let scratch = try Scratch()
         let instance = try await scratch.open()

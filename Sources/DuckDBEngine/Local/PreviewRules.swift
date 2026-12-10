@@ -6,6 +6,9 @@ import Foundation
 /// Read from a session's own connection (so that its temporary views and macros are in it)
 /// whenever the catalog may have changed.
 struct PreviewRules {
+    /// Whether the database could be asked. It cannot while an interrupt is being taken (the question is a statement
+    /// like any other) or once the connection is closed: such rules know no function at all, and are not kept.
+    var isRead = true
     /// Functions that must not run by typing: table functions other than the ones known to
     /// only read, and scalar functions that DuckDB marks as having side effects, other than
     /// the ones known to be harmless.
@@ -42,7 +45,10 @@ struct PreviewRules {
         var rules = PreviewRules()
         let policy = PreviewPolicy.standard
         var definitions: [(name: String, text: String)] = []
-        let functions = (try? connection.rows("SELECT lower(function_name), function_type, coalesce(has_side_effects, false)::VARCHAR, internal::VARCHAR, coalesce(macro_definition, '') FROM duckdb_functions()")) ?? []
+        guard let functions = try? connection.rows("SELECT lower(function_name), function_type, coalesce(has_side_effects, false)::VARCHAR, internal::VARCHAR, coalesce(macro_definition, '') FROM duckdb_functions()") else {
+            rules.isRead = false
+            return rules
+        }
         for row in functions {
             guard let name = row[0], let type = row[1] else { continue }
             switch type {
@@ -57,7 +63,11 @@ struct PreviewRules {
             default: break
             }
         }
-        for row in (try? connection.rows("SELECT lower(view_name), sql FROM duckdb_views() WHERE NOT internal")) ?? [] {
+        guard let views = try? connection.rows("SELECT lower(view_name), sql FROM duckdb_views() WHERE NOT internal") else {
+            rules.isRead = false
+            return rules
+        }
+        for row in views {
             if let name = row[0], let text = row[1] { definitions.append((name, text)) }
         }
         // What each definition reaches by itself, then through the others, until nothing changes.

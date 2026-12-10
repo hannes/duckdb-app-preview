@@ -366,15 +366,39 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         case .turns: rebuild()
         case .turn(let id):
             guard let turn = conversation.turns.first(where: { $0.id == id }) else { return }
-            turnViews[id]?.update(turn)
-            if followsEnd { scrollToEnd() }
+            // An answer arrives in hundreds of pieces a second, and laying it out takes longer the longer it is:
+            // while it runs it is laid out a few times a second, and what ends a run at once.
+            switch pacers[id, default: UpdatePacer()].change(at: ProcessInfo.processInfo.systemUptime, urgent: turn.state != .running) {
+            case .now: show(id)
+            case .after(let delay): DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.showIfWaiting(id) }
+            case .waiting: break
+            }
         case .subjects: chipDetails.keep(only: [])      // (what the conversation is about has changed, or was unpacked: looked at anew)
         case .progress, .queue: break
         }
         reviewState()
     }
 
+    private var pacers: [UUID: UpdatePacer] = [:]
+
+    /// The turn as it is now, laid out.
+    private func show(_ id: UUID) {
+        guard let turn = conversation.turns.first(where: { $0.id == id }), let view = turnViews[id] else { pacers[id] = nil; return }
+        let began = ProcessInfo.processInfo.systemUptime
+        view.update(turn)
+        if followsEnd { scrollToEnd() }
+        pacers[id, default: UpdatePacer()].done(began: began, cost: ProcessInfo.processInfo.systemUptime - began)
+        if turn.state != .running { pacers[id] = nil }
+    }
+
+    private func showIfWaiting(_ id: UUID) {
+        guard pacers[id]?.isWaiting == true else { return }
+        show(id)
+        reviewState()
+    }
+
     private func rebuild() {
+        pacers = [:]
         let turns = conversation.turns
         for view in column.arrangedSubviews { column.removeArrangedSubview(view); view.removeFromSuperview() }
         var views: [UUID: AskTurnView] = [:]
@@ -390,7 +414,10 @@ final class AskViewController: NSViewController, NSTextViewDelegate {
         scrollToEnd()
     }
 
-    func turnView(_ id: UUID) -> AskTurnView? { turnViews[id] }
+    func turnView(_ id: UUID) -> AskTurnView? {
+        showIfWaiting(id)
+        return turnViews[id]
+    }
 
     private func scrollToEnd() {
         view.layoutSubtreeIfNeeded()

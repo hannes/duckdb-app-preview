@@ -139,6 +139,17 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
             cache = nil
         }
         if sameColumns {
+            // (The same columns with another number of rows: the row numbers may need more room, or less.)
+            if let gutter = tableView.tableColumns.first(where: { $0.identifier == Self.gutterIdentifier }) {
+                let width = GridGutter.width(rowCount: cache?.rowCount ?? 0)
+                if gutter.width != width {
+                    gutter.minWidth = min(gutter.minWidth, width)
+                    gutter.maxWidth = max(gutter.maxWidth, width)
+                    gutter.width = width
+                    gutter.minWidth = width
+                    gutter.maxWidth = width
+                }
+            }
             let wasSorted = fallback == nil
             tableView.reloadData()
             if wasSorted { tableView.scrollRowToVisible(0) }
@@ -163,8 +174,7 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         for column in tableView.tableColumns.reversed() { tableView.removeTableColumn(column) }
         guard handle != nil else { return }
         let gutter = NSTableColumn(identifier: Self.gutterIdentifier)
-        let digits = max(3, String(max(1, cache?.rowCount ?? 0)).count)
-        gutter.width = ceil(CGFloat(digits) * 7.5 + 22)
+        gutter.width = GridGutter.width(rowCount: cache?.rowCount ?? 0)
         gutter.minWidth = gutter.width
         gutter.maxWidth = gutter.width
         gutter.resizingMask = []
@@ -671,7 +681,7 @@ private final class GridTableView: NSTableView {
 final class CopyProgressView: NSVisualEffectView {
     var onCancel: (() -> Void)?
     private let label = WorkbenchTheme.label("", size: 11.5)
-    private let bar = NSProgressIndicator()
+    private let bar = WorkbenchTheme.progress("Copying")
 
     init() {
         super.init(frame: .zero)
@@ -837,7 +847,9 @@ final class GridCellView: NSView {
     }
 
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }
-    override func isAccessibilityElement() -> Bool { true }
+    // (The room behind the last column is no cell to anybody.)
+    override func isAccessibilityElement() -> Bool { content != .filler }
+    override func isAccessibilitySelected() -> Bool { isSelected }
     override func accessibilityValue() -> Any? {
         switch content {
         case .loading: return "loading"
