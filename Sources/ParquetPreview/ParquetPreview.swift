@@ -51,6 +51,12 @@ public struct ParquetPreviewColumn: Sendable, Equatable {
     public var typeName: String
     /// Numbers are drawn right-aligned, as in the app's result grid.
     public var isNumber: Bool
+
+    public init(name: String, typeName: String, isNumber: Bool) {
+        self.name = name
+        self.typeName = typeName
+        self.isNumber = isNumber
+    }
 }
 
 public struct ParquetPreviewTable: Sendable, Equatable {
@@ -60,10 +66,23 @@ public struct ParquetPreviewTable: Sendable, Equatable {
     public var columnCount: Int
     /// Row by row, a text per column that was read; nil is NULL.
     public var rows: [[String?]]
+    /// The columns (by their place in `columns`) whose values DuckDB could not hold within its
+    /// memory: their cells are nil, and are no NULLs.
+    public var tooLarge: Set<Int> = []
     /// From the file's metadata; nil when that could not be read.
     public var rowCount: Int?
     public var fileSize: Int
     public var seconds: Double
+
+    public init(columns: [ParquetPreviewColumn], columnCount: Int, rows: [[String?]], tooLarge: Set<Int> = [], rowCount: Int?, fileSize: Int, seconds: Double) {
+        self.columns = columns
+        self.columnCount = columnCount
+        self.rows = rows
+        self.tooLarge = tooLarge
+        self.rowCount = rowCount
+        self.fileSize = fileSize
+        self.seconds = seconds
+    }
 }
 
 /// Why there is no table. Each is a plain sentence for the person.
@@ -86,40 +105,8 @@ public enum ParquetPreviewError: Error, Sendable, Equatable {
     }
 }
 
-/// The scratch folders of previews: one per read, inside `root` (the extension's own temporary
-/// directory, in its sandbox container). A read removes its folder when it ends; what an
-/// earlier process left behind (it was killed, it crashed) is removed when the next one starts.
-public enum ParquetPreviewScratch {
-    static let prefix = "preview-"
-
-    /// "preview-<pid>-<uuid>": the process that owns it is in the name.
-    static func make(in root: URL) throws -> URL {
-        let folder = root.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // As the system spells it (/private/var/..., not /var/...): DuckDB compares paths resolved.
-        guard let resolved = realpath(folder.path, nil) else { return folder }
-        defer { free(resolved) }
-        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
-    }
-
-    /// Removes the folders of processes that are gone. Returns how many were removed.
-    @discardableResult public static func sweep(_ root: URL) -> Int {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return 0 }
-        var removed = 0
-        for name in names where name.hasPrefix(prefix) {
-            let parts = name.dropFirst(prefix.count).split(separator: "-", maxSplits: 1)
-            guard let first = parts.first, let pid = Int32(first), pid > 0, pid != getpid() else { continue }
-            // Gone: no such process. (EPERM means there is one that is not ours to signal.)
-            if kill(pid, 0) == -1, errno == ESRCH, (try? FileManager.default.removeItem(at: root.appendingPathComponent(name))) != nil { removed += 1 }
-        }
-        return removed
-    }
-
-    /// What is in `root` now (for the tests and the checks).
-    public static func leftovers(in root: URL) -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { $0.hasPrefix(prefix) }.sorted()
-    }
-}
+/// The scratch folders of previews (PreviewSupport has them, for every preview that needs one).
+public typealias ParquetPreviewScratch = PreviewScratch
 
 /// One locked-down DuckDB for one file. Not thread-safe: use it from one thread, except
 /// `interrupt()`.
@@ -238,11 +225,33 @@ public final class ParquetPreviewEngine {
         // 2. The first rows, each value as DuckDB writes it, cut by DuckDB. By position: the
         // statement is made of numbers, nothing of the file's.
         let cut = limits.cellCharacters + 1
-        let selected = (1...columns.count).map { "left(#\($0)::VARCHAR, \(cut))" }.joined(separator: ", ")
+        let values = shown.enumerated().map { Self.shownValue(at: $0.offset + 1, type: $0.element.count > 1 ? ($0.element[1] ?? "") : "", cut: cut) }
         var rows: [[String?]]
-        switch run("SELECT \(selected) FROM read_parquet(?) LIMIT \(limits.rows)", path: link) {
+        var tooLarge: Set<Int> = []
+        switch run("SELECT \(values.joined(separator: ", ")) FROM read_parquet(?) LIMIT \(limits.rows)", path: link) {
         case .success(let read): rows = read
-        case .failure(let failed): return .failure(failure(failed.message))
+        case .failure(let failed):
+            // Values that DuckDB cannot hold at all within its memory: the columns that can be
+            // read are shown, and the others say that they are too large.
+            guard Self.isOutOfMemory(failed.message), !watchdog.fired, values.count > 1 else { return .failure(failure(failed.message)) }
+            var read: [Int: [String?]] = [:]
+            /// A group of columns that cannot be read together is read in two halves.
+            func take(_ group: Range<Int>) -> PreviewFailure? {
+                switch run("SELECT \(values[group].joined(separator: ", ")) FROM read_parquet(?) LIMIT \(limits.rows)", path: link) {
+                case .success(let part):
+                    for (offset, column) in group.enumerated() { read[column] = part.map { $0[offset] } }
+                    return nil
+                case .failure(let failed):
+                    guard Self.isOutOfMemory(failed.message), !watchdog.fired else { return failed }
+                    if group.count == 1 { tooLarge.insert(group.lowerBound); return nil }
+                    let middle = group.lowerBound + group.count / 2
+                    return take(group.lowerBound..<middle) ?? take(middle..<group.upperBound)
+                }
+            }
+            let middle = values.count / 2
+            if let other = take(0..<middle) ?? take(middle..<values.count) { return .failure(failure(other.message)) }
+            guard let count = read.values.first?.count else { return .failure(failure(failed.message)) }
+            rows = (0..<count).map { row in values.indices.map { read[$0].flatMap { row < $0.count ? $0[row] : nil } } }
         }
         for row in rows.indices {
             for column in rows[row].indices {
@@ -254,7 +263,7 @@ public final class ParquetPreviewEngine {
         if case .success(let counted) = run("SELECT sum(num_rows)::BIGINT::VARCHAR FROM parquet_file_metadata(?)", path: link), let text = counted.first?.first ?? nil {
             rowCount = Int(text)
         }
-        return .success(ParquetPreviewTable(columns: Array(columns), columnCount: described.count, rows: rows, rowCount: rowCount,
+        return .success(ParquetPreviewTable(columns: Array(columns), columnCount: described.count, rows: rows, tooLarge: tooLarge, rowCount: rowCount,
                                             fileSize: fileSize, seconds: Date().timeIntervalSince(started)))
     }
 
@@ -274,6 +283,18 @@ public final class ParquetPreviewEngine {
         try? FileManager.default.removeItem(at: scratch)
     }
     deinit { close() }
+
+    /// The expression for one column, by position: the value as text, cut by DuckDB. A text,
+    /// a blob and a list are cut before they are written as text, so that a few very large
+    /// values are not written out whole (and a second time) only to be cut.
+    static func shownValue(at position: Int, type: String, cut: Int) -> String {
+        let name = type.uppercased()
+        if name == "VARCHAR" { return "left(#\(position), \(cut))" }
+        if name == "BLOB" || name.hasSuffix("[]") { return "left(#\(position)[1:\(cut)]::VARCHAR, \(cut))" }
+        return "left(#\(position)::VARCHAR, \(cut))"
+    }
+
+    static func isOutOfMemory(_ message: String) -> Bool { message.hasPrefix("Out of Memory Error") }
 
     static func isNumber(_ type: String) -> Bool {
         let name = type.uppercased()
@@ -300,21 +321,28 @@ public enum ParquetPreview {
     /// The whole of a preview's reading: open locked down, read, close, clean up. Blocks for
     /// `limits.seconds + limits.graceSeconds` at most: DuckDB is interrupted at the first,
     /// and at the second the caller is given the sentence whether or not DuckDB has come back
-    /// (its thread is then left to end by itself; a preview's process does not live long).
+    /// (its thread is then left to end by itself, for as long as the guard beside it allows: PreviewGuard).
     public static func read(_ file: URL, scratchRoot: URL, limits: ParquetPreviewLimits = .init()) -> Result<ParquetPreviewTable, ParquetPreviewError> {
         let box = Box()
         let done = DispatchSemaphore(value: 0)
+        // (Watched from beside it for what it takes of the process: PreviewGuard.)
+        let current = Current()
+        let reading = PreviewGuard.begin(most: limits.seconds + limits.graceSeconds) { current.engine?.interrupt() }
         let thread = Thread {
-            let outcome: Result<ParquetPreviewTable, ParquetPreviewError>
+            defer { PreviewGuard.end(reading) }
+            var outcome: Result<ParquetPreviewTable, ParquetPreviewError>
             do {
                 let engine = try ParquetPreviewEngine(file: file, scratchRoot: scratchRoot, limits: limits)
+                current.engine = engine
                 outcome = engine.read()
+                current.engine = nil
                 engine.close()
             } catch let error as ParquetPreviewError {
                 outcome = .failure(error)
             } catch {
                 outcome = .failure(.engine("DuckDB could not be started."))
             }
+            if reading.wasOverMemory, case .failure = outcome { outcome = .failure(.unreadable("It needs more memory than a preview may take.")) }
             box.set(outcome)
             done.signal()
         }
@@ -323,6 +351,16 @@ public enum ParquetPreview {
         thread.start()
         if done.wait(timeout: .now() + limits.seconds + limits.graceSeconds) == .timedOut { return .failure(.timedOut(seconds: limits.seconds)) }
         return box.get() ?? .failure(.engine("DuckDB did not answer."))
+    }
+
+    /// The engine that is at work, for the guard beside it.
+    private final class Current: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var held: ParquetPreviewEngine?
+        var engine: ParquetPreviewEngine? {
+            get { lock.lock(); defer { lock.unlock() }; return held }
+            set { lock.lock(); held = newValue; lock.unlock() }
+        }
     }
 
     private final class Box: @unchecked Sendable {

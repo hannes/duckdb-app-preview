@@ -150,11 +150,14 @@ public final class WorkbenchSettings {
     /// The choices for "Keep previous results up to", in megabytes; 0 is unlimited.
     public static let resultCacheChoices = [256, 1024, 4096, 0]
     public static let defaultResultCacheMegabytes = 1024
+    /// The most megabytes the setting is taken for (a million gigabytes): a larger number in the preferences, which
+    /// as bytes is more than a number holds, became no bytes at all, or fewer than none.
+    public static let mostResultCacheMegabytes = 1 << 30
 
     /// How much the previous results of a window may take together, in megabytes (0: no limit).
     public var resultCacheMegabytes: Int {
-        get { store.object(forKey: Key.resultCacheMegabytes) == nil ? Self.defaultResultCacheMegabytes : max(0, store.integer(forKey: Key.resultCacheMegabytes)) }
-        set { store.set(max(0, newValue), forKey: Key.resultCacheMegabytes); changed() }
+        get { store.object(forKey: Key.resultCacheMegabytes) == nil ? Self.defaultResultCacheMegabytes : min(max(0, store.integer(forKey: Key.resultCacheMegabytes)), Self.mostResultCacheMegabytes) }
+        set { store.set(min(max(0, newValue), Self.mostResultCacheMegabytes), forKey: Key.resultCacheMegabytes); changed() }
     }
 
     /// The same in bytes, as `ResultBudget.limit` takes it (`nil`: no limit).

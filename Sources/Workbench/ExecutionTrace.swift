@@ -24,7 +24,8 @@ public struct ExecutionTrace: Equatable, Sendable {
 
     public init(kind: Kind, operators: OperatorProfile, statistics: RunStatistics? = nil) {
         self.kind = kind
-        self.operators = operators
+        // (Everything that is made of a plan goes down it level by level: a plan of very many levels is cut first.)
+        self.operators = OperatorTree.limited(operators)
         self.statistics = statistics
     }
 
@@ -106,6 +107,49 @@ public struct OperatorDetail: Equatable, Sendable {
 public enum OperatorTree {
     /// The keys whose values say most about an operator, in the order they are shown.
     static let knownKeys = ["Table", "Function", "Join Type", "Conditions", "Filters", "Groups", "Aggregates", "Order By", "Projections"]
+
+    /// The most levels of a plan that are shown and worked on: what is below is one operator of this name.
+    public static let deepest = 400
+    public static let moreName = "MORE_OPERATORS"
+
+    /// The plan with at most `limit` levels: under an operator at the last level stands one that says how many are
+    /// below it, with their time. Made without going down the plan by calls of itself: the depth of a plan (DuckDB
+    /// makes none of thousands of levels, but what is read is whatever a file or a later version says) is never
+    /// the depth of the stack.
+    public static func limited(_ root: OperatorProfile, depth limit: Int = deepest) -> OperatorProfile {
+        // The operators that stay, parents before their inputs and inputs in their order; what is below the
+        // last level is counted for the operator there.
+        var kept: [(node: OperatorProfile, parent: Int)] = []
+        var hidden: [Int: (count: Int, seconds: Double)] = [:]
+        var waiting: [(node: OperatorProfile, parent: Int, depth: Int)] = [(root, -1, 1)]
+        while let (node, parent, depth) = waiting.popLast() {
+            if depth > limit {
+                let before = hidden[parent] ?? (0, 0)
+                hidden[parent] = (before.count + 1, before.seconds + node.seconds)
+                for child in node.children { waiting.append((child, parent, depth + 1)) }
+                continue
+            }
+            let index = kept.count
+            kept.append((node, parent))
+            for child in node.children.reversed() { waiting.append((child, index, depth + 1)) }
+        }
+        guard !hidden.isEmpty else { return root }
+        // Put together again from the last operator to the first.
+        var inputs = [[OperatorProfile]](repeating: [], count: kept.count)
+        var result = root
+        for index in kept.indices.reversed() {
+            var node = kept[index].node
+            if let below = hidden[index] {
+                node.children = [OperatorProfile(name: moreName, seconds: below.seconds, rows: node.children.first?.rows ?? 0,
+                                                 details: ["Not shown": "\(Words.count(below.count)) operators below this one"])]
+            } else {
+                node.children = inputs[index].reversed()
+            }
+            inputs[index] = []
+            if kept[index].parent >= 0 { inputs[kept[index].parent].append(node) } else { result = node }
+        }
+        return result
+    }
 
     /// The rows of a trace, from the operator that produces the result down to the scans.
     public static func rows(of trace: ExecutionTrace) -> [OperatorRow] {

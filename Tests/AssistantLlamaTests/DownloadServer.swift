@@ -32,6 +32,9 @@ final class DownloadServer: @unchecked Sendable {
         var refusesRange = false
         /// Every request is answered with this status and nothing else.
         var status: Int?
+        /// What the server calls this version of the file (sent as the entity tag). A range that is asked for
+        /// on the condition of another version is answered with the whole file.
+        var validator: String?
     }
 
     enum Event: Sendable, Equatable { case stalled, dropped }
@@ -40,6 +43,7 @@ final class DownloadServer: @unchecked Sendable {
     private var plan: Plan
     private var seen: [Request] = []
     private var connections: [NWConnection] = []
+    private var held: (() -> Void)?
     private let listener: NWListener
     private let queue = DispatchQueue(label: "download server")
     private let events: AsyncStream<Event>
@@ -75,6 +79,11 @@ final class DownloadServer: @unchecked Sendable {
     }
 
     func set(_ change: (inout Plan) -> Void) { lock.withLock { change(&plan) } }
+    /// The answer that was held goes on to its end.
+    func goOn() {
+        let held = lock.withLock { () -> (() -> Void)? in defer { self.held = nil }; return self.held }
+        queue.async { held?() }
+    }
     var requests: [Request] { lock.withLock { seen } }
 
     /// Returns when the server has done this (it may have already); `false`: it has not within `seconds`.
@@ -124,7 +133,11 @@ final class DownloadServer: @unchecked Sendable {
         let request = Request(path: path, headers: headers)
         // What to do with this request, decided in one go (the things that happen once are used up here).
         enum Reply { case status(Int), redirect, refuse, file(from: Int, partial: Bool) }
-        let (reply, body): (Reply, Data) = lock.withLock {
+        let (reply, body, validator): (Reply, Data, String?) = lock.withLock {
+            let (reply, body) = decide()
+            return (reply, body, plan.validator)
+        }
+        func decide() -> (Reply, Data) {
             seen.append(request)
             if let status = plan.status { return (.status(status), plan.body) }
             if plan.redirects, !path.hasPrefix("/storage/") { return (.redirect, plan.body) }
@@ -133,6 +146,7 @@ final class DownloadServer: @unchecked Sendable {
                 plan.refusesRange = false
                 return (.refuse, plan.body)
             }
+            if let condition = request.headers["if-range"], condition != plan.validator.map({ "\"\($0)\"" }) { return (.file(from: 0, partial: false), plan.body) }
             return plan.honoursRanges && from <= plan.body.count ? (.file(from: from, partial: true), plan.body) : (.file(from: 0, partial: false), plan.body)
         }
         func finish(_ text: String) {
@@ -144,6 +158,7 @@ final class DownloadServer: @unchecked Sendable {
         case .refuse: finish("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(body.count)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         case .file(let from, let partial):
             var text = partial ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(from)-\(body.count - 1)/\(body.count)\r\n" : "HTTP/1.1 200 OK\r\n"
+            if let validator { text += "ETag: \"\(validator)\"\r\n" }
             text += "Content-Type: application/octet-stream\r\nContent-Length: \(body.count - from)\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(text.utf8), completion: .contentProcessed { [weak self] _ in self?.send(connection, body, from: from) })
         }
@@ -174,7 +189,9 @@ final class DownloadServer: @unchecked Sendable {
             guard let self, error == nil else { return }
             switch then {
             case .goOn: self.send(connection, body, from: end)
-            case .stall: self.said.yield(.stalled)
+            case .stall:
+                self.lock.withLock { self.held = { [weak self] in self?.send(connection, body, from: end) } }
+                self.said.yield(.stalled)
             case .drop:
                 // The bytes are out; then the connection ends, short of what the answer promised.
                 connection.cancel()

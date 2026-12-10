@@ -132,9 +132,10 @@ import Testing
         tab.showPreview()
         #expect(tab.paneShowsPreview && tab.history.viewed == nil && !tab.paneState().isHistorical)
 
-        // The editor's own line about the preview is in the status line while the pane is about the preview.
+        // The editor's own line about the preview stands beside its crumbs, under the statement it is about: the
+        // status line does not say it a second time.
         tab.editorNote = "Fetching preview from example.org…"
-        #expect(tab.paneState().status.hasSuffix(" — Fetching preview from example.org…"))
+        #expect(!tab.paneState().status.contains("Fetching"))
         tab.run([statement])
         await tab.waitForRun()
         #expect(!tab.paneState().status.contains("Fetching"))

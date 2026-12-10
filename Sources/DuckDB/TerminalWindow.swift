@@ -281,6 +281,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
     /// For checks: the client's process, and typing to it.
     var childForChecks: pid_t? { process.flatMap { $0.isRunning ? $0.pid : nil } }
     func writeForChecks(_ text: String) { process?.write(Array(text.utf8)) }
+    var terminalForChecks: Terminal { terminalView.getTerminal() }
+    /// Everything, selected and as Copy would give it.
+    func selectAllForChecks() -> String {
+        terminalView.selectAll(nil)
+        defer { terminalView.selectNone() }
+        return terminalView.getSelection() ?? ""
+    }
 
     func show() {
         window.makeKeyAndOrderFront(nil)
@@ -429,8 +436,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
     /// Lines of the app's own, under whatever the program printed last; the cursor is hidden,
     /// the window stays until it is closed.
     private func show(message: String) {
-        let lines = (message + "\n" + SessionEnd.howToClose).replacingOccurrences(of: "\n", with: "\r\n")
-        terminalView.feed(text: "\u{1b}[0m\r\n\u{1b}[1m" + lines + "\u{1b}[0m\r\n\u{1b}[?25l")
+        terminalView.feed(text: SessionEnd.shown(message: message, alternateScreen: terminalView.getTerminal().isCurrentBufferAlternate))
         sessionHasEnded = true
         updateTitle()
     }
@@ -770,15 +776,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, NSMenuItemVali
         process?.resize(to: terminalSize)
     }
 
-    /// Forgets everything above and on the screen. DuckDB is asked to draw its prompt again
-    /// (Ctrl-L, which its line editor answers by clearing the screen).
+    /// Forgets everything above and on the screen (PtyProcess.clear: at the prompt DuckDB is asked to draw it again).
     @objc func clearTerminal(_ sender: Any?) {
-        if let process, process.isRunning {
-            terminalView.feed(text: "\u{1b}[3J")              // the lines above the screen
-            process.write([0x0c])
-        } else {
-            terminalView.feed(text: "\u{1b}[3J\u{1b}[2J\u{1b}[H")
-        }
+        let clear = PtyProcess.clear(isRunning: process?.isRunning ?? false, readsKeysItself: process?.readsKeysItself ?? false)
+        terminalView.feed(text: clear.fed)
+        process?.write(clear.typed)
     }
 
     /// Paste chosen with the mouse (the context menu): input without a key.

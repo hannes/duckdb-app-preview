@@ -158,7 +158,14 @@ private enum TheApp {
 
     @Test func theFiguresAreTheAppsOwn() throws {
         let values = TheApp.values.values
-        let model = try #require(LlamaCatalogue.models.map(\.entry).first { !ModelChoice.isBelowMinimum($0) })
+        // The model the help speaks of: the one a Mac with the least memory that is offered a model gets.
+        let catalogue = LlamaCatalogue.models.map(\.entry)
+        let model = try #require(ModelChoice.recommended(among: catalogue, physicalMemory: UInt64(ModelChoice.minimumTier.rawValue) << 30))
+        // And the larger ones, each with the memory from which it is offered, its download and what it needs.
+        let larger = try #require(values["model.larger"])
+        for entry in catalogue where ModelChoice.isLarger(entry) {
+            #expect(larger.contains("\(entry.name) from \(entry.recommendedTier.title) (a download of \(ByteText.size(entry.downloadBytes)), about \(ByteText.size(entry.memoryBytes)) of memory)"), "\(entry.name) in \(larger)")
+        }
         #expect(values["model.name"] == model.name && values["model.download"] == ByteText.size(model.downloadBytes) && values["model.memory"] == ByteText.size(model.memoryBytes))
         #expect(values["model.minimum"] == ModelChoice.minimumTier.title && values["model.source"] == model.source)
         #expect(values["model.folder"] == "~/Library/Application Support/DuckDB/Models")
@@ -171,6 +178,7 @@ private enum TheApp {
         // The pages say them: the model's size and what it needs are where a person looks for them.
         let page = TheApp.documents[.model]?.plainText ?? ""
         #expect(page.contains(ByteText.size(model.downloadBytes)) && page.contains(ByteText.size(model.memoryBytes)) && page.contains(model.name))
+        #expect(page.contains(larger))
         #expect(TheApp.documents[.asking]?.plainText.contains("Stopped after \(Int(LlamaAssistant.defaultAgentSeconds)) seconds.") == true)
         // No figure is typed into a file: a size, a time or a count there would stay when the code changes.
         let figure = try NSRegularExpression(pattern: #"\d[\d,.]*\s?(GB|MB|KB|ms\b|seconds?\b|minutes?\b|hours?\b|days?\b|rows\b|files\b|views\b|steps\b|statements\b|points\b|tokens\b)"#)

@@ -18,7 +18,8 @@
 // (one picture per tab: General, Ask, SQL Editor, Data),
 // h the real engine, p the execution of a statement as a picture (real engine: a small plan, a
 // join with an aggregate, a wide and deep plan), i the notice about an automatic install, j a preview that was refused,
-// k the stack of previous results, r session restoration (a window that came back with a kept
+// k the stack of previous results, m more earlier results than the strip has room for (two widths of the
+// window; the list behind the button at the strip's end is checked item by item), r session restoration (a window that came back with a kept
 // result, a database file that is gone, the question when a scratch window is closed), w the
 // sidebar that is not there while the catalog is empty (a new Scratch window, and the same
 // after CREATE TABLE), x the results area that is not there until something has produced a
@@ -206,6 +207,26 @@ enum Shots {
         }
         let url = options.directory.appendingPathComponent(name + ".png")
         guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw Failure(description: "no PNG for \(name)") }
+        try data.write(to: url)
+        print("shots: \(url.path)")
+    }
+
+    /// A picture of what a view controller shows in a window of its own that is no window of a document (a popover): of
+    /// that window where the system gives one, else of the view as it draws itself.
+    static func capture(of controller: NSViewController, _ name: String, in options: Options) throws {
+        let view = controller.view
+        view.window?.displayIfNeeded()
+        CATransaction.flush()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let url = options.directory.appendingPathComponent(name + ".png")
+        var rep: NSBitmapImageRep?
+        if let window = view.window, let image = windowImage?(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(), CGFloat(image.width) >= view.bounds.width {
+            rep = NSBitmapImageRep(cgImage: image)
+        } else if let drawn = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: drawn)
+            rep = drawn
+        }
+        guard let data = rep?.representation(using: .png, properties: [:]) else { throw Failure(description: "no picture of \(name)") }
         try data.write(to: url)
         print("shots: \(url.path)")
     }
@@ -468,6 +489,7 @@ enum Shots {
             model.closeTab(at: model.selectedIndex)
             model.select(0)
         }
+        if wants("m") { try await resultListScene(controller, options, environment, suffix: suffix) }
         if wants("l") {
             // A copy of everything, a moment after it began: the strip with its progress and Cancel.
             setText(controller, "FROM orders;")
@@ -532,6 +554,104 @@ enum Shots {
         if wants("g") { try await settingsScene(options, environment, suffix: suffix) }
         controller.window.close()
         await controller.closing?.value
+    }
+
+    /// Scene m: a tab with twelve earlier results, which is more than its strip has room for. The strip draws the
+    /// cards that fit wholly and no other, at two widths of the window; the button at its end says how many have
+    /// no card, and its menu lists all twelve (a menu on screen cannot be drawn into a file: its items are held
+    /// against what they should say, and printed). The older result that is shown has a card whatever the width.
+    private static func resultListScene(_ controller: DatabaseWindowController, _ options: Options, _ environment: WorkbenchEnvironment, suffix: String) async throws {
+        let model = controller.model, strip = controller.results.stack
+        model.newTab(title: "History")
+        guard let tab = model.selectedTab else { return }
+        let history = tab.history
+        environment.settings.resultCacheMegabytes = 0
+        let statements = [
+            "SELECT * FROM orders;", "FROM customers;", "-- title: Orders by country\nSELECT country, count(*) FROM orders GROUP BY ALL;", "SELECT * FROM nope;",
+            "INSERT INTO notes VALUES (14, 'kept', now());", "-- title: Active customers\nSELECT * FROM customers WHERE is_active;", "FROM notes;",
+            "SELECT customer_name, country FROM customers;", "-- title: Revenue per month\nSELECT month(ordered_at) AS month, sum(amount) FROM orders GROUP BY ALL;",
+            "SELECT * FROM customers ORDER BY country;", "CREATE TABLE trips (id INTEGER, distance DOUBLE);", "SELECT * FROM orders WHERE amount > 100;",
+        ]
+        for text in statements {
+            setText(controller, text)
+            try await runAndWait(controller, all: true)
+        }
+        guard history.entries.count == statements.count else { throw Failure(description: "the tab has \(history.entries.count) earlier results after \(statements.count) statements") }
+        // Two kept on purpose; then a budget again that the window is one big result over: the one that was looked at longest ago gives its rows back.
+        history.setPinned(history.entries[2], true)
+        history.setPinned(history.entries[9], true)
+        environment.settings.resultCacheMegabytes = 4096
+        try await waitForRows(controller)
+        await pause(0.3)
+        let rows = history.listRows()
+        guard rows.filter(\.isExpired).count == 1, rows.filter({ $0.summary == "error" }).count == 1, rows.filter(\.isPinned).count == 2 else {
+            throw Failure(description: "the earlier results are not twelve with one expired, one failed and two pinned: \(rows.map(\.text))")
+        }
+
+        func look(_ what: String, width: CGFloat, viewed: Int?) async throws {
+            controller.window.setContentSize(NSSize(width: width, height: 800))
+            history.view(viewed.map { history.entries[$0] })
+            await pause(0.4)
+            let fit = strip.fit, button = strip.listButtonForShots
+            let said = "\(what): \(strip.shownTitlesForShots.joined(separator: " | ")) and the button \(button.title.isEmpty ? "without a number" : button.title)"
+            print("shots: the strip, \(said)")
+            guard strip.cardsAreWhollyShownForShots else { throw Failure(description: "a card of the strip is cut off, \(said)") }
+            guard fit.shown.count + fit.hidden == statements.count, fit.hidden > 0, button.title == "+\(fit.hidden)", !button.isHidden,
+                  button.frame.maxX <= strip.bounds.maxX, button.accessibilityLabel() == ResultStackView.listTitle else {
+                throw Failure(description: "the button at the end of the strip, \(said): \(fit), \(button.frame) in \(strip.bounds)")
+            }
+            if let viewed, !fit.shown.contains(viewed) { throw Failure(description: "the result on screen has no card, \(said)") }
+            // The menu of the button: all entries, newest first, then the two ways to clear.
+            let items = strip.listMenu().items
+            let expected = history.listRows()
+            guard items.count == expected.count + 3, items[expected.count].isSeparatorItem, items.suffix(2).map(\.title) == ["Clear Results", "Clear All Including Pinned"],
+                  items.last?.isAlternate == true else { throw Failure(description: "the list of earlier results, \(what): \(items.map(\.title))") }
+            for (item, row) in zip(items, expected) {
+                let pinned = item.image?.accessibilityDescription == "pinned", dimmed = item.attributedTitle?.length ?? 0 > 0
+                guard item.title == row.text, (item.state == .on) == row.isViewed, pinned == row.isPinned, dimmed == row.isExpired, item.isEnabled, item.action != nil,
+                      !row.isExpired || row.summary.hasSuffix("expired") else {
+                    throw Failure(description: "the list of earlier results, \(what): the item \(item.title) for \(row)")
+                }
+            }
+            guard items.prefix(expected.count).filter({ $0.state == .on }).count == (viewed == nil ? 0 : 1) else { throw Failure(description: "the check marks of the list, \(what)") }
+            try capture(controller.window, "m-result-list-\(what)" + suffix, in: options)
+        }
+        try await look("wide", width: 1280, viewed: nil)
+        let wide = strip.fit
+        try await look("narrow", width: 900, viewed: nil)
+        guard strip.fit.shown.count < wide.shown.count else { throw Failure(description: "a narrower window shows as many cards: \(strip.fit) after \(wide)") }
+        // An older result whose card had no room: it has one now, after the newest ones.
+        guard !strip.fit.shown.contains(9) else { throw Failure(description: "the tenth result has a card in the narrow window") }
+        try await look("narrow-older-shown", width: 900, viewed: 9)
+        guard strip.fit.shown.last == 9 else { throw Failure(description: "the card of the result on screen is not the last one: \(strip.fit)") }
+        // Choosing a line of the list is a click on the card: the expired one shows what its card shows.
+        let items = strip.listMenu().items
+        print("shots: the list of earlier results:\n" + zip(items, history.listRows()).map { item, row in
+            "    \(row.isViewed ? "✓" : " ") \(row.isPinned ? "pin" : "   ") \(item.title)\(row.isExpired ? "   (grey)" : "")"
+        }.joined(separator: "\n") + "\n    -\n" + items.suffix(2).map { "      " + $0.title }.joined(separator: "\n"))
+        guard let expired = history.entries.firstIndex(where: \.isExpired) else { return }
+        _ = items[expired].target?.perform(items[expired].action, with: items[expired])
+        await pause(0.3)
+        guard history.viewed === history.entries[expired], case .message("This result has expired") = tab.paneState().body else {
+            throw Failure(description: "choosing the expired result in the list did not show it as its card does")
+        }
+        // The same list is in the Query menu.
+        guard controller.earlierResultItems().map(\.title) == history.listRows().map(\.text) else { throw Failure(description: "Query > Earlier Results is not the list of the strip") }
+        try await look("wide-expired-shown", width: 1280, viewed: expired)
+        // Back in the wide window the strip has laid itself out again.
+        guard strip.fit.shown.count >= wide.shown.count - 1 else { throw Failure(description: "the strip did not follow the window back to its width: \(strip.fit)") }
+        // With few results there is nothing without a card, and the button has no number.
+        history.view(nil)
+        for entry in history.entries.dropFirst(2) { history.remove(entry) }
+        await pause(0.3)
+        guard strip.fit.hidden == 0, strip.listButtonForShots.title.isEmpty, !strip.listButtonForShots.isHidden, strip.cardsAreWhollyShownForShots else {
+            throw Failure(description: "two earlier results: \(strip.fit), the button \(strip.listButtonForShots.title)")
+        }
+        try capture(controller.window, "m-result-list-few" + suffix, in: options)
+        UserDefaults.standard.removeObject(forKey: WorkbenchSettings.Key.resultCacheMegabytes)
+        model.closeTab(at: model.selectedIndex)
+        model.select(0)
+        controller.window.setContentSize(NSSize(width: 1280, height: 800))
     }
 
     /// Scene g: the Settings window, one picture per tab. Along the way: every pane shows the

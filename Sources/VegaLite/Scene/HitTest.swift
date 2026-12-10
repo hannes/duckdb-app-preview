@@ -39,6 +39,8 @@ public struct HitTarget: Equatable, Sendable {
     public var centerY: Double
     public var datum: DataRow?
     public var description: String?
+    /// The description's parts, where the item has them apart.
+    public var descriptionLines: [String]?
 
     /// The path of the mark the item belongs to (the item's path without its last index):
     /// the same for all points of one line.
@@ -47,6 +49,7 @@ public struct HitTarget: Equatable, Sendable {
     /// What a readout shows: the description's parts ("day: Mon", "orders: 31"), or without
     /// one the datum's fields by name.
     public var lines: [String] {
+        if let descriptionLines, !descriptionLines.isEmpty { return descriptionLines }
         if let description, !description.isEmpty { return description.components(separatedBy: "; ") }
         guard let datum else { return [] }
         return datum.keys.sorted().map { "\($0): \(datum[$0]!.text)" }
@@ -78,14 +81,14 @@ public struct SceneHitTester: Sendable {
                     let x = offsetX + item.x, y = offsetY + item.y
                     targets.append(HitTarget(path: path + [m, i], markName: mark.name, markType: mark.type,
                                              bounds: Bounds(x - 3, y - 3, x + 3, y + 3), centerX: x, centerY: y,
-                                             datum: item.datum, description: item.description))
+                                             datum: item.datum, description: item.description, descriptionLines: item.descriptionLines))
                 } else {
                     if mark.type == .text, item.opacity == 0 { continue }
                     let b = geometry.bounds(of: item, type: mark.type).translated(offsetX, offsetY)
                     guard !b.isEmpty else { continue }
                     targets.append(HitTarget(path: path + [m, i], markName: mark.name, markType: mark.type, bounds: b,
                                              centerX: (b.x1 + b.x2) / 2, centerY: (b.y1 + b.y2) / 2,
-                                             datum: item.datum, description: item.description))
+                                             datum: item.datum, description: item.description, descriptionLines: item.descriptionLines))
                 }
             }
         }

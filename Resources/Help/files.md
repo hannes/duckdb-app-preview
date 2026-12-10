@@ -48,6 +48,23 @@ A view is named after its file, in lower case, with anything that is not a lette
 
 Database files, SQL files and text files get no view. An Excel file gets one only when DuckDB's excel extension is loaded.
 
+## In the Finder {#finder}
+
+Select a file in the Finder and press Space, and {{app}} shows what is in it without opening the app:
+
+| File | What the preview shows |
+|---|---|
+| Parquet | The first rows as a table, the columns with their types, and how many rows the file has |
+| SQL | The statements laid out and coloured as in the editor. They are shown and never run |
+| DuckDB database | Its schemas, tables and views, the columns of the table you choose with their types, and its first rows |
+| SQLite database | The same: tables and views, columns, indexes, and the first rows of the table you choose |
+
+In the preview of a database, click a table in the list at the left to see its columns and rows. A view is shown as its SQL; the view is not run, so it has no rows there.
+
+A file that ends in .db is told by how it begins, not by its name. A database that is open in another program, that was written by a newer DuckDB, or that is encrypted shows a sentence that says so.
+
+The preview only reads the file. It changes nothing, and it cannot reach other files or the network.
+
 ## Reading files in SQL {#sql}
 
 In the SQL editor and the terminal you read a file by naming it:

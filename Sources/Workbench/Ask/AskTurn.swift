@@ -119,6 +119,44 @@ public struct AskCitation: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// How a result's grid was left: where it was scrolled to, what was selected in it, and the widths the person gave
+/// its columns.
+public struct AskGridState: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    /// The selection's anchor and focus: row, column, row, column.
+    public var selection: [Int]?
+    /// The widths of the columns the person sized, by the column's place in the result.
+    public var widths: [Int: Double]?
+
+    public init(x: Double = 0, y: Double = 0, selection: GridSelection? = nil, widths: [Int: Double] = [:]) {
+        self.x = x
+        self.y = y
+        self.selection = selection.map { [$0.anchor.row, $0.anchor.column, $0.focus.row, $0.focus.column] }
+        self.widths = widths.isEmpty ? nil : widths
+    }
+
+    public var gridSelection: GridSelection? {
+        guard let selection, selection.count == 4 else { return nil }
+        return GridSelection(anchor: GridCell(row: selection[0], column: selection[1]), focus: GridCell(row: selection[2], column: selection[3]))
+    }
+    /// Nothing was scrolled, selected or sized: there is nothing to keep.
+    public var isUntouched: Bool { x <= 0 && y <= 0 && selection == nil && widths == nil }
+}
+
+/// What the person did to a turn's views that is not the turn's content: kept with the turn, because the views of a
+/// turn that is scrolled out of the window are let go, and the turn is to look as it was left when they are made anew.
+public struct AskTurnViewState: Codable, Equatable, Sendable {
+    /// The steps of the query log whose rows are open.
+    public var openRows: [String]?
+    /// The results whose statement the person opened or folded (by the result's place in the answer): true is open.
+    public var statements: [String: Bool]?
+    /// The grids that were scrolled, selected in or had columns sized (by the result's place in the answer).
+    public var grids: [String: AskGridState]?
+    public init() {}
+    public var isEmpty: Bool { (openRows ?? []).isEmpty && (statements ?? [:]).isEmpty && (grids ?? [:]).isEmpty }
+}
+
 public struct AskTurn: Codable, Equatable, Sendable, Identifiable {
     public enum State: String, Codable, Sendable {
         case running, finished, cancelled, failed
@@ -155,6 +193,8 @@ public struct AskTurn: Codable, Equatable, Sendable, Identifiable {
     /// The person revealed the attempts that failed in this turn's query log (kept like the
     /// log's own fold). `nil` and `false`: only what worked is listed.
     public var attemptsShown: Bool?
+    /// How the person left this turn's views; `nil` when nothing of it was touched.
+    public var viewState: AskTurnViewState?
     public var seconds: Double?
     /// The turn went through the fixed pipeline (question, statement, result): its steps are
     /// the drafts of the statement. `nil` for a turn of the tool session.
@@ -316,18 +356,21 @@ public struct PersistedConversation: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         struct Readable: Decodable {
             var turn: AskTurn?
+            // (Not counted as something lost: a turn with a value a later build wrote is left out without a word.)
             init(from decoder: Decoder) throws { turn = try? AskTurn(from: decoder) }
         }
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        id = try values.decode(UUID.self, forKey: .id)
-        turns = try values.decode([Readable].self, forKey: .turns).compactMap(\.turn)
-        subjects = try values.decodeIfPresent([AskSubject].self, forKey: .subjects)
-        draft = try values.decodeIfPresent(String.self, forKey: .draft)
-        queued = try values.decodeIfPresent([AskQueued].self, forKey: .queued)
-        nextResult = try values.decodeIfPresent(Int.self, forKey: .nextResult)
-        title = try values.decodeIfPresent(String.self, forKey: .title)
-        unseen = try values.decodeIfPresent(Bool.self, forKey: .unseen)
+        // (Each part for itself: one that is of another kind than it should be is as if it were not there. A
+        // conversation without its id gets a new one; the rows that were kept under the old one are let go.)
+        version = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Int.self, forKey: .version) } ?? 1
+        id = ReadLosses.lenient(decoder) { try values.decode(UUID.self, forKey: .id) } ?? UUID()
+        turns = (ReadLosses.lenient(decoder) { try values.decode([Readable].self, forKey: .turns) } ?? []).compactMap(\.turn)
+        subjects = ReadLosses.lenient(decoder) { try values.decodeIfPresent([AskSubject].self, forKey: .subjects) }
+        draft = ReadLosses.lenient(decoder) { try values.decodeIfPresent(String.self, forKey: .draft) }
+        queued = ReadLosses.lenient(decoder) { try values.decodeIfPresent([AskQueued].self, forKey: .queued) }
+        nextResult = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Int.self, forKey: .nextResult) }
+        title = ReadLosses.lenient(decoder) { try values.decodeIfPresent(String.self, forKey: .title) }
+        unseen = ReadLosses.lenient(decoder) { try values.decodeIfPresent(Bool.self, forKey: .unseen) }
     }
 
     /// As it is kept when its tab is closed, to be brought back: under a new id and without

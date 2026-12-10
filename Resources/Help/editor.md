@@ -61,7 +61,7 @@ Over a result, {{ui:Results}} and {{ui:Execution}} change what the area shows. E
 
 ## Kept results {#kept}
 
-A preview is replaced as you type on. {{menu:Query > Keep Result}} keeps the preview that is on screen; the results of statements you run are kept by themselves. Kept and earlier results are shown as a strip of cards; {{menu:Query > Show Older Result}}, {{menu:Query > Show Newer Result}} and {{menu:Query > Show Latest Result}} step through them.
+A preview is replaced as you type on. {{menu:Query > Keep Result}} keeps the preview that is on screen; the results of statements you run are kept by themselves. Kept and earlier results are shown as a strip of cards; {{menu:Query > Show Older Result}}, {{menu:Query > Show Newer Result}} and {{menu:Query > Show Latest Result}} step through them. The strip shows as many cards as fit. The button at its end, and {{ui:Earlier Results}} in the Query menu, list all of them, with a pin beside the ones you kept and a check mark at the one on screen; choose one to see it again.
 
 {{menu:Query > Clear Results}} removes the earlier results; the ones you kept with {{menu:Query > Keep Result}} stay. Hold ⌥ and the command is {{ui:Clear All Including Pinned}}, which removes those too. Earlier results take up to {{results.kept}} for a window unless you change it ([Settings](help:settings#data)).
 

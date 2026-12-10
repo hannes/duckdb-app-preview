@@ -36,10 +36,11 @@ import Testing
         for await _ in loaded.stream { break }
         setup.stopObserving(token)
         await tell(setup, library, .downloading(received: 0, total: total, isPaused: false), at: 100, time)
-        #expect(row(setup)?.status == "0 MB of 7.4 GB" && row(setup)?.secondsLeft == nil)
+        // Until there is a pace the line says that the time is being worked out, as the bar of any transfer does.
+        #expect(row(setup)?.status == "0 MB of 7.4 GB · estimating the time left…" && row(setup)?.secondsLeft == nil)
         // One second says little.
         await tell(setup, library, .downloading(received: 20_000_000, total: total, isPaused: false), at: 101, time)
-        #expect(row(setup)?.secondsLeft == nil)
+        #expect(row(setup)?.secondsLeft == nil && row(setup)?.status == "20 MB of 7.4 GB · estimating the time left…")
         // 20 MB a second: 7.2 GB take six minutes.
         await tell(setup, library, .downloading(received: 200_000_000, total: total, isPaused: false), at: 110, time)
         #expect(row(setup)?.secondsLeft == 360 && row(setup)?.status == "200 MB of 7.4 GB · about 6 minutes left")
@@ -51,7 +52,7 @@ import Testing
         await tell(setup, library, .downloading(received: 260_000_000, total: total, isPaused: true), at: 141, time)
         #expect(row(setup)?.status == "Paused at 260 MB of 7.4 GB" && row(setup)?.secondsLeft == nil)
         await tell(setup, library, .downloading(received: 260_000_000, total: total, isPaused: false), at: 500, time)
-        #expect(row(setup)?.secondsLeft == nil)
+        #expect(row(setup)?.secondsLeft == nil && row(setup)?.status == "260 MB of 7.4 GB · estimating the time left…")
         await tell(setup, library, .failed(.network("the connection broke."), received: 300_000_000), at: 501, time)
         #expect(row(setup)?.status == "The download stopped: the connection broke. 300 MB are kept.")
     }
@@ -70,8 +71,14 @@ import Testing
         entry.source = "huggingface.co/example/Slide-Rule-12B-GGUF"
         var row = ModelSetupModel.Row(entry: entry, state: .notDownloaded, isRecommended: true, fits: true, isChosen: false)
         #expect(row.origin == "Downloaded from huggingface.co/example/Slide-Rule-12B-GGUF, then checked against its published checksum.")
+        // The licence stands before it, and stays when the model is here.
+        #expect(row.terms == "Licence: Apache 2.0. Downloaded from huggingface.co/example/Slide-Rule-12B-GGUF, then checked against its published checksum.")
         row.state = .ready
-        #expect(row.origin == nil)
+        #expect(row.origin == nil && row.terms == "Licence: Apache 2.0.")
+        let own = ModelEntry(id: "file-own", name: "Own", publisher: "Imported file", licence: "As its publisher states", downloadBytes: 5_000_000_000, memoryBytes: 7_000_000_000,
+                             recommendedTier: .gb8, contextTokens: 8_192, isImported: true)
+        let imported = ModelSetupModel.Row(entry: own, state: .ready, isRecommended: false, fits: true, isChosen: false)
+        #expect(imported.facts == "5.0 GB on disk · needs 7.0 GB of memory" && imported.terms == "Licence: as its publisher states.")
         #expect(ModelSetupModel.Row(entry: MockModelLibrary.catalogue[1], state: .notDownloaded, isRecommended: true, fits: true, isChosen: false).origin == nil)
     }
 }

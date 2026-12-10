@@ -20,6 +20,7 @@
 //                disk must have the window's last text and say that it ended in order). The steps and
 //                their times are in the quit log of the home in effect, which must not be the account's
 //   behaviours   BehaviourCheck.swift
+//   first-minutes, first-minutes-again   FirstMinutesCheck.swift
 //   verify       starts again as a launch does, and compares what came back with what was
 //                written down; prints "session check: PASSED" or what differs
 import AppKit
@@ -94,6 +95,12 @@ extension Shots {
 
     static func sessionCheck(_ phase: String, _ options: Options) async throws {
         if phase == "behaviours" { return try await behaviourCheck(options) }
+        if phase == "locked-results" { return try await lockedResultsCheck(options) }
+        if phase == "terminal" { return try await terminalCheck(options) }
+        if phase == "many-views" { return try await manyViewsCheck(options) }
+        if phase.hasPrefix("first-minutes") { return try await firstMinutesCheck(phase, options) }
+        if phase.hasPrefix("upgrade-") { return try await upgradeCheck(phase, options) }
+        if phase.hasPrefix("long-conversation") { return try await longConversationCheck(Int(phase.split(separator: ":").dropFirst().first ?? "") ?? 300, options) }
         if phase.hasPrefix("quit-timing") { return try await quitTiming(String(phase.split(separator: ":").dropFirst().first ?? ""), options) }
         let expectationFile = options.home.appendingPathComponent("session-check.json")
         let coordinator = try coordinator(options, keepingFrames: phase == "verify" || phase.hasPrefix("quit-at-once"))

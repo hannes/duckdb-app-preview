@@ -60,19 +60,40 @@ public final class ModelSetupModel {
             return "Downloaded from \(source), then checked against its published checksum."
         }
 
-        /// "7.4 GB download · needs 10.5 GB of memory · Apache 2.0".
+        /// "7.4 GB download · needs 10.5 GB of memory": short enough to stand whole on one line behind the publisher.
         public var facts: String {
             (entry.isImported ? ByteText.size(entry.downloadBytes) + " on disk" : ByteText.size(entry.downloadBytes) + " download")
-                + " · needs \(ByteText.size(entry.memoryBytes)) of memory · \(entry.licence)"
+                + " · needs \(ByteText.size(entry.memoryBytes)) of memory"
         }
+
+        /// "Licence: Apache 2.0. Downloaded from huggingface.co/…, then checked against its published checksum.":
+        /// the licence, and where the file comes from while it is not here. On a line of its own that wraps: at the
+        /// end of the line of sizes the licence was the part that was cut off.
+        public var terms: String {
+            // (An imported file's is a phrase, not a name: "as its publisher states".)
+            let licence = entry.isImported ? entry.licence.prefix(1).lowercased() + entry.licence.dropFirst() : entry.licence
+            return "Licence: \(licence)." + (origin.map { " " + $0 } ?? "")
+        }
+
+        /// It can be downloaded, or its download taken up again: only a model that can run here.
+        public var canDownload: Bool { fits }
 
         /// What the row says about where the model is.
         public var status: String {
+            // (Part of a download of a model that cannot run here, begun on another Mac's disk, say: it can only be given up.)
+            if !fits, !state.isReady {
+                let kept: Int64
+                switch state {
+                case .downloading(let received, _, _), .failed(_, let received): kept = received
+                default: kept = 0
+                }
+                if kept > 0 { return "Needs more memory than this Mac has. \(ByteText.size(kept)) of its download are kept." }
+            }
             switch state {
             case .notDownloaded: return !fits ? "Needs more memory than this Mac has" : (ModelChoice.isBelowMinimum(entry) ? "Below the recommended minimum: expect wrong answers" : "")
             case .downloading(let received, let total, let paused):
                 return (paused ? "Paused at " : "") + "\(ByteText.size(received)) of \(ByteText.size(total))"
-                    + (paused ? "" : secondsLeft.map { " · " + DownloadPace.words(secondsLeft: $0) } ?? "")
+                    + (paused ? "" : " · " + (secondsLeft.map { DownloadPace.words(secondsLeft: $0) } ?? DownloadPace.estimating))
             case .verifying: return "Checking the download…"
             case .ready: return isChosen ? "In use" : "Ready"
             case .failed(let failure, let received): return failure.message + (received > 0 ? " \(ByteText.size(received)) are kept." : "")
@@ -195,12 +216,27 @@ public final class ModelSetupModel {
         notify()
     }
 
-    public func download(_ id: String) { Task { await library.download(id) } }
+    /// (Not a model that cannot run here: what there is of its download can be given up, not gone on with.)
+    public func download(_ id: String) {
+        guard rows.first(where: { $0.id == id })?.canDownload != false else { return }
+        Task { await library.download(id) }
+    }
     public func pause(_ id: String) { Task { await library.pause(id) } }
 
+    /// Why the last removal could not be done, in words; `nil` after the next one that could.
+    public private(set) var problem: String?
+
     public func delete(_ id: String) async {
-        try? await library.delete(id)
-        if !rows.contains(where: { $0.id == id && $0.entry.isImported }) { return }
+        do {
+            try await library.delete(id)
+            if problem != nil { problem = nil; notify() }
+        } catch {
+            problem = (error as? ModelFailure)?.message ?? error.localizedDescription
+            notify()
+            return
+        }
+        // (An imported file is gone from the list with its file, and so is a model that is listed only for what was here of it.)
+        if !rows.contains(where: { $0.id == id && ($0.entry.isImported || !$0.fits) }) { return }
         await reload()
     }
 
@@ -252,6 +288,9 @@ public struct DownloadPace: Sendable {
         let pace = Double(last.received - first.received) / (last.at - first.at)
         return Double(max(0, total - last.received)) / pace
     }
+
+    /// What stands in the place of the time while there is no pace yet (the first seconds, and after a resume).
+    public static let estimating = "estimating the time left…"
 
     /// "about 4 minutes left", "about 1 hour 20 minutes left", "less than a minute left".
     public static func words(secondsLeft: Double) -> String {

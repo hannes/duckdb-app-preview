@@ -39,7 +39,10 @@ final class ModelRowView: NSView {
         status.lineBreakMode = .byWordWrapping
         status.maximumNumberOfLines = 3
         origin.lineBreakMode = .byWordWrapping
-        origin.maximumNumberOfLines = 2
+        origin.maximumNumberOfLines = 3
+        // (The sizes fit on one line; should a publisher's name ever be long, they go on to a second instead of being cut.)
+        facts.lineBreakMode = .byWordWrapping
+        facts.maximumNumberOfLines = 2
         // (Bytes counted up do not make the line jiggle.)
         status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         for button in [primary, secondary] { button.bezelStyle = .rounded; button.controlSize = prominent ? .large : .regular }
@@ -60,6 +63,25 @@ final class ModelRowView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// In the list the button is as wide as the others ("Cancel", said whole to VoiceOver and in its tip): the long
+    /// title took its width from the line of sizes, which went on to a second line beside it.
+    private var cancelTitle: String {
+        guard !prominent else { return "Cancel Download" }
+        secondary.setAccessibilityLabel("Cancel Download")
+        secondary.toolTip = "Cancel the download and remove what has arrived"
+        return "Cancel"
+    }
+
+    /// For checks: the line of sizes stands on one line in the room it has, also with `text` in its place (the
+    /// sizes of the largest model).
+    func factsFitOneLineForChecks(_ text: String? = nil) -> Bool {
+        layoutSubtreeIfNeeded()
+        let width = ((text ?? facts.stringValue) as NSString).size(withAttributes: [.font: facts.font as Any]).width
+        // (The label is as wide as its words; the room it has is the column of the row's words.)
+        return width.rounded(.up) <= (facts.superview?.frame.width ?? 0) && facts.frame.height < 1.5 * (facts.font?.pointSize ?? 12) + 6
+    }
+    var factsForChecks: String { facts.stringValue }
+
     func update(_ new: ModelSetupModel.Row) {
         row = new
         name.stringValue = row.entry.name
@@ -67,8 +89,7 @@ final class ModelRowView: NSView {
         summary.stringValue = row.entry.summary
         summary.isHidden = row.entry.summary.isEmpty
         facts.stringValue = row.entry.publisher + " · " + row.facts
-        origin.stringValue = row.origin ?? ""
-        origin.isHidden = row.origin == nil
+        origin.stringValue = row.terms
         status.stringValue = row.status
         status.isHidden = row.status.isEmpty
         var isFailure = false
@@ -76,6 +97,8 @@ final class ModelRowView: NSView {
         status.textColor = isFailure || !row.fits ? .systemRed : .secondaryLabelColor
         bar.isHidden = true
         secondary.isHidden = true
+        secondary.setAccessibilityLabel(nil)
+        secondary.toolTip = nil
         primary.isHidden = false
         primary.isEnabled = true
         primary.keyEquivalent = ""
@@ -89,8 +112,10 @@ final class ModelRowView: NSView {
             bar.isIndeterminate = false
             bar.doubleValue = row.state.fraction ?? 0
             primary.title = paused ? "Resume" : "Pause"
+            // (A model that cannot run here: what is here of it can be given up, not gone on with.)
+            primary.isHidden = paused && !row.canDownload
             // Cancel removes what arrived; Pause keeps it.
-            secondary.title = "Cancel Download"
+            secondary.title = cancelTitle
             secondary.isHidden = false
         case .verifying:
             bar.isHidden = false
@@ -104,8 +129,9 @@ final class ModelRowView: NSView {
             secondary.isHidden = false
         case .failed(_, let received):
             primary.title = received > 0 ? "Resume" : "Try Again"
+            primary.isHidden = !row.canDownload
             // What is kept for a resume can be given up.
-            secondary.title = "Cancel Download"
+            secondary.title = cancelTitle
             secondary.isHidden = received == 0
         }
     }
@@ -185,6 +211,7 @@ final class ModelsViewController: NSViewController {
     private var order: [String] = []
     private let memory = WorkbenchTheme.label(size: 12, color: .secondaryLabelColor)
     private let message = WorkbenchTheme.label(size: 12, color: .systemRed)
+    private var saidProblem = false
     /// As a sheet: a Done button that ends it.
     var onDone: (() -> Void)?
     private var token: UUID?
@@ -228,6 +255,15 @@ final class ModelsViewController: NSViewController {
 
     private func refresh() {
         memory.stringValue = setup.memoryLine
+        // Why a model could not be removed stands where a file that could not be imported is said.
+        if let problem = setup.problem {
+            message.stringValue = problem
+            message.isHidden = false
+            saidProblem = true
+        } else if saidProblem {
+            message.isHidden = true
+            saidProblem = false
+        }
         let ids = setup.rows.map(\.id)
         if ids != order {
             for view in list.arrangedSubviews { list.removeArrangedSubview(view); view.removeFromSuperview() }

@@ -38,8 +38,10 @@ Foundation and notarized by Apple.
 **The model for Ask.** Asking questions in plain language needs a model file, which is not
 part of the download. The app offers to get one ("Get a Model…"; later under Models… in the
 menu with the DuckDB mark, or in Settings > Ask). The recommended model, Qwen3.5 9B, is a
-download of about 5.7 GB and is meant for Macs with 16 GB of memory or more. On a Mac with
-less memory no model is offered; the SQL editor and the terminal work as always. Model files
+download of about 5.7 GB and is meant for Macs with 16 GB of memory or more. A Mac with
+32 GB or more is offered a larger one instead (Qwen3.5 27B, 16.7 GB; from 48 GB Qwen3.5
+35B-A3B, 22 GB), and can still choose the 9B in the list. On a Mac with less than 16 GB
+no model is offered; the SQL editor and the terminal work as always. Model files
 are kept in `~/Library/Application Support/DuckDB/Models`. A model file you already have
 (GGUF) can be imported instead of downloaded.
 
@@ -111,6 +113,14 @@ Select a Parquet file or a SQL file in the Finder and press Space: Quick Look sh
 of rows in the file, and the SQL file laid out as Format SQL lays it out, in the editor's
 colours. The preview only reads the file. A SQL file's statements are shown and never run.
 
+A DuckDB database (`.duckdb`, `.ddb`, `.db`) and a SQLite database (`.sqlite`, `.sqlite3`,
+`.db3`, `.db`) show their structure and some rows: a line about the file (which kind, its
+storage version or page size, its size, how many tables and views), the schemas, tables and
+views in a list with their row counts, and for the one chosen its columns with their types,
+its indexes and its first 100 rows. A view is shown as its SQL and is not run. What a `.db`
+file is, the preview tells by the file's first bytes. A database that is open in another
+program, encrypted, or written by a DuckDB the app cannot read says so in a sentence.
+
 ### Settings
 
 DuckDB > Settings… (⌘,) has four panes: General (appearance, font, what opens at launch,
@@ -155,8 +165,8 @@ there is DuckDB's own business: it reads and writes what your statements say.
 ## When something is wrong
 
 - **"The model does not fit into this Mac's memory right now."** Close other apps and ask
-  again, or choose a smaller model under Models…. The recommended model needs about 7.5 GB
-  of memory.
+  again, or choose a smaller model under Models…. Qwen3.5 9B needs about 7.5 GB of
+  memory, the larger models 20.5 and 24 GB.
 - **No Ask, or no model offered.** On a Mac with less than 16 GB of memory the app offers no
   model. The SQL editor and the terminal are not affected.
 - **A model download stopped.** Press Resume in the models list: it continues where it

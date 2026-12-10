@@ -68,6 +68,12 @@ public struct SidebarVisibility: Equatable, Sendable {
         return hasContent ? .show : .hide
     }
 
+    /// The sidebar was shown for something the person asked to see in it (a table, from the editor). It is in sight
+    /// now; how the window is to stay is no more decided than it was.
+    public mutating func shownForAReveal() {
+        isCollapsed = false
+    }
+
     /// The person showed or hid the sidebar: that is how this window stays.
     public mutating func userChose(collapsed: Bool) {
         isCollapsed = collapsed

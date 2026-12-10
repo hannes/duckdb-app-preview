@@ -120,6 +120,11 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     var isClosedForState: Bool { closed }
     var targetModeForState: WindowMode { targetMode }
     func showCatalogForState() { showCatalog() }
+    /// For checks: the sidebar goes out of sight as it does by the rule, not by the person's hand.
+    func collapseSidebarForChecks() {
+        sidebarItem.isCollapsed = true
+        sidebarRule = SidebarVisibility(isCollapsed: true, userDecided: sidebarRule.userDecided)
+    }
     var sidebarIsCollapsedForState: Bool { chromeMode == .terminal ? sidebarWasCollapsed : sidebarItem.isCollapsed }
     var sidebarWidth: CGFloat? { sidebarItem.isCollapsed ? restoredSidebarWidth : sidebar.view.frame.width }
     /// (As it was when the results area was last there, while the tab in front has none.)
@@ -218,6 +223,10 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
+        // The way of the keyboard from one part of the window to the next (Tab; Control-Tab out of a text) follows
+        // what the window shows: the editor, the results and the conversation come and go long after the window
+        // was made, and the way that was laid out then knew none of them.
+        window.autorecalculatesKeyViewLoop = true
 
         // The split views: sidebar | (query tabs over results).
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
@@ -287,6 +296,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         splitController.onToggle = { [weak self] collapsed in
             guard let self else { return }
             self.sidebarRule.userChose(collapsed: collapsed)
+            // (Shown again: the views of files that came while it was away are opened in it now.)
+            if !collapsed, self.model.phase == .open, self.model.catalogIsKnown, !self.model.fileViewsReveal.isDone { self.showCatalog() }
             self.stateChanged(.now)
         }
 
@@ -379,6 +390,7 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
            notification.userInfo?["NSSplitViewDividerIndex"] != nil, let event = NSApp.currentEvent, event.type == .leftMouseDragged || event.type == .leftMouseUp,
            event.window === window {
             sidebarRule.userChose(collapsed: sidebarItem.isCollapsed)
+            if !sidebarItem.isCollapsed, model.phase == .open, model.catalogIsKnown, !model.fileViewsReveal.isDone { showCatalog() }
         }
         if notification.object as? NSSplitView === contentSplit.splitView, machine.mode == .editor, !resultsItem.isCollapsed, !isAnimatingResultsArea, editorPane.view.frame.height > 0 {
             restoredEditorHeight = editorPane.view.frame.height
@@ -592,7 +604,9 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     /// The sidebar shows the catalog with the selected tab's database and schema in front.
     private func showCatalog() {
-        sidebar.show(model.catalog, current: model.selectedTab?.current)
+        // (The first view of a conversation's files: its database is opened in the list, once for the window.)
+        // (Not while the person has put the sidebar away: then when it is shown again.)
+        sidebar.show(model.catalog, current: model.selectedTab?.current, opening: model.fileViewsToOpen(sidebarHiddenByHand: sidebarRule.userDecided && sidebarRule.isCollapsed))
     }
 
     // MARK: showing and opening
@@ -611,12 +625,18 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         case .editor:
             try await model.open()
             showCatalog()
+            if let state = model.instance?.resultStoreState, let note = OpenPlan.noteForResults(state, saidBefore: Self.saidResultsAreInMemory) {
+                Self.saidResultsAreInMemory = true
+                showSessionNotice(note)
+            }
         case .terminal:
             applyChrome(for: .terminal)
             startTerminal()
         }
         updateChrome()
     }
+    /// Said by one window of a launch, not by every one.
+    private static var saidResultsAreInMemory = false
 
     /// Tries once more after the database could not be opened (read-only this time, maybe).
     func reopen(readOnly: Bool? = nil) async throws {
@@ -767,6 +787,18 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     var modeSwitchFrameForShots: NSRect { modeControl.convert(modeControl.bounds, to: nil) }
     var editorItemsEnabledForShots: [Bool] { [runItem, liveItem, explorerItem].map { $0?.isEnabled ?? false } }
     /// For checks and pictures: the toolbar's items now (none in Terminal mode, which has no toolbar).
+    /// For pictures: the sidebar stands where its rule has it, without the slide (on a display that sleeps no animation
+    /// runs, and the picture of the window would be of the moment before it).
+    func settleSidebarForShots() {
+        guard chromeMode == .editor else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            sidebarItem.isCollapsed = !sidebarRule.isCollapsed
+            sidebarItem.isCollapsed = sidebarRule.isCollapsed
+        }
+        splitController.splitView.layoutSubtreeIfNeeded()
+    }
     var toolbarItemsForShots: [String] { window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? [] }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -894,9 +926,13 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func queryArea(_ area: QueryAreaViewController, revealTable path: [String]) {
-        if sidebarIsCollapsedForState { (window.contentViewController as? NSSplitViewController)?.toggleSidebar(nil) }
-        sidebar.expand(path: Array(path.dropLast()))
-        sidebar.select(path: path)
+        // (The sidebar comes for the table that was asked for: not as the person's word on how the window is to stay.)
+        if chromeMode == .editor, sidebarItem.isCollapsed {
+            sidebarRule.shownForAReveal()
+            sidebarItem.isCollapsed = false
+            stateChanged(.now)
+        }
+        sidebar.reveal(path: path)
     }
 
     func resultsViewRunAbove(_ results: ResultsViewController) {
@@ -962,10 +998,22 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         if sender.tag == 0 { history.view(nil) } else { history.step(sender.tag) }
     }
 
+    /// Query > Earlier Results: one item for each earlier result of the tab in front; none outside the SQL editor.
+    func earlierResultItems() -> [NSMenuItem] {
+        guard machine.mode == .editor, !machine.isSwitching, surfaces.surface == .sql, let history = model.selectedTab?.history else { return [] }
+        return ResultStackView.listItems(for: history.entries, rows: history.listRows(), choose: { [weak history] entry in history?.view(entry) },
+                                         perform: { [weak self] action, entry in
+            guard let self else { return }
+            self.resultsView(self.results, perform: action, on: entry)
+        })
+    }
+
     /// ⌘D: the preview on screen is kept in the stack, pinned.
     @objc func keepResult(_ sender: Any?) {
         guard let tab = model.selectedTab, let editor = queryArea.editor else { return }
         let statement = environment.engine.syntax.statement(at: editor.selectedRange.location, in: editor.text)
+        // (As many pinned results as the tab keeps: said, not beeped.)
+        guard tab.history.canPin else { note(tab.history.pinRefusal); return }
         if !tab.keepPreview(sql: statement?.text ?? editor.text) { NSSound.beep() }
     }
 
@@ -987,7 +1035,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func resultsView(_ results: ResultsViewController, perform action: ResultStackAction, on entry: ResultEntry) {
-        guard let tab = model.selectedTab else { return }
+        // In the tab the result belongs to: the menu may have been opened for another tab than the one in front now.
+        guard let tab = model.tab(owning: entry) else { return }
         switch action {
         case .rerun:
             guard model.phase == .open, !tab.isRunning else { return }
@@ -997,11 +1046,13 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             NSPasteboard.general.setString(entry.sql, forType: .string)
         case .insertSQL:
             // In place of the selection, or at the cursor on a line of its own; one step to undo.
+            // (Into the editor on screen, which is that tab's only while it is in front.)
+            guard tab === model.selectedTab else { return }
             queryArea.insert(entry.sql + (entry.sql.hasSuffix(";") ? "" : ";"), onOwnLine: true)
         case .togglePin:
-            tab.history.setPinned(entry, !entry.isPinned)
+            if model.setPinned(entry, !entry.isPinned) == false { note(tab.history.pinRefusal) }
         case .remove:
-            tab.history.remove(entry)
+            model.remove(entry)
         }
     }
 
@@ -1298,7 +1349,8 @@ final class DatabaseWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         // first line in the terminal itself.
         modeContainer.show(terminal: view, banner: nil, appearance: window.effectiveAppearance)
         let attachedFiles = model.catalog.databases.filter { !$0.isMain && $0.path != nil }.map(\.name)
-        if let note = ModeSwitch.banner(for: model.location, attached: attachedFiles) { controller.showPreamble(note) }
+        let fileViews = AskFileViews.names(in: model.catalog).values.sorted()
+        if let note = ModeSwitch.banner(for: model.location, attached: attachedFiles, fileViews: fileViews) { controller.showPreamble(note) }
         // A window that came back in Terminal mode: one grey line about what did not.
         if let restoredPreamble {
             controller.showPreamble(restoredPreamble)

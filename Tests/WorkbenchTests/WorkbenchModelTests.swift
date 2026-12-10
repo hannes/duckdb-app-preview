@@ -564,6 +564,76 @@ func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         await model.close()
     }
 
+    /// A pinned result is kept until the person lets it go: the count limit never takes one, so a pin that would
+    /// leave no room for the next result is refused, and said.
+    @Test func aPinnedResultIsNeverDroppedByTheCountLimit() async throws {
+        let (engine, model) = try await mockWindow()
+        model.resultBudget.entriesPerTab = 3
+        let tab = try #require(model.selectedTab)
+        func run(_ text: String) async { tab.run(spans(engine, text)); await tab.waitForRun() }
+        for text in ["SELECT 1 FROM customers", "SELECT 2 FROM customers", "SELECT 3 FROM customers"] { await run(text) }
+        let history = tab.history
+        #expect(history.pinLimit == 2 && history.canPin)
+        #expect(history.setPinned(history.entries[2], true) && history.setPinned(history.entries[1], true))
+        // The third pin would leave no place for a new result: refused, with the words for it.
+        #expect(!history.canPin && !history.setPinned(history.entries[0], true) && !history.entries[0].isPinned)
+        #expect(history.pinRefusal == "This tab has 2 pinned results, the most it keeps beside the latest one. Unpin or remove one to pin another.")
+        // New results come and go; the pinned ones stay, also while one of the others is looked at.
+        await run("SELECT 4 FROM customers")
+        history.view(history.entries[0])
+        await run("SELECT 5 FROM customers")
+        await run("SELECT 6 FROM customers")
+        #expect(history.entries.map(\.sql) == ["SELECT 6 FROM customers", "SELECT 2 FROM customers", "SELECT 1 FROM customers"], "\(history.entries.map(\.sql))")
+        #expect(history.entries.map(\.isPinned) == [false, true, true])
+        // Unpinning is always possible, and makes room for another pin.
+        #expect(history.setPinned(history.entries[2], false) && history.canPin && history.setPinned(history.entries[0], true))
+        await model.close()
+    }
+
+    /// A stub whose rows are gone is the first to go, but not while it is the one on screen: what the person
+    /// looks at (its statement, and Run Again) does not vanish because a result arrived.
+    @Test func theStubOnScreenIsNotTheFirstToGo() async throws {
+        let (engine, model) = try await mockWindow()
+        model.resultBudget.entriesPerTab = 3
+        let tab = try #require(model.selectedTab)
+        func run(_ text: String) async { tab.run(spans(engine, text)); await tab.waitForRun() }
+        for text in ["SELECT 1 FROM customers", "SELECT 2 FROM customers", "SELECT 3 FROM customers"] { await run(text) }
+        let history = tab.history
+        let stub = history.entries[1]
+        stub.slot?.dispose()
+        stub.content = .expired
+        history.view(stub)
+        // (An entry that arrives while the stub is looked at: a preview that is pinned, a result that comes back.)
+        history.add(sql: "SELECT 4 FROM customers", kind: .select, origin: .preview, elapsed: 0, content: .message("kept"), trace: nil)
+        #expect(history.entries.map(\.sql) == ["SELECT 4 FROM customers", "SELECT 3 FROM customers", "SELECT 2 FROM customers"], "\(history.entries.map(\.sql))")
+        #expect(history.viewed === stub)
+        // Not looked at any more, it goes before a result that has its rows.
+        history.view(nil)
+        history.add(sql: "SELECT 5 FROM customers", kind: .select, origin: .preview, elapsed: 0, content: .message("kept"), trace: nil)
+        #expect(history.entries.map(\.sql) == ["SELECT 5 FROM customers", "SELECT 4 FROM customers", "SELECT 3 FROM customers"], "\(history.entries.map(\.sql))")
+        await model.close()
+    }
+
+    /// What is done with an earlier result (from its menu, which may have been opened for another tab than the one
+    /// in front by the time an item is chosen) is done in the tab the result belongs to.
+    @Test func anEarlierResultBelongsToItsTabWhicheverIsInFront() async throws {
+        let (engine, model) = try await mockWindow()
+        let first = try #require(model.selectedTab)
+        first.run(spans(engine, "SELECT * FROM customers"))
+        await first.waitForRun()
+        let entry = try #require(first.history.entries.first)
+        let second = model.newTab()
+        #expect(model.selectedTab === second)
+        #expect(model.tab(owning: entry) === first)
+        // Pinned, and removed, where it is: the tab in front is left alone.
+        #expect(model.setPinned(entry, true) == true && entry.isPinned)
+        model.remove(entry)
+        #expect(first.history.entries.isEmpty && model.tab(owning: entry) == nil)
+        // An entry of no tab of the window (its tab was closed meanwhile): nothing is done.
+        #expect(model.setPinned(entry, true) == nil)
+        await model.close()
+    }
+
     @Test func closingATabDisposesItsResultsAndSuspendingKeepsTheSQL() async throws {
         // (A database file: one in memory is not closed for the terminal.)
         let (engine, model) = try await mockWindow(location: .file(temporaryDirectory().appendingPathComponent("stack.duckdb")))
@@ -616,6 +686,19 @@ func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         await model.close()
     }
 
+    /// The strip of results asks for every entry's title whenever anything of the tab changes.
+    @Test func theTitleOfAnEntryIsWorkedOutOnce() {
+        let sql = "SELECT " + (0..<20_000).map { "range + \($0) AS c\($0)" }.joined(separator: ", ") + " FROM range(10)"
+        let entry = ResultEntry(sql: sql, kind: .select, origin: .run, date: Date(), elapsed: 0, content: .message("done"), trace: nil, bytes: 0)
+        let clock = ContinuousClock(), start = clock.now
+        var asked = 0
+        while asked < 200, clock.now - start < .seconds(2) {
+            #expect(entry.title == "SELECT range")
+            asked += 1
+        }
+        #expect(asked == 200, "the title of a long statement was worked out \(asked) times in two seconds")
+    }
+
     @Test func titlesComeFromATitleCommentOrTheStatement() {
         #expect(ResultEntry.title(for: "-- title: Revenue by country\nSELECT 1") == "Revenue by country")
         #expect(ResultEntry.title(for: "-- a remark\nSELECT a, b FROM sales.orders WHERE x") == "SELECT sales.orders")
@@ -663,9 +746,11 @@ func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         try await model.open()
         let tab = try #require(model.selectedTab)
         #expect(tab.id == tabID)
-        #expect(tab.history.entries.map(\.title) == ["SELECT orders", "SELECT customers"])
-        #expect(tab.history.entries.map(\.isPinned) == [false, true])
-        #expect(tab.history.entries.map(\.isFromPreviousSession) == [true, true])
+        // (The card of the statement that left no rows is back as well, from the tab's own state.)
+        #expect(tab.history.entries.map(\.title) == ["INSERT notes", "SELECT orders", "SELECT customers"])
+        #expect(tab.history.entries.map(\.isPinned) == [false, false, true])
+        #expect(tab.history.entries.map(\.isFromPreviousSession) == [true, true, true])
+        if case .message = tab.history.entries[0].content {} else { Issue.record("the card without rows is not a message") }
         // Nothing restored is shown by itself.
         #expect(tab.history.viewed == nil)
         if case .empty = tab.paneState().body {} else { Issue.record("the live result starts empty") }
@@ -678,8 +763,8 @@ func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         let third = DatabaseWindowModel(engine: engine, location: .memory, store: store)
         third.resultPersistence = persistence
         try await third.open()
-        #expect(third.selectedTab?.history.entries.map(\.summary) == ["1M rows, expired", "5K rows, expired"])
-        #expect(third.selectedTab?.history.entries.map(\.sql) == ["SELECT * FROM orders", "SELECT * FROM customers"])
+        #expect(third.selectedTab?.history.entries.dropFirst().map(\.summary) == ["1M rows, expired", "5K rows, expired"])
+        #expect(third.selectedTab?.history.entries.map(\.sql) == ["INSERT INTO notes VALUES (1)", "SELECT * FROM orders", "SELECT * FROM customers"])
         await third.close()
 
         // Without a store (the setting is off, or the engine has none) nothing comes back.

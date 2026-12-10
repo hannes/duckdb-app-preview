@@ -34,6 +34,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private let outline = SidebarOutlineView()
     /// Comments of tables, views and columns by path, from the catalog: the rows' tooltips.
     private var comments: [[String]: String] = [:]
+    /// How many columns each table and view has, by path (asked for every table a filter leaves).
+    private var columnCounts: [[String]: Int] = [:]
     /// Rows are being selected by the app (a new catalog, the last session's selection): no summary follows.
     private var isRestoringSelection = false
     private let scrollView = NSScrollView()
@@ -136,20 +138,39 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     // MARK: the catalog
 
     /// A new snapshot of the catalog (or the same one with another filter).
-    func show(_ new: CatalogSnapshot, current newCurrent: CurrentNamespace? = nil) {
+    /// - Parameter opening: rows that are opened with it, as paths of names (`FileViewsReveal`: the database of the
+    ///   files' views, the first time it holds one). Nothing else of the list changes for them: the selection and the
+    ///   keyboard stay where they are, and the list stands where it stood, unless nothing is selected and the
+    ///   opened row is out of sight.
+    func show(_ new: CatalogSnapshot, current newCurrent: CurrentNamespace? = nil, opening: [[String]] = []) {
         _ = view
-        guard new != snapshot || newCurrent != current || !hasShownCatalog || restoredPending else { return }
-        // (The rows of the last session are opened by the first catalog that has rows.)
-        if restoredPending { if !new.databases.isEmpty { restoredPending = false } } else { rememberExpanded() }
+        guard new != snapshot || newCurrent != current || !hasShownCatalog || restoredPending || !opening.isEmpty else { return }
+        // (The rows of the last session are opened by the first catalog that has rows.) Those of a database that is
+        // not in it wait for theirs: the files of a conversation are attached again a moment after the window's own
+        // database is read, and their rows were open when the app quit.
+        let names = Set(new.databases.map(\.name))
+        if restoredPending {
+            if !new.databases.isEmpty {
+                restoredPending = false
+                restoredWaiting = expanded.filter { $0.first.map { !names.contains($0) } ?? false }
+            }
+        } else {
+            rememberExpanded()
+        }
+        let arrived = restoredWaiting.filter { $0.first.map(names.contains) ?? true }
+        expanded.formUnion(arrived)
+        restoredWaiting.subtract(arrived)
         let selected = selectedPath ?? restoredSelection, origin = scrollView.contentView.bounds.origin
         let moved = newCurrent != current
         snapshot = new
         current = newCurrent
         comments = [:]
+        columnCounts = [:]
         for database in new.databases {
             for schema in database.schemas {
                 for table in schema.tables {
                     let path = [database.name, schema.name, table.name]
+                    columnCounts[path] = table.columns.count
                     if let comment = table.comment, !comment.isEmpty { comments[path] = comment }
                     for column in table.columns { if let comment = column.comment, !comment.isEmpty { comments[path + [column.name]] = comment } }
                 }
@@ -160,8 +181,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             expanded.insert([newCurrent.database])
             expanded.insert([newCurrent.database, newCurrent.schema])
         }
+        expanded.formUnion(opening)
         rebuild()
         restore(selection: selected, scroll: moved ? nil : origin)
+        if !moved, selected == nil, let first = opening.first, let node = CatalogTree.nodes(at: [first], in: roots).first {
+            let row = outline.row(forItem: node)
+            if row >= 0, !outline.rect(ofRow: row).intersects(outline.visibleRect) {
+                outline.scrollRowToVisible(min(outline.numberOfRows - 1, row + min(CatalogTree.schemaRows(of: node).reduce(0) { $0 + $1.children.count }, 8)))
+                outline.scrollRowToVisible(row)
+            }
+        }
         if moved, let newCurrent, let schema = CatalogTree.nodes(at: [[newCurrent.database], [newCurrent.database, newCurrent.schema]], in: roots).last {
             let row = outline.row(forItem: schema)
             if row >= 0 {
@@ -267,15 +296,24 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         hasShownCatalog = true
     }
 
+    /// Rows the last session had open whose database has not been in a catalog since: they are opened when it is,
+    /// and kept as open until then.
+    private var restoredWaiting: Set<[String]> = []
+
     /// The rows that are open and the one that is selected, to be kept with the window.
     var stateToKeep: (expanded: [[String]], selection: [String]?)? {
         guard isViewLoaded, hasShownCatalog, !restoredPending, outline.numberOfRows > 0 else { return nil }
         rememberExpanded()
-        return (expanded.sorted { $0.joined(separator: "\u{1}") < $1.joined(separator: "\u{1}") }, selectedPath)
+        return (expanded.union(restoredWaiting).sorted { $0.joined(separator: "\u{1}") < $1.joined(separator: "\u{1}") }, selectedPath)
     }
 
+    /// The rows on screen are those of a filter: all of them open, whatever the person had open before it was typed.
+    private var showsFiltered = false
+
+    /// (Not from the rows of a filter, which are open because they match: when the filter is cleared, the field is
+    /// empty and the rows are still the filter's. What was open before the filter was typed is what is kept.)
     private func rememberExpanded() {
-        guard filterField.stringValue.isEmpty, hasShownCatalog else { return }
+        guard !showsFiltered, hasShownCatalog else { return }
         var open: Set<[String]> = []
         for row in 0..<outline.numberOfRows {
             if let node = outline.item(atRow: row) as? CatalogNode, outline.isItemExpanded(node) { open.formUnion(node.expansionPaths) }
@@ -310,7 +348,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let filter = filterField.stringValue
         roots = CatalogTree.roots(of: snapshot, filter: filter, current: current)
         outline.reloadData()
-        if !filter.trimmingCharacters(in: .whitespaces).isEmpty {
+        showsFiltered = !filter.trimmingCharacters(in: .whitespaces).isEmpty
+        if showsFiltered {
             // Everything that matched is shown, down to the tables (columns when few).
             for root in roots {
                 outline.expandItem(root)
@@ -342,13 +381,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// How many columns the table has in the unfiltered snapshot: a table that was cut down to
     /// the columns that match is opened to show them.
     private func snapshotColumnCount(_ node: CatalogNode) -> Int {
-        guard node.path.count == 3 else { return 0 }
-        for database in snapshot.databases where database.name == node.path[0] {
-            for schema in database.schemas where schema.name == node.path[1] {
-                if let table = schema.tables.first(where: { $0.name == node.path[2] }) { return table.columns.count }
-            }
-        }
-        return 0
+        node.path.count == 3 ? columnCounts[node.path] ?? 0 : 0
     }
 
     @objc private func filterChanged(_ sender: Any?) {
@@ -368,6 +401,49 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     /// For screenshots and checks: selects the row at this path, as the app does (no summary follows).
     func select(path: [String]) { restore(selection: path, scroll: nil) }
+
+    /// For pictures and their checks: the rows on screen, each as its depth and name ("0 files", "1 ducks"), and
+    /// whether the row at a path is open.
+    var rowsForShots: [String] {
+        (0..<outline.numberOfRows).compactMap { row in (outline.item(atRow: row) as? CatalogNode).map { "\(outline.level(forRow: row)) \($0.name)" } }
+    }
+    func isOpenForShots(path: [String]) -> Bool {
+        CatalogTree.nodes(at: [path], in: roots).first.map { outline.isItemExpanded($0) } ?? false
+    }
+    /// For checks: the row at this path is folded shut, as a click on its triangle does.
+    func collapseForShots(path: [String]) {
+        if let node = CatalogTree.nodes(at: [path], in: roots).first { outline.collapseItem(node) }
+    }
+    var hasSelectionForShots: Bool { outline.selectedRow >= 0 }
+    /// For checks: the filter gets this text as typing gives it, the list is scrolled to a share of its height, and how many rows it has.
+    func filterForChecks(_ text: String) {
+        filterField.stringValue = text
+        filterChanged(nil)
+    }
+    func scrollForChecks(toShare share: CGFloat) {
+        let limit = max(0, outline.frame.height - scrollView.contentView.bounds.height)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: limit * share))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+    var rowCountForChecks: Int { outline.numberOfRows }
+    /// For checks: the path of the selected row, and whether that row is in sight.
+    var selectedPathForChecks: [String]? { selectedPath }
+    var selectionIsInSightForChecks: Bool { outline.selectedRow >= 0 && scrollView.contentView.bounds.contains(outline.rect(ofRow: outline.selectedRow)) }
+
+    /// Shows the table at this path, as asked for from the editor: what it stands in is opened, its row is selected
+    /// and brought into sight. A filter that hides it is cleared (the person asked for this table, not for the filter).
+    func reveal(path: [String]) {
+        _ = view
+        if showsFiltered, CatalogTree.nodes(at: [path], in: roots).isEmpty {
+            filterField.stringValue = ""
+            filterChanged(nil)
+        }
+        expand(path: Array(path.dropLast()))
+        select(path: path)
+        guard outline.selectedRow >= 0, selectedPath == path else { return }
+        view.layoutSubtreeIfNeeded()
+        outline.scrollRowToVisible(outline.selectedRow)
+    }
 
     /// For screenshots: opens the table at this path.
     func expand(path: [String]) {

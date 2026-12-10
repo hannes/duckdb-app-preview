@@ -167,6 +167,58 @@
 				</array>
 			</dict>
 		</dict>
+		<!-- Database files, for the same extension's preview of them. The system has no type
+		     for a SQLite database and none for ".db" or ".ddb" (without a declaration such a
+		     file has a type made up from its ending, which no preview can be for). Both are
+		     imported, the weakest way to say it: an app that declares a type of its own for
+		     one of these endings keeps the files. SQLite's format is SQLite's, not ours.
+		     ".db" and ".ddb" are used by DuckDB, by SQLite and by other programs, so their
+		     type says no more than "a database file"; what such a file is, the preview
+		     tells by its first bytes. (".duckdb" is the app's own type, exported above.) -->
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.sqlite.sqlite3</string>
+			<key>UTTypeDescription</key>
+			<string>SQLite Database</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.database</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>sqlite</string>
+					<string>sqlite3</string>
+					<string>db3</string>
+					<string>sqlitedb</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/vnd.sqlite3</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.duckdb.database-file</string>
+			<key>UTTypeDescription</key>
+			<string>Database File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.database</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>db</string>
+					<string>ddb</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>

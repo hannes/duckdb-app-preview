@@ -200,6 +200,11 @@ let appTargets: [Target] = [
     //   SQLPreview       a SQL file formatted and coloured as the editor does it (Workbench's
     //                    formatter and colouring over a syntax object of its own); the file's
     //                    text is tokenized and parsed, never run
+    //   DatabasePreview  what is in a DuckDB or SQLite database file and the first rows of a
+    //                    table: a DuckDB file by the app's DuckDB, read-only and locked down;
+    //                    a SQLite file by the system's SQLite (libsqlite3, part of macOS, no
+    //                    package), read-only, immutable and defensive
+    //   CPreviewSQLite   the one call of SQLite's that Swift cannot make (it is variadic)
     //   QuickLookViews   the table and the text view (AppKit)
     //   QuickLookPreview the extension's executable: scripts/build-app.sh makes
     //                    Contents/PlugIns/QuickLook.appex around it. An app extension has no
@@ -209,11 +214,13 @@ let appTargets: [Target] = [
     .target(name: "PreviewSupport", dependencies: ["CDuckDB"], path: "Sources/PreviewSupport", swiftSettings: engineSwift),
     .target(name: "ParquetPreview", dependencies: ["PreviewSupport"], path: "Sources/ParquetPreview", swiftSettings: engineSwift),
     .target(name: "SQLPreview", dependencies: ["CDuckDB", "PreviewSupport", "DuckDBEngine", "Workbench"], path: "Sources/SQLPreview", swiftSettings: engineSwift),
-    .target(name: "QuickLookViews", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "Workbench", "LauncherCore"], path: "Sources/QuickLookViews",
+    .target(name: "CPreviewSQLite", path: "Sources/CPreviewSQLite", linkerSettings: [.linkedLibrary("sqlite3")]),
+    .target(name: "DatabasePreview", dependencies: ["PreviewSupport", "CPreviewSQLite"], path: "Sources/DatabasePreview", swiftSettings: engineSwift),
+    .target(name: "QuickLookViews", dependencies: ["ParquetPreview", "SQLPreview", "DatabasePreview", "PreviewSupport", "Workbench", "LauncherCore"], path: "Sources/QuickLookViews",
             swiftSettings: engineSwift),
     .executableTarget(
         name: "QuickLookPreview",
-        dependencies: ["QuickLookViews", "ParquetPreview", "SQLPreview"],
+        dependencies: ["QuickLookViews", "ParquetPreview", "SQLPreview", "DatabasePreview", "PreviewSupport"],
         path: "Sources/QuickLookPreview",
         swiftSettings: engineSwift + [.unsafeFlags(["-application-extension", "-parse-as-library"])],
         linkerSettings: [.unsafeFlags([
@@ -223,9 +230,9 @@ let appTargets: [Target] = [
             // Contents/PlugIns/QuickLook.appex/Contents/MacOS/QuickLook -> Contents/Frameworks (DuckDB's library)
             "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../../../Frameworks",
         ])]),
-    .executableTarget(name: "quicklook-check", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "QuickLookViews"], path: "Sources/QuickLookCheck",
+    .executableTarget(name: "quicklook-check", dependencies: ["ParquetPreview", "SQLPreview", "DatabasePreview", "CPreviewSQLite", "PreviewSupport", "QuickLookViews"], path: "Sources/QuickLookCheck",
                       swiftSettings: engineSwift),
-    .testTarget(name: "QuickLookTests", dependencies: ["ParquetPreview", "SQLPreview", "PreviewSupport", "QuickLookViews", "DuckDBEngine", "Workbench", "LauncherCore"],
+    .testTarget(name: "QuickLookTests", dependencies: ["ParquetPreview", "SQLPreview", "DatabasePreview", "CPreviewSQLite", "PreviewSupport", "QuickLookViews", "DuckDBEngine", "Workbench", "LauncherCore"],
                 path: "Tests/QuickLookTests", exclude: ["Fixtures"], swiftSettings: testSettings + engineSwift),
     // The app itself, imported by its tests: the built-in help held against the real menus,
     // settings and constants (Tests/AppTests/HelpTests.swift).

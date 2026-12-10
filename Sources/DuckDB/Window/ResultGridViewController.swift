@@ -25,6 +25,17 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
     weak var delegate: ResultGridDelegate?
     private let scrollView = NSScrollView()
     private let tableView = GridTableView()
+    /// For checks: how many cells have views, and whether the cell of a row and a column of the result has one.
+    var cellViewCountForChecks: Int {
+        var count = 0
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            for index in 0..<rowView.numberOfColumns where rowView.view(atColumn: index) != nil { count += 1 }
+        }
+        return count
+    }
+    func hasCellViewForChecks(row: Int, column: Int) -> Bool {
+        tableView.view(atColumn: column + 1, row: row, makeIfNecessary: false) is GridCellView
+    }
     /// For checks: how wide the columns are (the row numbers' column first).
     var columnWidths: [CGFloat] { tableView.tableColumns.map(\.width) }
     private var slot: ResultSlot?
@@ -35,6 +46,14 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
     /// Columns whose width the user set by hand: those are never fitted again.
     private var userSized: Set<NSUserInterfaceItemIdentifier> = []
     private var isFitting = false
+    /// The table columns whose cells have views: those in sight and some way to both sides, besides the row
+    /// numbers. A table view makes a view for every cell of a row it shows, in sight or not: with two thousand
+    /// columns that was eighty thousand views in the window, a minute to show them and most of a gigabyte.
+    private var viewedColumns: Range<Int> = 0..<0
+    /// How far to both sides of what is in sight the cells have views.
+    private static let columnReach: CGFloat = 1_200
+    /// The table says it has no rows while many of its columns change: every change of a column goes through the rows that have views.
+    private var holdsRowsBack = false
     /// Counts the changes of what the cells show (a new result, the rows that replace the
     /// ones shown meanwhile): a nested cell is the same as before when its place and this
     /// number are, without comparing the values.
@@ -160,9 +179,18 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
             selection = nil
             widthsFitted = false
             userSized = []
-            rebuildColumns()
-            // (A result without rows has its widths at once: those its column names need.)
-            if cache?.rowCount == 0 { fitWidthsToFirstRows() }
+            withoutRows(when: max(columns.count, tableView.numberOfColumns) > Self.manyColumns) {
+                if columns.count > Self.manyColumns, (cache?.rowCount ?? 0) > 0 {
+                    // (Very many columns are made once, with their widths, when the first rows are there: a table
+                    // view goes through all its columns for each one it is given.)
+                    removeColumns()
+                } else {
+                    rebuildColumns()
+                    // (A result without rows has its widths at once: those its column names need.)
+                    if cache?.rowCount == 0 { fitWidthsToFirstRows() }
+                }
+            }
+            viewedColumns = columnsInReach()
             tableView.reloadData()
             if tableView.numberOfRows > 0 { tableView.scrollRowToVisible(0) }
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollView.contentView.bounds.origin.y))
@@ -170,8 +198,23 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         wantVisibleRows()
     }
 
-    private func rebuildColumns() {
+    /// Where each table column is among them, by its name (asked for every cell).
+    private var columnIndexes: [NSUserInterfaceItemIdentifier: Int] = [:]
+
+    /// A nested column says its shape in short (STRUCT(a, b)[]); the tool tip has all of it.
+    private func headerCell(for column: ResultColumn) -> GridHeaderCell {
+        GridHeaderCell(name: column.name, type: column.nestedKind != nil ? column.shortTypeName : CatalogTree.shortType(column.typeName), alignment: column.alignment == .trailing ? .right : .left)
+    }
+
+    private func removeColumns() {
         for column in tableView.tableColumns.reversed() { tableView.removeTableColumn(column) }
+        columnIndexes = [:]
+    }
+
+    /// - Parameter widths: how wide the columns of the result are to be, when that is known (else as wide as their names need).
+    private func rebuildColumns(widths: [CGFloat]? = nil) {
+        removeColumns()
+        defer { for (index, column) in tableView.tableColumns.enumerated() { columnIndexes[column.identifier] = index } }
         guard handle != nil else { return }
         let gutter = NSTableColumn(identifier: Self.gutterIdentifier)
         gutter.width = GridGutter.width(rowCount: cache?.rowCount ?? 0)
@@ -182,11 +225,10 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         tableView.addTableColumn(gutter)
         for (index, column) in columns.enumerated() {
             let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("c\(index)"))
-            // A nested column says its shape in short (STRUCT(a, b)[]); the tool tip has all of it.
-            let header = GridHeaderCell(name: column.name, type: column.nestedKind != nil ? column.shortTypeName : CatalogTree.shortType(column.typeName), alignment: column.alignment == .trailing ? .right : .left)
+            let header = headerCell(for: column)
             tableColumn.headerCell = header
             tableColumn.headerToolTip = "\(column.name)\n\(column.typeName)"
-            tableColumn.width = min(max(header.preferredWidth, 70), 260)
+            tableColumn.width = widths.flatMap { $0.indices.contains(index) ? $0[index] : nil } ?? min(max(header.preferredWidth, 70), 260)
             tableColumn.minWidth = 36
             tableColumn.maxWidth = 4000
             tableColumn.resizingMask = .userResizingMask
@@ -206,6 +248,44 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         tableView.sizeLastColumnToFit()
         refreshHeaders()
+    }
+
+    /// From this many columns on the rows are taken away while the columns change.
+    private static let manyColumns = 60
+
+    /// Changes the columns with no row in the table, when `many`; the caller reloads the rows afterwards.
+    private func withoutRows(when many: Bool, _ change: () -> Void) {
+        guard many, !holdsRowsBack else { return change() }
+        holdsRowsBack = true
+        tableView.reloadData()
+        change()
+        holdsRowsBack = false
+    }
+
+    /// The table columns in sight and `columnReach` to both sides of it.
+    private func columnsInReach(_ reach: CGFloat = ResultGridViewController.columnReach) -> Range<Int> {
+        var sight = tableView.visibleRect
+        // (Before the table is in a window it has nothing in sight: what a window of the usual size would show.)
+        if sight.width < 1 { sight = NSRect(x: 0, y: 0, width: 1_600, height: 1) }
+        let indexes = tableView.columnIndexes(in: sight.insetBy(dx: -reach, dy: 0))
+        guard let first = indexes.first, let last = indexes.last else { return 0..<0 }
+        return first..<(last + 1)
+    }
+
+    /// After scrolling sideways, a change of widths or of the window's size: the cells that came into reach get
+    /// their views and those that left it lose them. (Not at every step: when what is in sight comes near the edge.)
+    private func updateViewedColumns() {
+        guard !holdsRowsBack, tableView.numberOfColumns > 0 else { return }
+        let needed = columnsInReach(Self.columnReach / 3)
+        guard needed.lowerBound < viewedColumns.lowerBound || needed.upperBound > viewedColumns.upperBound else { return }
+        let old = viewedColumns, new = columnsInReach()
+        viewedColumns = new
+        var changed = IndexSet(integersIn: old).symmetricDifference(IndexSet(integersIn: new))
+        changed.remove(0)
+        var rows = IndexSet()
+        tableView.enumerateAvailableRowViews { _, row in rows.insert(row) }
+        guard !changed.isEmpty, !rows.isEmpty else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: changed)
     }
 
     private func refreshHeaders() {
@@ -228,6 +308,7 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         guard let rows = RowRanges.wanted(visible: visibleRows, rowCount: cache.rowCount, margin: cache.pageSize / 2) else { return }
         cache.want(rows: rows)
         if widthsFitted { growWidthsToVisibleRows() }
+        updateViewedColumns()
     }
 
     private func loaded(_ rows: Range<Int>) {
@@ -236,7 +317,17 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
             contentToken += 1
             for row in visibleRows { configureRow(row) }
         }
-        if !widthsFitted, rows.lowerBound == 0 { fitWidthsToFirstRows() }
+        if !widthsFitted, rows.lowerBound == 0 {
+            if columns.count > Self.manyColumns {
+                withoutRows(when: true) { fitWidthsToFirstRows() }
+                viewedColumns = columnsInReach()
+                tableView.reloadData()
+            } else {
+                fitWidthsToFirstRows()
+                updateViewedColumns()
+            }
+            applyKeptOrigin()
+        }
         // Every row that has a view, in sight or not: a grid inside something that scrolls (an answer with several
         // tables) has rows that were made while they were out of sight, and they are not made again when the outer
         // view brings them in. Left to the rows in sight, those stayed placeholders for good.
@@ -266,12 +357,27 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
         let sample = min(cache.rowCount, cache.pageSize, 200)
         isFitting = true
         defer { isFitting = false }
-        for (index, tableColumn) in tableView.tableColumns.enumerated() where index > 0 && index <= columns.count && !userSized.contains(tableColumn.identifier) {
+        var fitted: [CGFloat] = []
+        fitted.reserveCapacity(columns.count)
+        let tableColumns = tableView.tableColumns
+        // (Without table columns yet, `show`: the widths their names need are asked of headers made for that.)
+        let made = tableColumns.count == columns.count + 2
+        for (index, column) in columns.enumerated() {
+            let tableColumn = made ? tableColumns[index + 1] : nil
+            if let tableColumn, userSized.contains(tableColumn.identifier) { fitted.append(tableColumn.width); continue }
             var widest: CGFloat = 0
-            for row in 0..<sample { widest = max(widest, neededWidth(row: row, column: index - 1, in: cache)) }
-            let header = (tableColumn.headerCell as? GridHeaderCell)?.preferredWidth ?? 70
-            tableColumn.width = ceil(min(max(header, widest, 56), Self.fittedWidthLimit))
+            for row in 0..<sample { widest = max(widest, neededWidth(row: row, column: index, in: cache)) }
+            let header = ((tableColumn?.headerCell as? GridHeaderCell) ?? headerCell(for: column)).preferredWidth
+            fitted.append(ceil(min(max(header, widest, 56), Self.fittedWidthLimit)))
         }
+        if columns.count > Self.manyColumns || !made {
+            // (A table view goes through all its columns for every width that is set: with thousands of columns
+            // they are made anew with their widths instead.)
+            rebuildColumns(widths: fitted)
+        } else {
+            for (index, width) in fitted.enumerated() where tableColumns[index + 1].width != width { tableColumns[index + 1].width = width }
+        }
+        applyKeptWidths()
     }
     private static let fittedWidthLimit: CGFloat = 340
 
@@ -303,11 +409,13 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
     // MARK: NSTableView
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        cache?.rowCount ?? 0
+        holdsRowsBack ? 0 : cache?.rowCount ?? 0
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tableColumn, let index = tableView.tableColumns.firstIndex(of: tableColumn) else { return nil }
+        guard let tableColumn, let index = columnIndexes[tableColumn.identifier] else { return nil }
+        // (No view for a cell far out of sight to the side: `viewedColumns`.)
+        guard index == 0 || viewedColumns.contains(index) else { return nil }
         let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: nil) as? GridCellView) ?? {
             let cell = GridCellView()
             cell.identifier = Self.cellIdentifier
@@ -373,7 +481,10 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
 
     private func configureRow(_ row: Int) {
         guard let rowView = tableView.rowView(atRow: row, makeIfNecessary: false) else { return }
-        for index in 0..<rowView.numberOfColumns {
+        let count = rowView.numberOfColumns
+        var indexes = IndexSet(integersIn: viewedColumns)
+        indexes.insert(0)
+        for index in indexes where index < count {
             if let cell = rowView.view(atColumn: index) as? GridCellView { configure(cell, row: row, tableColumn: index) }
         }
     }
@@ -466,6 +577,83 @@ final class ResultGridViewController: NSViewController, NSTableViewDataSource, N
     func focus() {
         view.window?.makeFirstResponder(tableView)
     }
+
+    /// For the checks: the keys go to the grid; a cell's value shows.
+    var hasTheKeyboard: Bool { view.window?.firstResponder === tableView }
+    func isTable(_ view: NSView) -> Bool { view === tableView }
+    var isInspecting: Bool { popover?.isShown == true }
+    var shownRows: Range<Int> { visibleRows }
+    func closeInspector() { popover?.close() }
+
+    // MARK: left and taken up again
+
+    /// How the grid is left: where it is scrolled to, what is selected, and the widths the person gave its columns.
+    var leftState: AskGridState? {
+        guard handle != nil, isViewLoaded else { return nil }
+        // (A grid that was given a state it has not yet come to, because its rows are not there: that state.)
+        let origin = keptOrigin ?? scrollView.contentView.bounds.origin
+        var widths = keptWidths.mapValues { Double($0) }
+        for column in tableView.tableColumns where userSized.contains(column.identifier) {
+            if let index = columnIndexes[column.identifier], index >= 1, index <= columns.count { widths[index - 1] = Double(column.width) }
+        }
+        return AskGridState(x: Double(max(0, origin.x)), y: Double(max(0, origin.y)), selection: selection, widths: widths)
+    }
+
+    /// Takes up the state another grid of the same result was left in. The widths and the selection at once (the
+    /// widths again when the columns are made, which for very many is when the first rows are there); the place it
+    /// was scrolled to when the first rows are there and the columns have their widths.
+    func restore(_ state: AskGridState) {
+        guard handle != nil else { return }
+        keptWidths = (state.widths ?? [:]).reduce(into: [:]) { $0[$1.key] = CGFloat($1.value) }
+        applyKeptWidths()
+        selection = state.gridSelection?.clamped(rowCount: rowCount, columnCount: columnCount)
+        keptOrigin = state.x > 0 || state.y > 0 ? NSPoint(x: state.x, y: state.y) : nil
+        if widthsFitted { applyKeptOrigin() }
+    }
+    private var keptWidths: [Int: CGFloat] = [:]
+    private var keptOrigin: NSPoint?
+
+    /// The widths the person had given: the columns have them, and are the person's again (never fitted).
+    private func applyKeptWidths() {
+        guard !keptWidths.isEmpty, tableView.tableColumns.count == columns.count + 2 else { return }
+        let fitting = isFitting
+        isFitting = true
+        for (index, width) in keptWidths where index >= 0 && index < columns.count {
+            let column = tableView.tableColumns[index + 1]
+            if column.width != width { column.width = width }
+            userSized.insert(column.identifier)
+        }
+        isFitting = fitting
+        keptWidths = [:]
+    }
+
+    private func applyKeptOrigin() {
+        guard let origin = keptOrigin else { return }
+        keptOrigin = nil
+        view.layoutSubtreeIfNeeded()
+        scrollView.contentView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        updateViewedColumns()
+        wantVisibleRows()
+    }
+
+    var scrollOriginForChecks: NSPoint { scrollView.contentView.bounds.origin }
+    /// As the person scrolls the grid.
+    func scrollForChecks(to point: NSPoint) {
+        scrollView.contentView.scroll(to: point)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        wantVisibleRows()
+    }
+    /// As a drag of the divider behind a column.
+    func setWidthForChecks(_ width: CGFloat, ofColumn column: Int) {
+        guard tableView.tableColumns.indices.contains(column + 1) else { return }
+        isFitting = true
+        tableView.tableColumns[column + 1].width = width
+        isFitting = false
+        userSized.insert(tableView.tableColumns[column + 1].identifier)
+    }
+    /// As a click and a shift-click.
+    func selectForChecks(_ new: GridSelection) { selection = new.clamped(rowCount: rowCount, columnCount: columnCount) }
 
     /// For screenshots and tests: scrolls so that `row` is the first visible one.
     func scroll(toRow row: Int, column: Int = 0) {

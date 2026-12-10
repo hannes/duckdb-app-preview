@@ -57,6 +57,15 @@ import Workbench
 struct EditorErrorMark: Equatable {
     var range: NSRange
     var message: String
+
+    /// What is said beside the line: the message's first line and, when DuckDB proposes something (the name it
+    /// thinks was meant, the columns there are), that line after it. The place and whatever else follows stay out.
+    static func beside(_ message: String) -> String {
+        let lines = message.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let first = lines.first else { return message }
+        guard let proposal = lines.dropFirst().first(where: { $0.hasPrefix("Did you mean ") || $0.hasPrefix("Candidate ") }) else { return first }
+        return first + " " + proposal
+    }
 }
 
 final class EditorTextView: NSTextView {
@@ -574,9 +583,22 @@ final class EditorTextView: NSTextView {
     /// The first line of the message, small, behind the end of the line the mark is in; cut
     /// short where the visible part of the view ends, left out when there is no room at all.
     private func drawMessage(_ message: String, besideLineOf range: NSRange, underlined: NSRect) {
-        guard let layoutManager, let storage = textStorage, storage.length > 0, underlined.height > 0, let editorFont = font else { return }
-        let first = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? message
-        guard !first.isEmpty else { return }
+        guard underlined.height > 0, let place = messagePlace(message, lineOf: range) else { return }
+        theme.errorMessageBackground.setFill()
+        NSBezierPath(roundedRect: place.box, xRadius: 4, yRadius: 4).fill()
+        let height = place.text.size().height
+        place.text.draw(with: NSRect(x: place.box.minX + 7, y: place.box.minY + (place.box.height - height) / 2, width: place.box.width - 14, height: height),
+                        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    /// Where an error's words go: beside the line it is in when they fit there whole; else under that line, at the
+    /// right, when nothing is written there (the last line, or a short one after it); else beside the line, cut,
+    /// when there is room for a few words. `nil`: nowhere (the red line's tool tip has them).
+    /// (A statement as wide as the editor had the red line alone, and nothing said.)
+    private func messagePlace(_ message: String, lineOf range: NSRange) -> (box: NSRect, text: NSAttributedString, below: Bool)? {
+        guard let layoutManager, let storage = textStorage, storage.length > 0, let editorFont = font else { return nil }
+        let first = EditorErrorMark.beside(message)
+        guard !first.isEmpty else { return nil }
         let glyph = layoutManager.glyphIndexForCharacter(at: min(range.location, storage.length - 1))
         let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
         let origin = textContainerOrigin
@@ -589,12 +611,30 @@ final class EditorTextView: NSTextView {
         let height = min(used.height - 2, ceil(textSize.height) + 2)
         let left = used.maxX + origin.x + 18
         let room = visibleRect.maxX - 10 - left
-        guard room >= 90 else { return }
-        let box = NSRect(x: left, y: used.minY + origin.y + (used.height - height) / 2, width: min(ceil(textSize.width) + 14, room), height: height)
-        theme.errorMessageBackground.setFill()
-        NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
-        text.draw(with: NSRect(x: box.minX + 7, y: box.minY + (box.height - textSize.height) / 2, width: box.width - 14, height: textSize.height),
-                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let wanted = ceil(textSize.width) + 14
+        if room < wanted {
+            // Under the line: as wide as the words, or as the editor; free when there is no line after it, or one that ends before it.
+            let width = min(wanted, visibleRect.width - 20)
+            let box = NSRect(x: visibleRect.maxX - 10 - width, y: used.maxY + origin.y + (used.height - height) / 2, width: width, height: height)
+            let whole: NSString = storage.mutableString
+            let next = NSMaxRange(whole.lineRange(for: NSRange(location: min(range.location, storage.length), length: 0)))
+            var isFree = width >= 90
+            if isFree, next < storage.length {
+                let after = layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: next), effectiveRange: nil)
+                isFree = after.maxX + origin.x + 18 <= box.minX
+            }
+            if isFree { return (box, text, true) }
+        }
+        guard room >= 90 else { return nil }
+        return (NSRect(x: left, y: used.minY + origin.y + (used.height - height) / 2, width: min(ceil(textSize.width) + 14, room), height: height), text, false)
+    }
+
+    /// For checks: where the words of each error are ("beside" its line, "below" it, "nowhere"), and whether they are cut.
+    var messagePlacesForChecks: [String] {
+        errorMarks.map { mark in
+            guard let place = messagePlace(mark.message, lineOf: mark.range) else { return "nowhere" }
+            return (place.below ? "below" : "beside") + (place.box.width < ceil(place.text.size().width) + 14 ? ", cut" : "")
+        }
     }
 }
 

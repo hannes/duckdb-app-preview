@@ -167,10 +167,81 @@ extension AskTools: StatementBinder {
             + ". Use the table the question is about (its name says so); a much smaller table with similar columns is usually a selection from it, not the data."
     }
 
-    public func schemaDigest(maxCharacters: Int = 12_000, sampledTables: Int = 16) async -> String {
+    /// A table as the model is told of it: its name, its kind and size, and its first sixty columns with the values seen in them.
+    ///
+    /// `most`: the characters it may take. A table that is longer (nested types of hundreds of fields, comments of
+    /// pages: one such table was longer than the model's context) is told with its types and comments cut, and
+    /// where that is not enough with the columns that fit and the count of the others. A table that fits is told
+    /// whole, as it always was.
+    static func tableLines(_ name: String, _ table: CatalogTable, values: [String: String], most: Int = .max) -> String {
+        func cut(_ text: String, _ length: Int) -> String { text.count > length ? String(text.prefix(length)) + "…" : text }
+        func told(short: Bool) -> [String] {
+            let comment = table.comment.map { short ? cut($0, 120) : $0 }
+            var lines = ["\(name) (\(table.kind.rawValue)" + (table.estimatedRowCount.map { ", about \(Words.compact($0)) rows" } ?? "") + ")" + (comment.map { " -- \($0)" } ?? "")]
+            for column in table.columns.prefix(60) {
+                let type = short ? cut(column.typeName, 60) : column.typeName
+                let comment = column.comment.map { short ? cut($0, 60) : $0 }
+                lines.append("  \(column.name) \(type)" + (comment.map { " -- \($0)" } ?? "") + (values[column.name].map { "  e.g. \($0)" } ?? ""))
+            }
+            return lines
+        }
+        let whole = told(short: false).joined(separator: "\n")
+        guard whole.count > most else { return whole }
+        let lines = told(short: true)
+        var kept = [cut(lines[0], max(most, 200))]
+        var used = kept[0].count
+        for line in lines.dropFirst() {
+            guard used + line.count + 1 <= most else { break }
+            kept.append(line)
+            used += line.count + 1
+        }
+        // (Counted of all its columns, not of the sixty: the statement shows all of them.)
+        let left = table.columns.count - (kept.count - 1)
+        if kept.count < lines.count { kept.append("  and \(Words.count(left)) more columns (see them with DESCRIBE \(name))") }
+        return kept.joined(separator: "\n")
+    }
+
+    /// The tables that are not told with their columns. Their names, all of them where they fit `share` characters
+    /// (that text is as it always was). Where they do not (a database of thousands of tables: the names alone were
+    /// longer than the model's context, and every question ended as too long), the names that fit, how many more
+    /// there are, and how one of those is found: there is no tool that searches the tables, the catalog is asked with a
+    /// statement. A table among them that the question names is told with its columns, so that naming it is enough.
+    static func moreTables(_ rest: [(name: String, table: CatalogTable)], share: Int, question: String) -> [String] {
+        let start = "More tables (ask about them by name): "
+        let all = rest.map(\.name).joined(separator: ", ")
+        guard all.count > share else { return [start + all] }
+        var shown: [String] = []
+        var used = 0
+        for (name, _) in rest {
+            guard used + name.count + 2 <= share else { break }
+            shown.append(name)
+            used += name.count + 2
+        }
+        let more = "and \(Words.count(rest.count - shown.count)) more tables (find one, with its columns, by a word of its name: SELECT table_name, column_name, data_type FROM duckdb_columns() WHERE table_name ILIKE '%word%')"
+        var parts = [start + (shown + [more]).joined(separator: ", ")]
+        let low = question.lowercased()
+        func isPlain(_ character: Character) -> Bool { character.isLetter || character.isNumber || character == "_" }
+        let words = Set(low.split { !isPlain($0) }.map(String.init))
+        guard !words.isEmpty else { return parts }
+        var named: [String] = []
+        var length = 0
+        for (name, table) in rest {
+            let bare = table.name.lowercased()
+            guard words.contains(bare) || (!bare.allSatisfy(isPlain) && bare.count > 2 && low.contains(bare)) else { continue }
+            let text = tableLines(name, table, values: [:], most: max(share / 4, 2_000))
+            // (A question that names many tables, or one of very long columns, does not bring the length back.)
+            guard named.count < 8, length + text.count <= share / 4 || named.isEmpty else { break }
+            named.append(text)
+            length += text.count
+        }
+        if !named.isEmpty { parts.append("Named in the question:\n" + named.joined(separator: "\n\n")) }
+        return parts
+    }
+
+    public func schemaDigest(maxCharacters: Int = 12_000, sampledTables: Int = 16, question: String = "") async -> String {
         let all = (try? await instanceCatalog()) ?? .empty
         var parts: [String] = []
-        var names: [String] = []
+        var rest: [(name: String, table: CatalogTable)] = []
         var used = 0, sampled = 0
         var sizes: [(name: String, rows: Int)] = []
         func samples(_ source: String, _ columns: [String]) async -> [String: String] {
@@ -200,13 +271,11 @@ extension AskTools: StatementBinder {
                 for table in schema.tables {
                     let name = qualifiedName(database, schema, table)
                     if let rows = table.estimatedRowCount { sizes.append((name, Int(rows))) }
-                    guard used < maxCharacters else { names.append(name); continue }
+                    guard used < maxCharacters else { rest.append((name, table)); continue }
                     let values = await samples(name, table.columns.map(\.name))
-                    var lines = ["\(name) (\(table.kind.rawValue)" + (table.estimatedRowCount.map { ", about \(Words.compact($0)) rows" } ?? "") + ")" + (table.comment.map { " -- \($0)" } ?? "")]
-                    for column in table.columns.prefix(60) {
-                        lines.append("  \(column.name) \(column.typeName)" + (column.comment.map { " -- \($0)" } ?? "") + (values[column.name].map { "  e.g. \($0)" } ?? ""))
-                    }
-                    let text = lines.joined(separator: "\n")
+                    // (One table does not take more than what is left, or a quarter where less than that is left: a
+                    // database that fits is told as it always was, one table of very long types is cut.)
+                    let text = Self.tableLines(name, table, values: values, most: max(maxCharacters - used, maxCharacters / 4, 2_000))
                     used += text.count
                     parts.append(text)
                 }
@@ -224,7 +293,7 @@ extension AskTools: StatementBinder {
             }
             parts.append(lines.joined(separator: "\n"))
         }
-        if !names.isEmpty { parts.append("More tables (ask about them by name): " + names.joined(separator: ", ")) }
+        if !rest.isEmpty { parts += Self.moreTables(rest, share: maxCharacters / 2, question: question) }
         if parts.isEmpty { return "There are no tables and no files to query." }
         if let overview = AskTools.tableOverview(sizes) { parts.insert(overview, at: 0) }
         return parts.joined(separator: "\n\n")

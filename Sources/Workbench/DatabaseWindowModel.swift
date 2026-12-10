@@ -34,6 +34,15 @@ public final class DatabaseWindowModel {
     public let resultBudget = ResultBudget()
     /// Where kept results survive a relaunch; `nil` (today, and with "Keep results between
     /// launches" off) they live as long as the instance. Set before `open`.
+    /// The tab an earlier result belongs to; `nil` when it is in none of the window's (its tab was closed).
+    public func tab(owning entry: ResultEntry) -> QueryTabModel? {
+        tabs.first { $0.history.entries.contains { $0 === entry } }
+    }
+    /// Pins or unpins it in its own tab. False: refused (`ResultHistory.pinRefusal`); `nil`: it belongs to no tab.
+    @discardableResult
+    public func setPinned(_ entry: ResultEntry, _ pinned: Bool) -> Bool? { tab(owning: entry)?.history.setPinned(entry, pinned) }
+    public func remove(_ entry: ResultEntry) { tab(owning: entry)?.history.remove(entry) }
+
     public var resultPersistence: ResultPersisting? { didSet { for tab in tabs { tab.history.use(resultPersistence, tabID: tab.id) } } }
     /// The key of this window's workspace in a persistent result store: the same as that of
     /// its tabs' file, so a scratch window finds the results of its slot again.
@@ -130,6 +139,8 @@ public final class DatabaseWindowModel {
     /// The sidebar's open rows and selection, kept with the tabs (the view reads and writes them).
     public var sidebarExpanded: [[String]]? { didSet { if sidebarExpanded != oldValue { scheduleSave() } } }
     public var sidebarSelection: [String]? { didSet { if sidebarSelection != oldValue { scheduleSave() } } }
+    /// Whether the sidebar has opened the database of the files' views by itself (`FileViewsReveal`), kept with the tabs.
+    public internal(set) var fileViewsReveal = FileViewsReveal()
 
     private let store: TabStore?
     private var storeKey: String?
@@ -240,6 +251,7 @@ public final class DatabaseWindowModel {
             for tab in tabs { tab.attach(try instance.newSession()) }
             if let makeResultPersistence { resultPersistence = makeResultPersistence(instance) }
             for conversation in conversations { conversation.attach(instance, syntax: engine.syntax, persistence: resultPersistence) }
+            for tab in tabs { tab.restoreSavedCards(kept: resultPersistence != nil) }
             // What the tabs kept in an earlier session comes back into their stacks.
             if let records = await resultPersistence?.persistedResults() {
                 guard generation == openGeneration else { return }
@@ -563,6 +575,7 @@ public final class DatabaseWindowModel {
             instanceState = saved.instanceState ?? Self.state(fromLegacy: saved.attachments ?? [])
             sidebarExpanded = saved.sidebarExpanded
             sidebarSelection = saved.sidebarSelection
+            fileViewsReveal = FileViewsReveal(restoring: saved.sidebarFilesOpened)
             restoreConversations(saved)
         } else {
             tabs = [QueryTabModel(number: 1)]
@@ -676,6 +689,7 @@ public final class DatabaseWindowModel {
         state.instanceState = instanceState
         state.sidebarExpanded = sidebarExpanded
         state.sidebarSelection = sidebarSelection
+        state.sidebarFilesOpened = fileViewsReveal.kept
         persistConversations(into: &state)
         return state
     }

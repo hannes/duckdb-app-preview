@@ -9,11 +9,22 @@
 //                                             install, load and change settings, and says whether anything happened
 //                                             (a file made, the locked database changed), then runs each on the locked
 //                                             database itself and says what DuckDB refuses
-//   quicklook-check --render <file> <out.png> [--dark] [--width n] [--height n]
+//   quicklook-check --db-lockdown             the database preview: makes a DuckDB and a SQLite file with views, a
+//                                             trigger, a virtual table and columns that fail when they are computed,
+//                                             previews both, runs on their locked connections everything that must
+//                                             be refused, and says whether a file changed or was made
+//   quicklook-check --db-damage <n> [seed]    damages copies of both files at random, n times each, and previews
+//                                             every one: no crash, no hang, memory bounded
+//   quicklook-check --hold <file.duckdb> <s>  opens a DuckDB database for writing and keeps it open for s seconds
+//                                             (another program that has the file, for the tests)
+//   quicklook-check --render <file> <out.png> [--dark] [--width n] [--height n] [--select n]
+//                                             the preview as a picture; --select n: of a database, with the n-th
+//                                             table or view of its list chosen (from 0)
 //
 // Exit status 1 when a check fails. Scratch folders go to $QUICKLOOK_CHECK_SCRATCH or the
 // temporary directory.
 import AppKit
+import DatabasePreview
 import Foundation
 import ParquetPreview
 import PreviewSupport
@@ -24,7 +35,7 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 let scratch = ProcessInfo.processInfo.environment["QUICKLOOK_CHECK_SCRATCH"].map { URL(fileURLWithPath: $0) } ?? ParquetPreviewViewController.scratchRoot
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: quicklook-check <file> | --lockdown <file.parquet> | --sql-lockdown | --render <file> <out.png> [--dark] [--width n] [--height n]\n".utf8))
+    FileHandle.standardError.write(Data("usage: quicklook-check <file> | --lockdown <file.parquet> | --sql-lockdown | --db-lockdown | --db-damage <n> [seed] | --hold <file.duckdb> <seconds> | --guard <megabytes> <seconds> <linger> <file> | --render <file> <out.png> [--dark] [--width n] [--height n] [--select n]\n".utf8))
     exit(2)
 }
 
@@ -153,15 +164,42 @@ case "--sql-lockdown":
         print("the check could not be set up: \(error.localizedDescription)")
         exit(1)
     }
+case "--db-lockdown":
+    guard arguments.count == 1 else { usage() }
+    let failed = DatabaseChecks.lockdown(scratch: scratch, unregistered: unregistered)
+    for line in failed { print("FAILED: \(line)") }
+    if !failed.isEmpty { print("NOT LOCKED DOWN") }
+    exit(failed.isEmpty ? 0 : 1)
+case "--db-damage":
+    guard arguments.count == 2 || arguments.count == 3, let rounds = Int(arguments[1]), rounds > 0 else { usage() }
+    let seed = arguments.count == 3 ? UInt64(arguments[2]) ?? 1 : UInt64(Date().timeIntervalSince1970)
+    print("seed \(seed)")
+    let failed = DatabaseChecks.damage(rounds: rounds, seed: seed, scratch: scratch)
+    for line in failed { print("FAILED: \(line)") }
+    print(failed.isEmpty ? "Database preview: every damaged file ended in a preview or a sentence" : "DAMAGE NOT HANDLED")
+    exit(failed.isEmpty ? 0 : 1)
+case "--hold":
+    guard arguments.count == 3, let seconds = Double(arguments[2]) else { usage() }
+    switch PreviewConnection.open(path: arguments[1], settings: []) {
+    case .failure(let failed): print(failed.message); exit(1)
+    case .success(let connection):
+        print("holding")
+        fflush(stdout)
+        Thread.sleep(forTimeInterval: seconds)
+        connection.close()
+        exit(0)
+    }
 case "--render":
     guard arguments.count >= 3 else { usage() }
     var width = 900.0, height = 560.0, dark = false
+    var select: Int?
     var index = 3
     while index < arguments.count {
         switch arguments[index] {
         case "--dark": dark = true
         case "--width": index += 1; width = index < arguments.count ? Double(arguments[index]) ?? width : width
         case "--height": index += 1; height = index < arguments.count ? Double(arguments[index]) ?? height : height
+        case "--select": index += 1; select = index < arguments.count ? Int(arguments[index]) : nil
         default: usage()
         }
         index += 1
@@ -176,6 +214,18 @@ case "--render":
         let controller = ParquetPreviewViewController()
         controller.show(ParquetPreview.read(file, scratchRoot: scratch))
         png = controller.png(size: size, appearance: appearance)
+    case .database:
+        let controller = DatabasePreviewViewController()
+        controller.scratchRoot = scratch
+        controller.readsInline = true
+        let outcome = DatabasePreview.read(file, scratchRoot: scratch)
+        var definition: Result<SQLPreviewDocument, SQLPreviewError>?
+        if case .success(let document) = outcome, let selected = document.selected, document.table == nil, let text = document.summary.entries[selected].definition {
+            definition = SQLPreview.read(text: text)
+        }
+        controller.show(outcome, file: file, definition: definition)
+        if let select { controller.choose(select) }
+        png = controller.png(size: size, appearance: appearance)
     case .sql:
         let controller = SQLPreviewViewController()
         controller.show(SQLPreview.read(file), name: file.lastPathComponent)
@@ -184,6 +234,50 @@ case "--render":
     guard let png else { print("no picture"); exit(1) }
     try png.write(to: URL(fileURLWithPath: arguments[2]))
     print("wrote \(arguments[2])")
+case "--guard":
+    // A file read as a preview reads it, in a process that is watched as the extension's is (PreviewGuard), with a
+    // footprint of `megabytes` at most, `seconds` for the reading (and as long again for its caller's wait) and
+    // `linger` seconds after that. Ends with 0 and what the reading gave; or is ended by the guard, with 75 for
+    // the memory and 76 for the time, as the extension's process is ended (which leaves with 0).
+    guard arguments.count == 5, let megabytes = Int(arguments[1]), megabytes > 0, let seconds = Double(arguments[2]), seconds > 0, let linger = Double(arguments[3]), linger >= 0 else { usage() }
+    let file = URL(fileURLWithPath: arguments[4])
+    let began = Date()
+    PreviewGuard.install(.init(footprintBytes: megabytes << 20, lingerSeconds: linger) { reason in
+        print("guard: the process is ended for its \(reason.rawValue), with \(PreviewGuard.footprint() >> 20) MB after \(Int(Date().timeIntervalSince(began) * 1000)) ms")
+        fflush(stdout)
+        _exit(reason == .memory ? 75 : 76)
+    })
+    switch PreviewKind.of(file) {
+    case .parquet:
+        var limits = ParquetPreviewLimits()
+        limits.seconds = seconds
+        limits.graceSeconds = seconds
+        switch ParquetPreview.read(file, scratchRoot: scratch, limits: limits) {
+        case .success(let table): print("table: \(table.rows.count) rows read")
+        case .failure(let error): print("sentence: \(error.sentence)")
+        }
+    case .database:
+        var limits = DatabasePreviewLimits()
+        limits.seconds = seconds
+        limits.graceSeconds = seconds
+        switch DatabasePreview.read(file, scratchRoot: scratch, limits: limits) {
+        case .success(let document): print("database: \(document.summary.tableCount) tables, \(document.table?.rows.count ?? 0) rows read")
+        case .failure(let error): print("sentence: \(error.sentence)")
+        }
+    case .sql:
+        var limits = SQLPreviewLimits()
+        limits.seconds = seconds
+        limits.graceSeconds = seconds
+        switch SQLPreview.read(file, limits: limits) {
+        case .success(let document): print("text: \(document.lines) lines, \(String(describing: document.layout))")
+        case .failure(let error): print("sentence: \(error.sentence)")
+        }
+    }
+    // (A reading whose caller gave up may still be running: the process stays for the time it is left, as the extension's does.)
+    fflush(stdout)
+    let latest = Date().addingTimeInterval(seconds * 2 + linger + 0.5)
+    while PreviewGuard.isReading, Date() < latest { Thread.sleep(forTimeInterval: 0.02) }
+    print("guard: the process was left alone, with \(PreviewGuard.footprint() >> 20) MB")
 default:
     guard arguments.count == 1 else { usage() }
     let file = URL(fileURLWithPath: first)
@@ -191,7 +285,31 @@ default:
     case .parquet:
         switch ParquetPreview.read(file, scratchRoot: scratch) {
         case .success(let table):
-            print("table: \(table.rows.count) rows read, \(table.columns.count) of \(table.columnCount) columns, \(table.rowCount.map(String.init) ?? "?") rows in the file, \(Int(table.seconds * 1000)) ms")
+            print("table: \(table.rows.count) rows read, \(table.columns.count) of \(table.columnCount) columns, \(table.rowCount.map(String.init) ?? "?") rows in the file\(table.tooLarge.isEmpty ? "" : ", \(table.tooLarge.count) too large to show"), \(Int(table.seconds * 1000)) ms")
+        case .failure(let error):
+            print("sentence: \(error.sentence)")
+        }
+    case .database:
+        switch DatabasePreview.read(file, scratchRoot: scratch) {
+        case .success(let document):
+            let summary = document.summary
+            print("database: \(summary.facts.joined(separator: ", ")); \(summary.tableCount) tables, \(summary.viewCount) views, \(summary.indexCount) indexes, \(Int(document.seconds * 1000)) ms")
+            for other in summary.others { print("  \(other.count) \(other.label): \(other.names.joined(separator: ", "))") }
+            for note in summary.notes { print("  note: \(note)") }
+            for (index, entry) in summary.entries.prefix(40).enumerated() {
+                let rows = entry.rows.map { "\(entry.rowsAreEstimated ? "~" : "")\($0) rows" } ?? "-"
+                print("  \(index == document.selected ? ">" : " ") \(entry.kind.rawValue) \(entry.schema.isEmpty ? "" : entry.schema + ".")\(entry.name)  \(rows)\(entry.definition.map { "  [" + firstLine($0) + "]" } ?? "")")
+            }
+            if summary.entries.count > 40 { print("  ... \(summary.entries.count - 40) more listed") }
+            if let table = document.table {
+                for column in table.columns.prefix(30) { print("    \(column.name)  \(column.type)  \(column.attributes.joined(separator: ", "))") }
+                if table.columnCount > 30 { print("    ... \(table.columnCount) columns") }
+                for index in table.indexes { print("    index \(index.name) \(index.columns)\(index.isUnique ? " unique" : "")") }
+                for line in table.constraints { print("    \(line)") }
+                if let problem = table.rowsProblem { print("    rows: \(problem)") }
+                print("    \(table.rows.count) rows read, \(table.shown.count) columns, \(table.tooLarge.count) cells too large")
+                for row in table.rows.prefix(5) { print("    | " + row.map { String(($0 ?? "NULL").prefix(40)) }.joined(separator: " | ")) }
+            }
         case .failure(let error):
             print("sentence: \(error.sentence)")
         }

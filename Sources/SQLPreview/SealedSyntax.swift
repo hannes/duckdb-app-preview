@@ -265,7 +265,8 @@ final class SealedSyntax: SQLSyntax, @unchecked Sendable {
     }
 
     func semanticTokens(in text: String) -> [SemanticToken] {
-        guard let rows = fixed("SELECT start::VARCHAR, token_type, word FROM sql_tokenize(?) ORDER BY start", text), !rows.isEmpty else { return [] }
+        // (Nested deeper than the grammar answers about in time, which no interrupt ends: not asked, GrammarReach.)
+        guard GrammarReach.isWithin(text), let rows = fixed("SELECT start::VARCHAR, token_type, word FROM sql_tokenize(?) ORDER BY start", text), !rows.isEmpty else { return [] }
         let map = Offsets(text)
         return rows.compactMap { row in
             guard row.count == 3, let start = row[0].flatMap({ Int($0) }), let type = row[1], let word = row[2] else { return nil }

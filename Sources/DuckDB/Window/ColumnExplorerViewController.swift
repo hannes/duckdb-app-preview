@@ -175,6 +175,12 @@ final class ColumnExplorerViewController: NSViewController, NSTableViewDataSourc
         if let column, cards.indices.contains(column) { tableView.scrollRowToVisible(column) }
     }
 
+    /// For pictures and their checks: what the cards on screen say, each in the words it has for somebody who cannot see it.
+    var cardTextsForShots: [String] {
+        let rows = tableView.rows(in: tableView.visibleRect)
+        return (rows.location..<rows.location + rows.length).compactMap { (tableView.view(atColumn: 0, row: $0, makeIfNecessary: false) as? ColumnCardView)?.accessibilityLabel() }
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { cards.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {

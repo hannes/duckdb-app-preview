@@ -7,6 +7,7 @@
 // on screen as plain text: `stringValue` of labels and attributed strings made here from
 // plain strings. Nothing of it is parsed as markup, opened, or run.
 import AppKit
+import DatabasePreview
 import ParquetPreview
 import PreviewSupport
 
@@ -129,11 +130,15 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
         return text
     }
 
+    /// What stands in the cells of a column whose values could not be read within the memory
+    /// a preview has.
+    nonisolated static let tooLargeText = "too large to show"
+
     /// Wide enough for the header and for the widest of the first rows, within bounds.
     static func width(of column: Int, in result: ParquetPreviewTable, header: NSAttributedString, font: NSFont) -> CGFloat {
         var longest = ""
         for row in result.rows.prefix(100) {
-            let text = row[column] ?? "NULL"
+            let text = row[column] ?? (result.tooLarge.contains(column) ? tooLargeText : "NULL")
             if text.utf16.count > longest.utf16.count { longest = text }
         }
         let sample = longest.count > 60 ? String(longest.prefix(60)) : longest
@@ -151,6 +156,7 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
         parts.append(ByteCountFormatter.string(fromByteCount: Int64(result.fileSize), countStyle: .file))
         if let rows = result.rowCount, rows > result.rows.count { parts.append("the first \(number(result.rows.count)) rows") }
         if result.columnCount > result.columns.count { parts.append("the first \(number(result.columns.count)) columns") }
+        if !result.tooLarge.isEmpty { parts.append(result.tooLarge.count == 1 ? "1 column too large to show" : "\(number(result.tooLarge.count)) columns too large to show") }
         return parts.joined(separator: " · ")
     }
 
@@ -172,7 +178,7 @@ open class ParquetPreviewViewController: NSViewController, NSTableViewDataSource
             return field
         }()
         let text = shown.rows[row][column]
-        field.stringValue = text ?? "NULL"
+        field.stringValue = text ?? (shown.tooLarge.contains(column) ? Self.tooLargeText : "NULL")
         field.textColor = text == nil ? .tertiaryLabelColor : .labelColor
         field.alignment = shown.columns[column].isNumber ? .right : .left
         return field
@@ -223,11 +229,12 @@ final class Backdrop: NSView {
     }
 }
 
-/// Which of the two previews a file gets. By what it is, not by what it is called: a Parquet
-/// file begins with the four bytes "PAR1". A file that is only called one gets the Parquet
+/// Which of the previews a file gets. By what it is, not by what it is called: a Parquet
+/// file begins with the four bytes "PAR1", a SQLite database with "SQLite format 3", a DuckDB
+/// database has "DUCK" after its checksum. A file that is only called one of them gets that
 /// preview too, which then says that it cannot be read. Everything else is shown as SQL text.
 public enum PreviewKind: Sendable, Equatable {
-    case parquet, sql
+    case parquet, database, sql
 
     public static func of(_ file: URL) -> PreviewKind {
         // (Opened so that something that is not a file, a pipe for one, does not make this wait.)
@@ -238,6 +245,9 @@ public enum PreviewKind: Sendable, Equatable {
             var magic = [UInt8](repeating: 0, count: 4)
             if fstat(descriptor, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG, read(descriptor, &magic, 4) == 4, magic == Array("PAR1".utf8) { return .parquet }
         }
-        return file.pathExtension.lowercased() == "parquet" ? .parquet : .sql
+        if DatabaseKind.of(file) != nil { return .database }
+        let ending = file.pathExtension.lowercased()
+        if ending == "parquet" { return .parquet }
+        return DatabaseKind.endings.contains(ending) ? .database : .sql
     }
 }

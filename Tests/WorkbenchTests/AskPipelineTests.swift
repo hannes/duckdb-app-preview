@@ -54,6 +54,103 @@ private func shop(_ scratch: QAScratch, _ location: DatabaseLocation = .memory, 
         #expect(AskTools.localNotationHint(["name": ["a,b", "c", "d"], "code": ["1.2", "3.4", "5.6"]], source: "'x.csv'") == nil)
     }
 
+    /// What the person did to a turn's views (rows of a step opened, a statement folded, a grid scrolled, selected in
+    /// and sized) is kept with the turn, says nothing to the views, and is written and read with the conversation.
+    @Test func howATurnsViewsWereLeftIsKeptWithTheTurn() async throws {
+        let (_, window) = try await mockWindow()
+        let (ask, _) = asking(window)
+        let id = try #require(ask.ask("What is our revenue by country?"))
+        await ask.waitUntilIdle()
+        #expect(ask.turns[0].viewState == nil)
+        var said = 0
+        ask.onChange = { _ in said += 1 }
+        ask.setRowsOpen(true, ofStep: "s1", in: id)
+        ask.setRowsOpen(true, ofStep: "s2", in: id)
+        ask.setRowsOpen(false, ofStep: "s1", in: id)
+        ask.setStatementShown(false, of: "r1", in: id)
+        let grid = AskGridState(x: 140, y: 210, selection: GridSelection(anchor: GridCell(row: 20, column: 1), focus: GridCell(row: 22, column: 0)), widths: [0: 350, 1: 420])
+        ask.keepGrids(["r1": grid, "r1#2": AskGridState(y: 12)], of: id)
+        let state = try #require(ask.turns[0].viewState)
+        #expect(state.openRows == ["s2"] && state.statements == ["r1": false] && state.grids?["r1"] == grid && said == 0)
+        #expect(grid.gridSelection == GridSelection(anchor: GridCell(row: 20, column: 1), focus: GridCell(row: 22, column: 0)) && !grid.isUntouched && AskGridState().isUntouched)
+        let read = try JSONDecoder().decode(AskTurn.self, from: JSONEncoder().encode(ask.turns[0]))
+        #expect(read.viewState == state)
+        // Nothing left of it: the turn is as one that was never touched (and a turn written before this was kept reads as that).
+        ask.setRowsOpen(false, ofStep: "s2", in: id)
+        ask.keepGrids([:], of: id)
+        #expect(ask.turns[0].viewState?.statements == ["r1": false] && ask.turns[0].viewState?.grids == nil && ask.turns[0].viewState?.openRows == nil)
+        ask.keepGrids(["r1": grid], of: UUID())
+        #expect(ask.turns[0].viewState?.grids == nil)
+        var old = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(ask.turns[0])) as? [String: Any])
+        old["viewState"] = nil
+        #expect(try JSONDecoder().decode(AskTurn.self, from: JSONSerialization.data(withJSONObject: old)).viewState == nil)
+    }
+
+    /// The grids of turns whose views are live are known only to those views: they are asked when the conversation is
+    /// written, so that a conversation that is closed, switched away from or written at the app's end keeps them too.
+    @Test func theGridsOfLiveViewsAreKeptWhenTheConversationIsWrittenOrClosed() async throws {
+        let (_, window) = try await mockWindow()
+        let (ask, _) = asking(window)
+        let id = try #require(ask.ask("What is our revenue by country?"))
+        await ask.waitUntilIdle()
+        var grid = AskGridState(x: 140, y: 210, widths: [0: 350])
+        var asked = 0
+        ask.liveGrids = { asked += 1; return [id: ["r1": grid], UUID(): ["r1": grid]] }
+        var said = 0
+        ask.onChange = { _ in said += 1 }
+        #expect(ask.persisted.turns[0].viewState?.grids == ["r1": grid] && ask.turns[0].viewState?.grids == ["r1": grid] && asked == 1 && said == 0)
+        // (As the views have it now: also when that is less than was kept.)
+        grid = AskGridState(y: 12)
+        #expect(ask.persisted.turns[0].viewState?.grids == ["r1": grid])
+        // A second conversation in front, this one closed: it is kept as its views had it, and comes back so.
+        grid = AskGridState(x: 5, y: 77)
+        window.newConversation()
+        let index = try #require(window.conversations.firstIndex { $0 === ask })
+        #expect(window.closeConversation(at: index))
+        #expect(window.closedConversations.last?.turns.first?.viewState?.grids == ["r1": grid])
+        let back = try #require(window.reopenClosedConversation())
+        #expect(back.turns.first?.viewState?.grids == ["r1": grid])
+        // Closed, it asks no views any more.
+        let before = asked
+        _ = ask.persisted
+        #expect(asked == before)
+    }
+
+    /// Another model is chosen, and the answering one removed, while an answer is being written: the answer is
+    /// finished by the model that began it and says so; the next question goes to the model that is chosen then.
+    @Test func choosingAnotherModelDuringAnAnswerLeavesThatAnswerToItsModel() async throws {
+        let (_, window) = try await mockWindow()
+        let library = MockModelLibrary(physicalMemory: 16 << 30, ready: ["slide-rule-12b", "abacus-4b"])
+        let assistant = MockAssistant.demo(library: library, pace: 0.02)
+        let setup = ModelSetupModel(library: library, settings: AskSettings(store: MemoryDefaults()))
+        await setup.reload()
+        setup.start()
+        let ask = window.ask
+        ask.assistant = assistant
+        ask.knowledge = InMemoryKnowledgeSource()
+        ask.model = { [weak setup] in setup?.activeModel }
+        #expect(setup.activeModel?.id == "slide-rule-12b")
+        let first = try #require(ask.ask("What is our revenue by country?"))
+        for _ in 0..<400 where !ask.isRunning || ask.turns.first?.steps.isEmpty != false { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(ask.isRunning)
+        setup.choose("abacus-4b")
+        await setup.delete("slide-rule-12b")
+        #expect(setup.activeModel?.id == "abacus-4b")
+        await ask.waitUntilIdle()
+        let answered = try #require(ask.turns.first { $0.id == first })
+        #expect(answered.state != .failed && answered.state != .running && answered.model == "Slide Rule 12B", "\(answered.state) \(answered.failure ?? "") \(answered.model ?? "")")
+        _ = try #require(ask.ask("And by month?"))
+        await ask.waitUntilIdle()
+        #expect(ask.turns.last?.model == "Abacus 4B" && ask.turns.last?.state != .failed, "\(ask.turns.last?.failure ?? "")")
+        // The last model goes while nothing runs: the next question says that there is none, and is not sent.
+        await setup.delete("abacus-4b")
+        for _ in 0..<200 where setup.activeModel != nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let sent = assistant.requests.count
+        _ = try #require(ask.ask("And by year?"))
+        await ask.waitUntilIdle()
+        #expect(ask.turns.last?.failureKind == "noModel" && assistant.requests.count == sent)
+    }
+
     @Test func aQuestionBecomesAStatementAndItsResult() async throws {
         let (_, window) = try await mockWindow()
         let (ask, assistant) = asking(window)

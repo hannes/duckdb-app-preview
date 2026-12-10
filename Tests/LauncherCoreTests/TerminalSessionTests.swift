@@ -148,11 +148,14 @@ private func plain(_ text: String) -> String {
     }
 
     @Test func itHasARealTerminalOnAllThree() throws {
-        let session = try Session(sh: "test -t 0 && test -t 1 && test -t 2 && echo all-three; tty")
+        // (Not `tty`: it looks its terminal up by name in /dev, and while other programs open and close terminals
+        // that look-up fails now and then, "not a tty" on a terminal: seen once in the whole suite, and in 22 of 9,000
+        // plain forkpty starts with six processes doing the same. What the terminal itself answers does not.)
+        let session = try Session(sh: "test -t 0 && test -t 1 && test -t 2 && echo all-three; stty size")
         #expect(session.waitForEnd() == .exited(0))
         let lines = session.output.components(separatedBy: "\r\n")
         #expect(lines.first == "all-three")
-        #expect(lines.count > 1 && lines[1].hasPrefix("/dev/ttys"))
+        #expect(lines.count > 1 && lines[1] == "36 120")
     }
 
     /// Not through a shell: a shell may take the terminal for itself, which would hide a
@@ -473,6 +476,40 @@ private func plain(_ text: String) -> String {
             }
         }
         #expect(results.problems.isEmpty, "\(results.problems)")
+    }
+
+    /// While other programs (or other threads) open and close terminals, the system now and then fails to make a
+    /// new one, with a code that is no error number (-6), and makes it when asked again: a program is started all
+    /// the same. (Seen: 64 of 9,000 starts with six processes at it, 8 of 1,500 with twelve threads.)
+    @Test func aTerminalThatTheSystemFailsToMakeIsAskedForAgain() throws {
+        final class Busy: @unchecked Sendable {
+            private let lock = NSLock()
+            private var over = false
+            var isOver: Bool { lock.withLock { over } }
+            func end() { lock.withLock { over = true } }
+        }
+        let busy = Busy()
+        let others = DispatchGroup()
+        for _ in 0..<12 {
+            DispatchQueue.global().async(group: others) {
+                while !busy.isOver {
+                    var primary: Int32 = -1, secondary: Int32 = -1
+                    if openpty(&primary, &secondary, nil, nil, nil) == 0 { close(secondary); close(primary) }
+                }
+            }
+        }
+        var problems: [String] = []
+        for round in 0..<200 where problems.count < 5 {
+            do {
+                let session = try Session("/usr/bin/true")
+                if session.waitForEnd() != .exited(0) { problems.append("\(round): ended \(String(describing: session.ending))") }
+            } catch {
+                problems.append("\(round): \(error)")
+            }
+        }
+        busy.end()
+        others.wait()
+        #expect(problems.isEmpty, "\(problems)")
     }
 
     @Test func manyInARowLeaveNoDescriptorsBehind() throws {

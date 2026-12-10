@@ -41,14 +41,17 @@ DuckDB.app/Contents/
   Frameworks/libduckdb-app.dylib  DuckDB itself, once (universal): the engine of the app's own
                                   windows, with httpfs and full-text search linked in; the app's
                                   executable and the Quick Look extension load it
-  PlugIns/QuickLook.appex         the Quick Look previews of Parquet and SQL files: an app
-                                  extension, sandboxed, with entitlements of its own
+  PlugIns/QuickLook.appex         the Quick Look previews of Parquet, SQL and database files:
+                                  an app extension, sandboxed, with entitlements of its own
   Resources/AppIcon.icns          the DuckDB mark on a charcoal macOS icon tile (drawing: AppIcon.svg)
   Resources/duckdb-source.json    which DuckDB this is: version, download URL, SHA-256
   Resources/Licenses/             DuckDB's, Sparkle's and SwiftTerm's licences (all MIT)
 ```
 
 Two dependencies, both pinned to an exact version in `Package.swift`: Sparkle and SwiftTerm.
+(The Quick Look extension also uses SQLite, the one that is part of macOS,
+`/usr/lib/libsqlite3.dylib`: a library of the system like libc++, not a package, and not in
+the bundle.)
 
 The CLI is in `Contents/Helpers`, not in `Contents/MacOS`: Mac volumes are usually
 case-insensitive, and `duckdb` next to the app's executable `DuckDB` would be the same file
@@ -640,10 +643,23 @@ Space in the Finder shows
   are still coloured. Of a large file the first 256 KB and 5,000 lines are shown, and the
   header says so. Formatting and colouring get two seconds; after that the text is shown as
   written, and if DuckDB does not come back at all, without colours. A file that is not text
-  (a zero byte in it, or neither UTF-8 nor UTF-16 with a byte order mark) shows a sentence.
+  (a zero byte in it, or neither UTF-8 nor UTF-16 with a byte order mark) shows a sentence;
+- for a **DuckDB or SQLite database file** its structure and some rows. A first line: the
+  file's name, what it is (DuckDB with the storage version and the DuckDB that wrote it;
+  SQLite with page size, text encoding, journal mode, and `user_version` and
+  `application_id` when set), its size and the number of schemas, tables and views; a second
+  line with the number of indexes and the sequences, macros, types (DuckDB) and triggers
+  (SQLite) by name, and notes. At the left the tables and views in a list, under their
+  schemas when there is more than `main`, each with its row count; at the right, for the one
+  chosen, its columns (name, type, primary key, not null, unique, default, generated), its
+  indexes and foreign keys, and its first 100 rows in the table view of the Parquet preview.
+  A view (and a SQLite virtual table) shows its statement, drawn by the SQL preview, and is
+  never run. Shown first is the table with the most rows when every count is known,
+  otherwise the first table. A blob is shown as its size and first 16 bytes in hex.
 
-**The targets.** `PreviewSupport`, `ParquetPreview`, `SQLPreview` (the reading; no AppKit),
-`QuickLookViews` (the two views), `QuickLookPreview` (the extension's executable: no `main`,
+**The targets.** `PreviewSupport`, `ParquetPreview`, `SQLPreview`, `DatabasePreview` (the
+reading; no AppKit), `CPreviewSQLite` (the system's SQLite for Swift),
+`QuickLookViews` (the three views), `QuickLookPreview` (the extension's executable: no `main`,
 its entry point is `NSExtensionMain`, a linker flag in `Package.swift`) and `quicklook-check`
 (the same reading as a command-line program). SwiftPM alone builds the executable;
 `scripts/build-app.sh` makes the `.appex` around it from `Resources/QuickLook-Info.plist`,
@@ -683,7 +699,62 @@ pressed Space.
   line and goes nowhere else. Direction overrides in the text (which can make a line read in
   another order than it is written in) are shown as replacement characters.
 
-**The checks.** `swift test --filter QuickLookTests` has the tests of both previews, among
+- Database files: what a file is, is read from its first bytes ("SQLite format 3" at the
+  start; "DUCK" at offset 8), never from its name; anything else shows "not a DuckDB or
+  SQLite database".
+  - **DuckDB**: the file is opened by the one DuckDB as a read-only database, through a
+    symbolic link of the preview's own (so the catalog is always called `preview` and the
+    file's name never reaches DuckDB), with no temporary directory, no installing or loading
+    of extensions, 512 MB and two threads; the first two statements turn external access off
+    and lock the configuration (DuckDB then allows itself the file and its write-ahead log
+    and nothing else). The structure comes from the catalog functions; row counts are the
+    catalog's estimates, nothing is counted. Rows come from one fixed statement with the
+    quoted name as a bound value, values cast to text and cut by DuckDB; a name that is not
+    a table in the catalog is refused, so a view's query never runs; generated columns are
+    listed and not computed. Five seconds, then an interrupt.
+    A write-ahead log beside the file is replayed in memory (the file and the log stay as
+    they are, byte for byte). Where the log may not be read (the sandbox grants the one
+    file), the file alone is shown through a clone of it in the scratch folder, with a note
+    that it is the state of the last checkpoint. A file another program has open for writing
+    says "open in another program" at once; an encrypted one says so; one of a storage
+    version this DuckDB does not read says which version it has and which are read.
+  - **SQLite**: the system's library, never DuckDB. `file:` URI with `mode=ro&immutable=1`
+    (no lock taken, no journal or log read or made: a file in WAL mode shows the state of
+    the main file, with a note when a log is beside it); defensive mode on; trusted schema,
+    views, triggers, double-quoted strings, extension loading and the FTS tokenizer hook
+    off; every virtual-table module dropped; no attaching; limits on lengths; an authorizer
+    that allows SELECT, reading columns, four pragmas and six built-in functions and denies
+    everything else; no memory mapping; a progress handler as the time limit. The structure
+    comes from the schema table and pragmas; a malformed entry in the schema is skipped.
+    Rows are counted (SQLite keeps no count) only within a quarter of a second for the whole
+    file, ended by an interrupt: 20 million narrow rows took 58 ms, 1.5 million rows of 1 KB
+    229 ms, so small and narrow tables have a count and a large wide one has none. Nothing
+    else reads more than the first rows of the chosen table. Stored generated columns are
+    read; virtual ones are listed and not computed.
+  Selecting another table opens the file again: nothing stays open while a preview shows.
+  Older systems: the app runs on macOS 13 and later, whose SQLite is older than this Mac's
+  (by the marks in the SDK's `sqlite3.h`, macOS 13 has SQLite 3.37 to 3.39, and macOS 14
+  has 3.40 or later only from 14.2). Everything the reader uses is in SQLite 3.31 or
+  earlier (the head comment of `SQLiteFileReader.swift` lists each with its version), with
+  one exception, `octet_length()` of 3.43, which tells a value's size without reading it.
+  Which of the two is used is decided when the file is opened, by
+  `sqlite3_libversion_number()`: an older library is never given a statement with
+  `octet_length`, and `length()` stands in. The preview is the same but for one case: a
+  table with a text value over 4 MB in its first 100 rows shows "a value in them is too
+  large" in place of its rows (its columns and the rest stay), where a newer library shows
+  the rows with that one cell left out. A blob of any size is no trouble on either. A
+  library that did not know one of the safety settings would give a sentence and no
+  preview; none of macOS 13 or later is such a library.
+
+**The checks.** `quicklook-check --db-lockdown` (in every build) makes a DuckDB and a SQLite
+file with views, a trigger, a virtual table and computed columns that would leave a mark if
+they ran, previews both, and then runs two lists of statements (writing, attaching, reading
+other files, loading, changing settings) on the previews' own connections: each must be
+refused, no file may change or appear. `quicklook-check --db-damage <rounds> [seed]` damages
+both kinds of file at random (bytes flipped, pages zeroed or swapped, cut short, header
+fields changed) and previews each: a preview or a sentence, never a crash or a hang, with
+the peak memory printed.
+`swift test --filter QuickLookTests` has the tests of the previews, among
 them a file of 46 statements that write, read, attach, install, load and change settings:
 after its preview no file exists that was not there before, and the locked database (its
 catalog, its settings, its secrets, its variables) is what it was. In the test process the
@@ -695,8 +766,8 @@ registers what the extension registers (`quicklook-check --lockdown <file.parque
 `quicklook-check --render <file> <out.png> [--dark]` draws it, without Quick Look.
 
 **Which files.** Neither format has a type of the system's: without a declaration a `.sql`
-file has a dynamic type, which no extension can claim. The app's `Info.plist` therefore
-imports two types, `org.apache.parquet` (`.parquet`) and `org.iso.sql` (`.sql`; it conforms
+file has a dynamic type, which no extension can claim. (Database files: below.) The app's
+`Info.plist` therefore imports two types, `org.apache.parquet` (`.parquet`) and `org.iso.sql` (`.sql`; it conforms
 to `public.source-code`, so the file stays text for every other program), and the extension
 lists them in `QLSupportedContentTypes`, together with the identifiers under which other
 apps declare `.sql` (`com.barebones.bbedit.sql-source`, `com.sequel-ace.sequel-ace.sql`,
@@ -706,6 +777,15 @@ system's to decide and cannot be settled here: which type a `.sql` file gets whe
 apps declare one (an app that exports a type wins over those that import one), and which
 extension previews a type that several claim (System Settings > General > Login Items &
 Extensions > Quick Look lists them and lets the person switch each off).
+
+Database files: `.duckdb` is the app's own exported type, `org.duckdb.database`. The system
+has no type for a SQLite file and no installed program was found to declare one (DB Browser
+for SQLite lists endings only), so the app imports `org.sqlite.sqlite3` (`.sqlite`,
+`.sqlite3`, `.db3`, `.sqlitedb`) and, for the two endings that several formats share,
+`org.duckdb.database-file` ("Database File": `.db`, `.ddb`). Both are imports, so a program
+that exports a type for one of these endings keeps it, and the files then get that
+program's preview or none from us. The extension lists the three; it does not list
+`public.database`, which would be every program's databases.
 
 **Trying it.** The system takes up an app's extensions when the app is first opened (a copy
 in `/Applications`, started once), and an extension is only loaded from a signed bundle.
@@ -1042,6 +1122,12 @@ above), the three `Path...` keys and Sparkle's own keys land in
 `defaults read org.duckdb.DuckDB`. A setting can be fixed for one run without storing it, as
 an argument: `--args -Appearance dark -TerminalFontSize 13 -ConfirmBeforeClosing NO`.
 
+What a Mac of another memory size is offered: `DuckDB --render-shots <dir> --ask --home <dir>
+--only tiers` draws the start page of Ask and the list of models as Macs with 16, 32, 48 and
+64 GB see them (`tiers-<size>gb-start-…png`, `tiers-<size>gb-models-…png`, light and dark),
+with the real catalogue and no model downloaded, and fails when a size is offered another
+model than `ModelChoice.recommended` says.
+
 For example, a window that runs a query, is drawn into a file and closes:
 
 ```sh
@@ -1164,11 +1250,12 @@ Sources/LauncherCore/                      logic without user interface: PtyProc
                                            SessionEnd, AppSettings (and the question before closing),
                                            TabTitle, DisplayPacing, TerminalPolicy, InstallLocation, ShellPath
 Sources/CPty/                              forkpty and the steps up to exec, in C
-Sources/PreviewSupport/, ParquetPreview/, SQLPreview/, QuickLookViews/
-                                           the Quick Look previews of Parquet and SQL files, as libraries
+Sources/PreviewSupport/, ParquetPreview/, SQLPreview/, DatabasePreview/, QuickLookViews/
+                                           the Quick Look previews of Parquet, SQL and database files, as libraries
+Sources/CPreviewSQLite/                    the system's SQLite for the preview of SQLite files
 Sources/QuickLookPreview/                  the Quick Look extension's executable (Contents/PlugIns/QuickLook.appex)
 Sources/QuickLookCheck/                    `quicklook-check`: the previews' reading as a program, for the build's checks
-Tests/QuickLookTests/                      tests of both previews, without Quick Look
+Tests/QuickLookTests/                      tests of the previews, without Quick Look
 Sources/duckdb-path/duckdb-path.c          `duckdb` on the shell PATH (Contents/Helpers/bin/duckdb)
 Tests/LauncherCoreTests/                   unit tests of that logic and of the real CLI on a pseudo-terminal (swift test)
 Resources/                                 Info.plist, QuickLook-Info.plist (the extension's), AppIcon.icns, AppIcon.svg

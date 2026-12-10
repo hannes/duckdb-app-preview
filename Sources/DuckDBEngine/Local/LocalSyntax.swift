@@ -112,7 +112,8 @@ extension LocalSyntax {
         let map = OffsetMap(prefix)
 
         // What the grammar expects here.
-        if let rows = helperRows("SELECT suggestion_type, min(suggestion_start)::VARCHAR FROM sql_auto_complete(\(sqlLiteral(prefix))) GROUP BY suggestion_type ORDER BY suggestion_type"), rows.rowCount > 0 {
+        // (Only of a text the grammar answers about in time: GrammarReach.)
+        if GrammarReach.isWithin(prefix), let rows = helperRows("SELECT suggestion_type, min(suggestion_start)::VARCHAR FROM sql_auto_complete(\(sqlLiteral(prefix))) GROUP BY suggestion_type ORDER BY suggestion_type"), rows.rowCount > 0 {
             let types = (0..<rows.rowCount).compactMap { rows.cell($0, 0) }
             context.expected = types
             let has = Set(types)
@@ -482,7 +483,8 @@ final class LocalSyntax: SQLSyntax, @unchecked Sendable {
 
     /// What `sql_tokenize` says: (byte offset, DuckDB's word for the kind, the token's text).
     func grammarTokens(_ text: String) -> [(byte: Int, type: String, word: String)] {
-        guard let rows = helperRows("SELECT start::VARCHAR, token_type, word FROM sql_tokenize(\(sqlLiteral(text))) ORDER BY start") else { return [] }
+        // (Nested deeper than the grammar answers about in time: not asked, GrammarReach.)
+        guard GrammarReach.isWithin(text), let rows = helperRows("SELECT start::VARCHAR, token_type, word FROM sql_tokenize(\(sqlLiteral(text))) ORDER BY start") else { return [] }
         return (0..<rows.rowCount).compactMap { row in
             guard let start = rows.cell(row, 0).flatMap({ Int($0) }), let type = rows.cell(row, 1), let word = rows.cell(row, 2) else { return nil }
             return (start, type, word)

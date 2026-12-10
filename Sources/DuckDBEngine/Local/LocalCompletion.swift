@@ -76,22 +76,28 @@ final class LocalCompletion: Completion, @unchecked Sendable {
             var alias = parts.last!
             if cursor < tokens.count, words[cursor].uppercased() == "AS" { cursor += 1 }
             if cursor < tokens.count, tokens[cursor].kind == .identifier { alias = LocalCompletion.unquote(words[cursor]); cursor += 1 }
-            if let (table, schema) = LocalCompletion.find(parts, in: catalog) { scope.tables.append((alias.lowercased(), table, schema)) }
+            if let (table, schema, _) = LocalCompletion.find(parts, in: catalog) { scope.tables.append((alias.lowercased(), table, schema)) }
             index = cursor
         }
         return scope
     }
 
     /// [table], [schema, table] or [database, schema, table] in the catalog; the main database and schema first.
-    private static func find(_ parts: [String], in catalog: CatalogSnapshot) -> (CatalogTable, String)? {
+    /// With the database's name when it is not the window's own (`nil` for that one).
+    private static func find(_ parts: [String], in catalog: CatalogSnapshot) -> (CatalogTable, String, String?)? {
         let name = parts.last!.lowercased()
         let schemaName = parts.count >= 2 ? parts[parts.count - 2].lowercased() : nil
         let databaseName = parts.count >= 3 ? parts[parts.count - 3].lowercased() : nil
         for database in catalog.databases where databaseName == nil || database.name.lowercased() == databaseName {
             let schemas = database.schemas.sorted { ($0.name == "main" ? 0 : 1) < ($1.name == "main" ? 0 : 1) }
             for schema in schemas where schemaName == nil || schema.name.lowercased() == schemaName {
-                if let table = schema.tables.first(where: { $0.name.lowercased() == name }) { return (table, schema.name) }
+                if let table = schema.tables.first(where: { $0.name.lowercased() == name }) { return (table, schema.name, database.isMain ? nil : database.name) }
             }
+        }
+        // Two names can be a database and a table of its main schema: files.penguins.
+        if parts.count == 2, let database = catalog.databases.first(where: { $0.name.lowercased() == schemaName }),
+           let table = database.schemas.first(where: { $0.name == "main" })?.tables.first(where: { $0.name.lowercased() == name }) {
+            return (table, "main", database.isMain ? nil : database.name)
         }
         return nil
     }
@@ -136,9 +142,18 @@ final class LocalCompletion: Completion, @unchecked Sendable {
             return Suggestion(kind: .column, label: column.name, insertText: alias.map { "\(LocalCompletion.identifier($0)).\(written)" } ?? written, replace: replace,
                               detail: "\(column.typeName) · \(table.name)")
         }
-        func table(_ table: CatalogTable, schema: String) -> Suggestion {
-            Suggestion(kind: table.kind == .view ? .view : .table, label: table.name, insertText: LocalCompletion.identifier(table.name), replace: replace,
-                       detail: (schema == "main" ? "" : schema + " · ") + (table.kind == .view ? "view" : "table") + (table.estimatedRowCount.map { ", about \($0) rows" } ?? ""))
+        /// `database`: the table is in another database than the window's own (a view of a dropped file, in `files`;
+        /// a table of an attached file). Where a table is named by itself it is written with what it takes to run:
+        /// `files.penguins`, `sales.orders`, `side.sales.orders`. (The bare name was put in, and the statement failed.)
+        func table(_ table: CatalogTable, schema: String, database: String? = nil, bare: Bool = false) -> Suggestion {
+            var written = LocalCompletion.identifier(table.name)
+            if !bare {
+                if schema != "main" { written = LocalCompletion.identifier(schema) + "." + written }
+                if let database { written = LocalCompletion.identifier(database) + "." + written }
+            }
+            return Suggestion(kind: table.kind == .view ? .view : .table, label: table.name, insertText: written, replace: replace,
+                              detail: (database.map { $0 + " · " } ?? "") + (schema == "main" ? "" : schema + " · ") + (table.kind == .view ? "view" : "table")
+                                  + (table.estimatedRowCount.map { ", about \($0) rows" } ?? ""))
         }
 
         // Behind a dot: what belongs to the name before it.
@@ -151,13 +166,15 @@ final class LocalCompletion: Completion, @unchecked Sendable {
             }
             if out.isEmpty {
                 for database in catalog.databases {
-                    for schema in database.schemas where schema.name.lowercased() == name { out += schema.tables.filter { matches($0.name) }.map { table($0, schema: schema.name) } }
+                    for schema in database.schemas where schema.name.lowercased() == name { out += schema.tables.filter { matches($0.name) }.map { table($0, schema: schema.name, bare: true) } }
                     if database.name.lowercased() == name {
+                        // (A table of its main schema is named behind the database: files.penguins.)
+                        for schema in database.schemas where schema.name == "main" { out += schema.tables.filter { matches($0.name) }.map { table($0, schema: schema.name, bare: true) } }
                         out += database.schemas.filter { matches($0.name) }.map { Suggestion(kind: .schema, label: $0.name, insertText: LocalCompletion.identifier($0.name), replace: replace, detail: "schema") }
                     }
                 }
             }
-            if out.isEmpty, let (found, _) = LocalCompletion.find([qualifier], in: catalog) {
+            if out.isEmpty, let (found, _, _) = LocalCompletion.find([qualifier], in: catalog) {
                 out += found.columns.filter { matches($0.name) }.map { column($0, of: found) }
             }
             if !out.isEmpty { return Array(out.prefix(limit)) }
@@ -206,8 +223,8 @@ final class LocalCompletion: Completion, @unchecked Sendable {
                 let name = LocalCompletion.unquote(label)
                 if scope.cteNames.contains(where: { $0.lowercased() == name.lowercased() }) {
                     continue                                                                           // listed above
-                } else if let (found, schema) = LocalCompletion.find([name], in: catalog) {
-                    add(table(found, schema: schema))
+                } else if let (found, schema, database) = LocalCompletion.find([name], in: catalog) {
+                    add(table(found, schema: schema, database: database))
                 } else {
                     add(Suggestion(kind: .table, label: name, insertText: label, replace: replace))
                 }

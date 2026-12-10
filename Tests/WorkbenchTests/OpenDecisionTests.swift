@@ -81,9 +81,41 @@ import Testing
         #expect(note.contains("ducks.duckdb") && note.contains("read-only"))
         #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: true, isReadOnly: true) == nil)
         #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: false, isReadOnly: true) == nil)
+        // A file the window has already: attached to it, or its own under a second name.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("held-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let own = folder.appendingPathComponent("ducks.duckdb"), link = folder.appendingPathComponent("geese.duckdb"), side = folder.appendingPathComponent("side.duckdb")
+        try Data("x".utf8).write(to: own)
+        try Data("y".utf8).write(to: side)
+        try FileManager.default.linkItem(at: own, to: link)
+        #expect(OpenPlan.noteForFileHeld(name: "geese.duckdb", windowFile: own, asked: link) == "“geese.duckdb” is another name of the file this window has open.")
+        #expect(OpenPlan.noteForFileHeld(name: "side.duckdb", windowFile: own, asked: side) == "“side.duckdb” is attached to this window’s database.")
+        #expect(OpenPlan.noteForFileHeld(name: "side.duckdb", windowFile: nil, asked: side).contains("attached"))
+        // Results that have no place on disk: said, and said once.
+        #expect(OpenPlan.noteForResults(.inMemory(reason: "Read-only file system"), saidBefore: false)?.contains("held in memory") == true)
+        #expect(OpenPlan.noteForResults(.inMemory(reason: "Read-only file system"), saidBefore: true) == nil)
+        for state in [ResultStoreState.ephemeral, .persistent, .fallback(reason: "in use")] { #expect(OpenPlan.noteForResults(state, saidBefore: false) == nil) }
         #expect(OpenPlan.noteForOpenDatabase(name: "ducks.duckdb", askedReadOnly: false, isReadOnly: false) == nil)
         // It was opened once more: it is the first of the recent ones again.
         #expect(RecentList.adding("/Users/someone/ducks.duckdb", to: ["/Users/someone/geese.duckdb", "/Users/someone/ducks.duckdb"]).first == "/Users/someone/ducks.duckdb")
+    }
+
+    @Test func aFileOfSQLInWideCharactersWithoutTheirMarkIsReadWhereItCanBeTold() throws {
+        let scratch = try QAScratch()
+        func file(_ name: String, _ data: Data) throws -> URL {
+            let url = scratch.file(name)
+            try data.write(to: url)
+            return url
+        }
+        // Every second byte a zero, the others plain letters: sixteen bits a character, in either order.
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            #expect(QueryFile.read(try file("bare-\(encoding.rawValue).sql", try #require("SELECT 1;\r\nSELECT 2;".data(using: encoding)))) == .success("SELECT 1;\r\nSELECT 2;"))
+        }
+        // Zeros elsewhere, or other things than plain letters between them: not told, and not text.
+        #expect(QueryFile.read(try file("zeros.sql", Data([0x53, 0x00, 0x45, 0x00, 0x00, 0x00]))) == .failure(.notText))
+        #expect(QueryFile.read(try file("codes.sql", Data([0x01, 0x00, 0x02, 0x00, 0x03, 0x00]))) == .failure(.notText))
+        #expect(QueryFile.read(try file("short.sql", Data([0x53, 0x00]))) == .failure(.notText))
     }
 
     @Test func aFileOfSQLIsReadWhenItIsTextAndNotTooLarge() throws {
@@ -96,6 +128,16 @@ import Testing
         #expect(QueryFile.read(try file("plain.sql", Data("SELECT 'grüße';\n".utf8))) == .success("SELECT 'grüße';\n"))
         #expect(QueryFile.read(try file("latin.sql", Data([0x53, 0x45, 0x4C, 0x45, 0x43, 0x54, 0x20, 0x27, 0xFC, 0x27]))) == .success("SELECT 'ü'"))
         #expect(QueryFile.read(try file("wide.sql", try #require("SELECT 1".data(using: .utf16)))) == .success("SELECT 1"))
+        // The mark at the start of a file says how it is written, and is no part of the text.
+        #expect(QueryFile.read(try file("marked.sql", Data([0xEF, 0xBB, 0xBF]) + Data("SELECT 'ü'".utf8))) == .success("SELECT 'ü'"))
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            let mark: [UInt8] = encoding == .utf16LittleEndian ? [0xFF, 0xFE] : [0xFE, 0xFF]
+            #expect(QueryFile.read(try file("wide-\(encoding.rawValue).sql", Data(mark) + (try #require("SELECT 'ü🦆'".data(using: encoding))))) == .success("SELECT 'ü🦆'"))
+        }
+        // The one-byte encoding of Windows: its quotes, its dash and its euro are those characters.
+        #expect(QueryFile.read(try file("windows.sql", Data([0x2D, 0x2D, 0x20, 0x93, 0x61, 0x94, 0x20, 0x96, 0x20, 0x80, 0x20, 0xE9]))) == .success("-- “a” – € é"))
+        // (A byte that encoding has no character for: byte for byte, as before.)
+        #expect(QueryFile.read(try file("older.sql", Data([0x27, 0xE9, 0x81, 0x27]))) == .success("'é\u{81}'"))
         // No text at all: bytes of a database, a picture, an archive. It is not a tab of odd characters.
         #expect(QueryFile.read(try file("binary.sql", Data([0x50, 0x4B, 0x03, 0x04, 0x00, 0x00, 0xFF, 0xD8, 0x00, 0x01]))) == .failure(.notText))
         #expect(QueryFile.read(try file("zero.sql", Data([0x53, 0x00, 0x45]))) == .failure(.notText))

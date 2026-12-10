@@ -34,8 +34,15 @@ int duckdb_pty_spawn(const char *path, char *const argv[], char *const envp[], c
 
     // forkpty: a new pseudo-terminal; the child is in a new session, the terminal is its
     // controlling terminal (TIOCSCTTY) and its descriptors 0, 1 and 2.
+    // While terminals are opened and closed elsewhere (by other programs too) the system now and then makes none,
+    // with a code that is no error number (-6), and makes one when asked again a moment later: asked a few times.
     int primary = -1;
-    pid_t child = forkpty(&primary, NULL, NULL, &size);
+    pid_t child = -1;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        if (attempt > 0) usleep(2000 * attempt);
+        child = forkpty(&primary, NULL, NULL, &size);
+        if (child >= 0) break;
+    }
     if (child < 0) {
         int code = errno;
         close(report[0]);

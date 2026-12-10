@@ -150,6 +150,48 @@ final class Files {
         #expect(ParquetPreviewViewController.footerText(table).hasSuffix("the first 200 columns"))
     }
 
+    @Test func largeValuesAreCutBeforeTheyAreWrittenAsText() async throws {
+        let files = try Files()
+        // Four blobs of 6 MB and four long lists: read in a few megabytes, and
+        // many times that when written out whole as text.
+        let file = try await files.parquet("large.parquet", """
+            SELECT i AS id, repeat('\\x00', 6000000)::BLOB AS bytes, range(200000) AS numbers FROM range(4) t(i)
+            """)
+        var limits = ParquetPreviewLimits()
+        limits.memory = "96MB"
+        let table = try files.read(file, limits: limits).get()
+        #expect(table.tooLarge.isEmpty)
+        #expect(table.rows.count == 4)
+        #expect(table.rows.first?[0] == "0")
+        #expect(table.rows.first?[1]?.hasPrefix("\\x00\\x00") == true)
+        #expect(table.rows.first?[1]?.count == limits.cellCharacters + 1)
+        #expect(table.rows.first?[2]?.hasPrefix("[0, 1, 2, 3,") == true)
+        #expect(files.leftovers.isEmpty)
+    }
+
+    @Test func valuesThatAreTooLargeToReadLeaveTheOtherColumnsToBeShown() async throws {
+        let files = try Files()
+        let file = try await files.parquet("larger.parquet", """
+            SELECT i AS id, repeat('x', 30000000) AS text, 'name ' || i AS name, repeat('y', 30000000) AS more FROM range(6) t(i)
+            """)
+        var limits = ParquetPreviewLimits()
+        limits.memory = "96MB"
+        let table = try files.read(file, limits: limits).get()
+        #expect(table.tooLarge == [1, 3])
+        #expect(table.columns.map(\.name) == ["id", "text", "name", "more"])
+        #expect(table.rows.count == 6)
+        #expect(table.rows.map { $0[0] } == (0..<6).map { Optional(String($0)) })
+        #expect(table.rows.map { $0[2] } == (0..<6).map { Optional("name \($0)") })
+        #expect(table.rows.allSatisfy { $0[1] == nil && $0[3] == nil })
+        #expect(table.rowCount == 6)
+        #expect(ParquetPreviewViewController.footerText(table).hasSuffix("2 columns too large to show"))
+        #expect(files.leftovers.isEmpty)
+        // Nothing of it can be read: a sentence, as before.
+        let only = try await files.parquet("only.parquet", "SELECT repeat('x', 30000000) AS text FROM range(6)")
+        guard case .failure(.unreadable(let words)) = files.read(only, limits: limits) else { Issue.record("a table"); return }
+        #expect(words.hasPrefix("Out of Memory"))
+    }
+
     @Test func theTimeLimitEndsInASentence() async throws {
         let files = try Files()
         let file = try await files.parquet("people.parquet", Self.people)

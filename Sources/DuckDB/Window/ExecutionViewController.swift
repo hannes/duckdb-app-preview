@@ -202,6 +202,14 @@ final class ExecutionViewController: NSViewController {
 
     /// What there is to show: the trace or plan of what is selected; while the first statement
     /// of a run is going, that it is going.
+    /// While a statement runs this view is up on either side of the pane (it has the progress): what it says is
+    /// about the side that is chosen, the rows under "Results", the operators under "Execution".
+    static func runningWords(executionIsChosen: Bool) -> String {
+        executionIsChosen ? "Running… The operators with their times appear when the statement finishes." : "Running… The rows appear when the statement finishes."
+    }
+    /// The pane's Execution side is the chosen one (set by the pane before it shows a run).
+    var executionIsChosen = true
+
     func show(trace: ExecutionTrace?, note: String? = nil, pipelines: [PipelineProgress]?, isRunning: Bool) {
         _ = view
         // The public API of DuckDB has no progress per pipeline, so the engine reports none and
@@ -238,7 +246,7 @@ final class ExecutionViewController: NSViewController {
         placeRanking()
         showFirstView()
         if isRunning {
-            notice.stringValue = showsPipelines ? "" : "Running… The operators with their times appear when the statement finishes."
+            notice.stringValue = showsPipelines ? "" : ExecutionViewController.runningWords(executionIsChosen: executionIsChosen)
         } else {
             notice.stringValue = showsTree ? "" : note ?? "Nothing to show yet: the execution of a query appears here as you type it or run it with ⌘↩."
         }

@@ -10,6 +10,8 @@ The SQL editor and the terminal need no model.
 
 It is recommended for a Mac with {{model.minimum}} of memory or more. On a Mac with less, no model is offered on the start page, because the models that fit answer wrongly too often. The list of models still shows {{model.small.name}} ({{model.small.download}}), marked {{says:Below the recommended minimum: expect wrong answers}}.
 
+On a Mac with more memory the start page offers a larger model instead: {{model.larger}}. The list of models shows every model this Mac can run, {{model.name}} among them, with what each needs and a line about how fast it answers. You can download more than one and choose with {{ui:Use}}.
+
 ## Getting the model {#download}
 
 The start page of Ask offers the model with a {{ui:Download}} button. {{menu:DuckDB > Models…}} and the Ask pane of Settings show the same list. Nothing is downloaded until you press {{ui:Download}}.

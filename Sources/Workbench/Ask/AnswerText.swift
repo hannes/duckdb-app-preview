@@ -137,7 +137,15 @@ public enum AnswerText {
                 rest = rest[rest.index(after: end)...]
             } else if rest.hasPrefix("**"), let end = rest.dropFirst(2).range(of: "**") {
                 flush()
-                out.append(.bold(String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])))
+                let inner = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])
+                if inner.contains("`") || inner.contains("{{doc:") {
+                    // Code and a source inside it are what they are; the words around them are bold.
+                    for part in inlines(inner, citations: citations) {
+                        if case .text(let words) = part { out.append(.bold(words)) } else { out.append(part) }
+                    }
+                } else {
+                    out.append(.bold(inner))
+                }
                 rest = rest[end.upperBound...]
             } else if rest.hasPrefix("{{doc:"), let end = rest.range(of: "}}") {
                 let id = rest[rest.index(rest.startIndex, offsetBy: 6)..<end.lowerBound].trimmingCharacters(in: .whitespaces)

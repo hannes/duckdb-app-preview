@@ -10,6 +10,7 @@ import SHA256Fallback
 #endif
 import Foundation
 import Testing
+import Workbench
 
 private struct Folders {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("assistant-llama-library-\(UUID().uuidString)", isDirectory: true)
@@ -51,10 +52,53 @@ private struct Folders {
         #expect(nine.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf")
         let entries = LlamaCatalogue.models.map(\.entry)
         #expect(Set(entries.map(\.id)).count == entries.count && LlamaCatalogue.models.allSatisfy { $0.sha256.count == 64 })
-        // The 9B is what is offered from 16 GB up; nothing is offered below.
-        for gigabytes: UInt64 in [16, 24, 32, 48, 64] { #expect(ModelChoice.recommended(among: entries, physicalMemory: gigabytes << 30)?.id == "qwen3.5-9b") }
-        #expect(ModelChoice.recommended(among: entries, physicalMemory: 8 << 30) == nil)
         #expect(ModelChoice.isBelowMinimum(try #require(entries.first { $0.id == "qwen3.5-4b" })))
+        // The larger ones, as they were fetched and hashed for the measurement.
+        let middle = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-27b" })
+        #expect(middle.file == "Qwen3.5-27B-Q4_K_M.gguf" && middle.entry.downloadBytes == 16_740_812_704 && middle.entry.recommendedTier == .gb32 && middle.entry.contextTokens == 16_384)
+        #expect(middle.sha256 == "84b5f7f112156d63836a01a69dc3f11a6ba63b10a23b8ca7a7efaf52d5a2d806")
+        #expect(middle.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/resolve/3221f178a6b842d04f1fb42f1c413534adcc0a6a/Qwen3.5-27B-Q4_K_M.gguf")
+        let large = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-35b-a3b" })
+        #expect(large.file == "Qwen3.5-35B-A3B-Q4_K_M.gguf" && large.entry.downloadBytes == 22_016_023_168 && large.entry.recommendedTier == .gb48)
+        #expect(large.sha256 == "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375")
+        #expect(large.url.absoluteString == "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q4_K_M.gguf")
+        // What a model needs is never less than its file (the weights are in memory while it answers), and all are Apache 2.0.
+        for entry in entries { #expect(entry.memoryBytes > entry.downloadBytes && entry.licence == "Apache 2.0" && !entry.summary.isEmpty, "\(entry.id)") }
+    }
+
+    /// Which model the start page offers, by the memory of the Mac: the 9B from 16 GB, as it always was; the 27B from
+    /// 32 GB; the 35B-A3B from 48 GB; nothing below 16 GB.
+    @Test func eachMemorySizeIsOfferedItsModel() {
+        let entries = LlamaCatalogue.models.map(\.entry)
+        let offered: [(UInt64, String?)] = [(8, nil), (16, "qwen3.5-9b"), (18, "qwen3.5-9b"), (24, "qwen3.5-9b"), (32, "qwen3.5-27b"), (36, "qwen3.5-27b"),
+                                            (48, "qwen3.5-35b-a3b"), (64, "qwen3.5-35b-a3b"), (96, "qwen3.5-35b-a3b"), (128, "qwen3.5-35b-a3b")]
+        for (gigabytes, id) in offered {
+            // (A Mac reports a little less than it is sold as.)
+            for memory in [gigabytes << 30, (gigabytes << 30) - 200_000_000] {
+                #expect(ModelChoice.recommended(among: entries, physicalMemory: memory)?.id == id, "\(gigabytes) GB")
+            }
+        }
+        // What is offered leaves the system its share: at most two thirds of the memory of the smallest Mac it is offered on.
+        for entry in entries where !ModelChoice.isBelowMinimum(entry) {
+            #expect(Double(entry.memoryBytes) <= Double(UInt64(entry.recommendedTier.rawValue) << 30) * 2 / 3, "\(entry.id) on \(entry.recommendedTier.title)")
+        }
+    }
+
+    /// The list: a Mac with 16 or 24 GB is shown what it was shown before there were larger models; from 32 GB all of them, the 9B among them.
+    @Test func theListOfAMacHasTheLargerModelsOnlyWhereTheyRun() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        func listed(_ gigabytes: UInt64) async -> [String] { await LlamaModelLibrary(directory: folders.own, physicalMemory: gigabytes << 30).entries().map(\.id) }
+        for gigabytes: UInt64 in [8, 16, 24] { #expect(await listed(gigabytes) == ["qwen3.5-9b", "qwen3.5-4b"], "\(gigabytes) GB") }
+        for gigabytes: UInt64 in [32, 36, 48, 64] { #expect(await listed(gigabytes) == ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"], "\(gigabytes) GB") }
+        // A download of a larger model that was begun (on another Mac's disk, say) is listed, so that it can be given up.
+        let model = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-27b" })
+        try Data("GGUF and some".utf8).write(to: LlamaModelDownload.partialFile(of: model, in: folders.own))
+        let small = LlamaModelLibrary(directory: folders.own, physicalMemory: 16 << 30)
+        #expect(await small.entries().map(\.id) == ["qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"])
+        #expect(await small.state(of: "qwen3.5-27b") == .downloading(received: 13, total: 16_740_812_704, isPaused: true))
+        try await small.delete("qwen3.5-27b")
+        #expect(await small.entries().map(\.id) == ["qwen3.5-9b", "qwen3.5-4b"])
     }
 
     @Test func aFileInAnyOfTheFoldersMakesItsModelReady() async throws {
@@ -193,5 +237,98 @@ private struct Folders {
         #endif
         #expect(library.readOnlyDirectories == [folders.development] && library.files == [file] && library.modelFile(for: "file-my-own-7b")?.file == file)
         #expect(LlamaRuntime.helper(environment: ["DUCKDB_APP_LLAMA_SERVER": Rig.fake.path]) == Rig.fake)
+    }
+}
+
+/// The list of models as the window shows it (the same model the window has), over the files that are really there.
+@Suite @MainActor struct TheListOfModelsOverTheFiles {
+    private func settings() -> AskSettings {
+        let name = "assistant-llama-list-\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: name)!
+        store.removePersistentDomain(forName: name)
+        return AskSettings(store: store)
+    }
+    private func loaded(_ library: LlamaModelLibrary, _ settings: AskSettings) async -> ModelSetupModel {
+        let setup = ModelSetupModel(library: library, settings: settings)
+        await setup.reload()
+        return setup
+    }
+
+    /// The memory sizes between and beyond the steps: what is offered, listed and said, and nothing fails at none or at an absurd amount.
+    @Test func oddMemorySizesAreOfferedAndListedByTheSameRule() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let entries = LlamaCatalogue.models.map(\.entry)
+        let cases: [(UInt64, String?, [String])] = [
+            (0, nil, ["qwen3.5-9b", "qwen3.5-4b"]), (12 << 30, nil, ["qwen3.5-9b", "qwen3.5-4b"]),
+            (18 << 30, "qwen3.5-9b", ["qwen3.5-9b", "qwen3.5-4b"]), (24 << 30, "qwen3.5-9b", ["qwen3.5-9b", "qwen3.5-4b"]),
+            (36 << 30, "qwen3.5-27b", ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"]),
+            (40 << 30, "qwen3.5-27b", ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"]),
+            (96 << 30, "qwen3.5-35b-a3b", ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"]),
+            (128 << 30, "qwen3.5-35b-a3b", ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"]),
+            (.max, "qwen3.5-35b-a3b", ["qwen3.5-35b-a3b", "qwen3.5-27b", "qwen3.5-9b", "qwen3.5-4b"]),
+        ]
+        for (memory, offered, listed) in cases {
+            #expect(ModelChoice.recommended(among: entries, physicalMemory: memory)?.id == offered, "\(memory)")
+            let setup = await loaded(LlamaModelLibrary(directory: folders.own, physicalMemory: memory), settings())
+            #expect(setup.rows.map(\.id) == listed && setup.offer?.id == offered && setup.activeModel == nil, "\(memory): \(setup.rows.map(\.id))")
+            // Whatever is offered can run, and what cannot run cannot be downloaded.
+            #expect(setup.rows.allSatisfy { !$0.isRecommended || $0.fits }, "\(memory)")
+            #expect((setup.smallMacNote != nil) == (offered == nil) && !setup.memoryLine.isEmpty, "\(memory): \(setup.smallMacNote ?? "")")
+        }
+        #expect(await loaded(LlamaModelLibrary(directory: folders.own, physicalMemory: 12 << 30), settings()).smallMacNote
+                == "This Mac has 12 GB of memory. The models that answer reliably need 16 GB or more, so none is offered here. The SQL editor and the terminal work as always.")
+    }
+
+    /// Part of a larger model's download on a Mac the model cannot run on: it is listed so that it can be given up,
+    /// not so that the rest of 22 GB is fetched. Given up, it is gone from the list.
+    @Test func aBegunDownloadOfAModelThatCannotRunHereCanOnlyBeGivenUp() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let model = try #require(LlamaCatalogue.models.first { $0.entry.id == "qwen3.5-35b-a3b" })
+        let partial = LlamaModelDownload.partialFile(of: model, in: folders.own)
+        try Data("GGUF and some".utf8).write(to: partial)
+        var download = LlamaDownloadSettings()
+        download.address = { _ in URL(string: "http://127.0.0.1:9/never")! }
+        download.retries = 0
+        let library = LlamaModelLibrary(directory: folders.own, physicalMemory: 16 << 30, downloadSettings: download)
+        let setup = await loaded(library, settings())
+        setup.start()
+        let row = try #require(setup.rows.first { $0.id == model.entry.id })
+        #expect(!row.fits && row.state == .downloading(received: 13, total: model.entry.downloadBytes, isPaused: true))
+        #expect(row.status == "Needs more memory than this Mac has. 1 KB of its download are kept." && !row.canDownload, "\(row.status)")
+        #expect(setup.rows.first { $0.id == "qwen3.5-9b" }?.canDownload == true)
+        setup.download(model.entry.id)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(!library.hasTransfer(model.entry.id) && setup.rows.first { $0.id == model.entry.id }?.state == row.state)
+        await setup.delete(model.entry.id)
+        for _ in 0..<200 where setup.rows.contains(where: { $0.id == model.entry.id }) { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(setup.rows.map(\.id) == ["qwen3.5-9b", "qwen3.5-4b"] && !FileManager.default.fileExists(atPath: partial.path))
+    }
+
+    /// The chosen model's file is taken away while the app runs (in the Finder), or the chosen model is one this
+    /// version no longer has: looked at again, the list says so, and the choice falls to a model that is there, or to none.
+    @Test func aChosenModelWhoseFileIsGoneIsNoLongerInUse() async throws {
+        let folders = try Folders()
+        defer { folders.remove() }
+        let file = try folders.gguf(folders.own.appendingPathComponent("Small-1B-Q4_K_M.gguf"))
+        let library = LlamaModelLibrary(directory: folders.own, catalogue: folders.catalogue())
+        let kept = settings()
+        let setup = await loaded(library, kept)
+        #expect(setup.activeModel?.id == "small-1b" && kept.chosenModel == "small-1b" && setup.rows.first?.status == "In use")
+        try FileManager.default.removeItem(at: file)
+        #expect(library.modelFile(for: "small-1b") == nil)
+        await setup.reload()
+        #expect(setup.activeModel == nil && kept.chosenModel == nil && setup.rows.first?.state == .notDownloaded && setup.offer?.id == "small-1b")
+        // A choice of a model that is not in the catalogue any more, with another one ready: that one answers.
+        try folders.gguf(file)
+        kept.chosenModel = "a-model-of-an-earlier-version"
+        let later = await loaded(library, kept)
+        #expect(later.activeModel?.id == "small-1b" && kept.chosenModel == "small-1b")
+        // And with none ready: no model, no stored choice, the offer.
+        try FileManager.default.removeItem(at: file)
+        kept.chosenModel = "a-model-of-an-earlier-version"
+        let none = await loaded(library, kept)
+        #expect(none.activeModel == nil && kept.chosenModel == nil && none.offer?.id == "small-1b")
     }
 }

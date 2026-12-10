@@ -29,7 +29,13 @@ public final class MockEngine: Engine, @unchecked Sendable {
     /// (DuckDB has no public interface for it), so nothing that ships may rely on this.
     public var showsPipelineProgress = false
     /// Added to every page, statistics stage and catalog snapshot, to see loading states.
-    public var latency: TimeInterval = 0.02
+    /// (Read by whatever thread a page or a snapshot is made on while a test sets it: behind a lock of its own.)
+    public var latency: TimeInterval {
+        get { latencyLock.withLock { latencySeconds } }
+        set { latencyLock.withLock { latencySeconds = newValue } }
+    }
+    private let latencyLock = NSLock()
+    private var latencySeconds: TimeInterval = 0.02
 
     public let libraryVersion = "2.0.1"
     public let syntax: SQLSyntax

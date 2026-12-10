@@ -2,6 +2,9 @@
 // with what the statement was about, how many rows it returned and when. A click shows that
 // result again at once; the first card, "Latest", returns to the live result. The context menu
 // of a card runs its statement again, copies or inserts its SQL, pins it, or removes it.
+//
+// Only the cards that fit wholly are drawn (`ResultStrip.fit`): the button at the end of the
+// strip opens the list of all entries, and says how many of them have no card.
 import AppKit
 import DuckDBEngine
 import Workbench
@@ -17,6 +20,9 @@ enum ResultStackClear {
 
 final class ResultStackView: NSView {
     static let height: CGFloat = 40
+    /// What the button at the end of the strip is called, and the list in the Query menu.
+    static let listTitle = "Earlier Results"
+    static let pinsWarning = "Pinned results exceed the limit for kept results"
     var choose: ((ResultEntry?) -> Void)?
     var perform: ((ResultStackAction, ResultEntry) -> Void)?
     var clear: ((ResultStackClear) -> Void)?
@@ -37,9 +43,33 @@ final class ResultStackView: NSView {
         return menu
     }
     private var cards: [ResultCardView] = []
+    private var entries: [ResultEntry] = []
+    private var rows: [ResultListRow] = []
+    private var viewed: ResultEntry?
+    private var pinsExceedBudget = false
     private let latest = ResultCardView()
     private let warning = WorkbenchTheme.label("", size: 10.5, color: .systemOrange)
+    /// The warning where there is no room for its sentence.
+    private let warningMark = NSImageView(image: WorkbenchTheme.symbol("exclamationmark.triangle.fill", ResultStackView.pinsWarning, size: 11))
+    private let listButton = ResultStackView.makeListButton()
+    /// A button like the one in the strip, to ask how wide it is with a number beside it.
+    private let gauge = ResultStackView.makeListButton()
+    private var buttonWidths: [Int: CGFloat] = [:]
     private let line = WorkbenchTheme.separator()
+    /// What the strip shows now: for the pictures tool and its checks.
+    private(set) var fit = ResultStripFit(shown: [], hidden: 0, viewedIsHidden: false)
+
+    private static func makeListButton() -> NSButton {
+        let button = NSButton(title: "", target: nil, action: nil)
+        button.image = WorkbenchTheme.symbol("ellipsis.circle", listTitle, size: 13)
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .accessoryBarAction
+        button.isBordered = false
+        button.controlSize = .small
+        button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        button.setButtonType(.momentaryPushIn)
+        return button
+    }
 
     init() {
         super.init(frame: .zero)
@@ -47,15 +77,25 @@ final class ResultStackView: NSView {
         clipsToBounds = true
         latest.stack = self
         addSubview(latest)
+        for view in [warning, warningMark] {
+            view.translatesAutoresizingMaskIntoConstraints = true
+            view.isHidden = true
+            addSubview(view)
+        }
         warning.alignment = .right
-        addSubview(warning)
+        warning.stringValue = Self.pinsWarning
+        warningMark.contentTintColor = .systemOrange
+        warningMark.toolTip = Self.pinsWarning
+        listButton.target = self
+        listButton.action = #selector(showList(_:))
+        listButton.setAccessibilityLabel(Self.listTitle)
+        listButton.setAccessibilityRole(.menuButton)
+        addSubview(listButton)
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
             line.trailingAnchor.constraint(equalTo: trailingAnchor),
             line.bottomAnchor.constraint(equalTo: bottomAnchor),
-            warning.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            warning.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         setAccessibilityRole(.list)
         setAccessibilityLabel("Previous results")
@@ -66,7 +106,8 @@ final class ResultStackView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func show(_ entries: [ResultEntry], viewed: ResultEntry?, hasNewerPreview: Bool, pinsExceedBudget: Bool) {
+    /// `rows` are the lines of the list, one for each of `entries` (`ResultHistory.listRows`).
+    func show(_ entries: [ResultEntry], rows: [ResultListRow], viewed: ResultEntry?, hasNewerPreview: Bool, pinsExceedBudget: Bool) {
         while cards.count > entries.count { cards.removeLast().removeFromSuperview() }
         while cards.count < entries.count {
             let card = ResultCardView()
@@ -74,25 +115,158 @@ final class ResultStackView: NSView {
             cards.append(card)
             addSubview(card)
         }
+        self.entries = entries
+        self.rows = rows
+        self.viewed = viewed
+        self.pinsExceedBudget = pinsExceedBudget
         latest.showLatest(isSelected: viewed == nil, hasNewerPreview: hasNewerPreview)
         for (index, entry) in entries.enumerated() {
-            cards[index].show(entry, isSelected: entry === viewed)
+            cards[index].show(entry, isSelected: entry === viewed, time: rows.indices.contains(index) ? rows[index].time : nil)
         }
-        warning.stringValue = pinsExceedBudget ? "Pinned results exceed the limit for kept results" : ""
-        warning.isHidden = !pinsExceedBudget
         needsLayout = true
     }
 
+    private func buttonWidth(hidden: Int) -> CGFloat {
+        if let width = buttonWidths[hidden] { return width }
+        gauge.title = Self.buttonTitle(hidden: hidden)
+        let width = ceil(gauge.fittingSize.width)
+        buttonWidths[hidden] = width
+        return width
+    }
+
+    private static func buttonTitle(hidden: Int) -> String { hidden > 0 ? "+\(hidden)" : "" }
+
+    /// The cards that fit are placed from the left, the button at the right end; a card that
+    /// does not fit wholly is not there. Called again whenever the strip changes its width.
     override func layout() {
         super.layout()
-        var x: CGFloat = 8
+        let leading: CGFloat = 8, spacing: CGFloat = 5, trailing: CGFloat = 2, markWidth: CGFloat = 20
         let height = bounds.height - 9
-        for card in [latest] + cards {
-            let width = card.preferredWidth
-            card.frame = NSRect(x: x, y: 4, width: width, height: height)
-            x += width + 5
+        // "Latest" is always there; in a strip that is narrower than it, with a shorter text.
+        let latestWidth = max(0, min(latest.preferredWidth, bounds.width - leading - spacing - buttonWidth(hidden: entries.count) - trailing))
+        latest.frame = NSRect(x: leading, y: 4, width: latestWidth, height: height)
+        let widths = cards.map(\.preferredWidth)
+        let room = bounds.width - leading - latestWidth - trailing - (pinsExceedBudget ? markWidth : 0)
+        fit = ResultStrip.fit(width: Double(room), cards: widths.map(Double.init), viewed: entries.firstIndex { $0 === viewed }, spacing: Double(spacing)) { Double(buttonWidth(hidden: $0)) }
+        for card in cards { card.isHidden = true }
+        var x = leading + latestWidth
+        for index in fit.shown {
+            cards[index].frame = NSRect(x: x + spacing, y: 4, width: widths[index], height: height)
+            cards[index].isHidden = false
+            x += spacing + widths[index]
+        }
+
+        let title = Self.buttonTitle(hidden: fit.hidden)
+        if listButton.title != title { listButton.title = title }
+        // No card for the result on screen: the button that leads to it has the accent colour.
+        listButton.contentTintColor = fit.viewedIsHidden ? .controlAccentColor : nil
+        var help = fit.hidden == 0 ? "All earlier results of this tab" : fit.hidden == 1 ? "All earlier results of this tab: 1 has no card here" : "All earlier results of this tab: \(fit.hidden) have no card here"
+        if fit.viewedIsHidden { help += ", the one shown among them" }
+        listButton.toolTip = help
+        let buttonSize = NSSize(width: buttonWidth(hidden: fit.hidden), height: listButton.fittingSize.height)
+        let buttonX = bounds.width - trailing - buttonSize.width
+        listButton.frame = NSRect(x: buttonX, y: 4 + (height - buttonSize.height) / 2, width: buttonSize.width, height: buttonSize.height)
+        listButton.isHidden = entries.isEmpty
+
+        // The warning: its sentence where there is room between the cards and the button, else its mark.
+        let sentence = warning.fittingSize
+        let hasRoom = buttonX - 12 - sentence.width >= x + 12
+        warning.isHidden = !pinsExceedBudget || !hasRoom
+        warningMark.isHidden = !pinsExceedBudget || hasRoom
+        warning.frame = NSRect(x: buttonX - 12 - sentence.width, y: 4 + (height - sentence.height) / 2, width: sentence.width, height: sentence.height)
+        let mark = warningMark.fittingSize
+        warningMark.frame = NSRect(x: buttonX - markWidth + (markWidth - mark.width) / 2, y: 4 + (height - mark.height) / 2, width: mark.width, height: mark.height)
+    }
+
+    // MARK: the list of all entries
+
+    /// One menu item for each entry, newest first: its title as on the card, what it returned
+    /// and when; a pin before the kept ones, a check mark at the one on screen, and the ones
+    /// whose rows were given back in grey. Choosing one is a click on its card.
+    ///
+    /// Each line has a menu of its own with everything that can be done with the entry (Show first, which is what a
+    /// click on the line does): the keyboard and VoiceOver reach it there, and so does an entry that has no card.
+    static func listItems(for entries: [ResultEntry], rows: [ResultListRow], choose: @escaping (ResultEntry) -> Void,
+                          perform: ((ResultStackAction, ResultEntry) -> Void)? = nil) -> [NSMenuItem] {
+        let pin = WorkbenchTheme.symbol("pin.fill", "pinned", size: 10, weight: .medium)
+        pin.isTemplate = true
+        // (An image of the same size where there is no pin: the titles stand in one line.)
+        let noPin = NSImage(size: pin.size)
+        return zip(entries, rows).map { entry, row in
+            let item = ClosureMenuItem(title: row.text) { choose(entry) }
+            item.state = row.isViewed ? .on : .off
+            item.image = row.isPinned ? pin : noPin
+            item.toolTip = entry.sql
+            if row.isExpired {
+                item.attributedTitle = NSAttributedString(string: row.text, attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.disabledControlTextColor])
+            }
+            item.setAccessibilityTitle(row.spoken)
+            if let perform {
+                let menu = NSMenu(title: row.title)
+                menu.autoenablesItems = false
+                menu.addItem(ClosureMenuItem(title: "Show") { choose(entry) })
+                menu.addItem(.separator())
+                for item in entryItems(for: entry, perform: perform) { menu.addItem(item) }
+                item.submenu = menu
+            }
+            return item
         }
     }
+
+    /// What can be done with an entry, in the order of a card's menu, with the title each has in a menu.
+    static func actions(for entry: ResultEntry) -> [(title: String, action: ResultStackAction, isEnabled: Bool, startsGroup: Bool)] {
+        [("Run Again", .rerun, true, false), ("Copy SQL", .copySQL, true, false), ("Insert SQL into Editor", .insertSQL, true, false),
+         (entry.isPinned ? "Unpin" : "Pin", .togglePin, !entry.isExpired, true), ("Remove", .remove, true, false)]
+    }
+
+    static func entryItems(for entry: ResultEntry, perform: @escaping (ResultStackAction, ResultEntry) -> Void) -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        for (title, action, isEnabled, startsGroup) in actions(for: entry) {
+            if startsGroup { items.append(.separator()) }
+            let item = ClosureMenuItem(title: title) { perform(action, entry) }
+            item.isEnabled = isEnabled
+            items.append(item)
+        }
+        return items
+    }
+
+    /// The menu of the button: every entry, then the two ways to clear.
+    func listMenu() -> NSMenu {
+        let menu = NSMenu(title: Self.listTitle)
+        menu.autoenablesItems = false
+        if pinsExceedBudget {
+            let note = NSMenuItem(title: Self.pinsWarning, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            menu.addItem(note)
+            menu.addItem(.separator())
+        }
+        for item in Self.listItems(for: entries, rows: rows, choose: { [weak self] entry in self?.choose?(entry) },
+                                   perform: { [weak self] action, entry in self?.perform?(action, entry) }) { menu.addItem(item) }
+        menu.addItem(.separator())
+        addClearItems(to: menu)
+        return menu
+    }
+
+    @objc private func showList(_ sender: NSButton) {
+        listMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 5), in: sender)
+    }
+
+    /// The titles of the cards that are drawn, "Latest" first: for the pictures tool.
+    var shownTitlesForShots: [String] { ["Latest"] + fit.shown.map { entries[$0].title } }
+    /// Whether every card that is drawn lies wholly inside the strip and before the button.
+    var cardsAreWhollyShownForShots: Bool {
+        ([latest] + cards).filter { !$0.isHidden }.allSatisfy { $0.frame.minX >= 0 && $0.frame.maxX <= listButton.frame.minX && $0.frame.width >= $0.preferredWidth }
+    }
+    var listButtonForShots: NSButton { listButton }
+    /// For checks: the actions VoiceOver is given for each card, and one of them done.
+    var cardActionNamesForChecks: [[String]] { cards.map { ($0.accessibilityCustomActions() ?? []).map(\.name) } }
+    func performCardActionForChecks(_ name: String, card: Int) {
+        _ = cards[card].accessibilityCustomActions()?.first { $0.name == name }?.handler?()
+    }
+    fileprivate func performed(_ action: ResultStackAction, _ entry: ResultEntry) { perform?(action, entry) }
+    /// For checks: the second line of each card and what each card is called for VoiceOver, newest first.
+    var cardDetailsForChecks: [String] { cards.map(\.detailForChecks) }
+    var cardLabelsForChecks: [String] { cards.map { $0.accessibilityLabel() ?? "" } }
 
     fileprivate func chosen(_ card: ResultCardView) {
         choose?(card === latest ? nil : card.entry)
@@ -101,18 +275,8 @@ final class ResultStackView: NSView {
     fileprivate func menu(for card: ResultCardView) -> NSMenu? {
         guard let entry = card.entry else { return menu(for: NSEvent()) }
         let menu = NSMenu()
-        func add(_ title: String, _ action: ResultStackAction, enabled: Bool = true) {
-            let item = ClosureMenuItem(title: title) { [weak self] in self?.perform?(action, entry) }
-            item.isEnabled = enabled
-            menu.addItem(item)
-        }
         menu.autoenablesItems = false
-        add("Run Again", .rerun)
-        add("Copy SQL", .copySQL)
-        add("Insert SQL into Editor", .insertSQL)
-        menu.addItem(.separator())
-        add(entry.isPinned ? "Unpin" : "Pin", .togglePin, enabled: !entry.isExpired)
-        add("Remove", .remove)
+        for item in Self.entryItems(for: entry, perform: { [weak self] action, entry in self?.perform?(action, entry) }) { menu.addItem(item) }
         menu.addItem(.separator())
         // The seam for comparing two results (M2).
         let compare = NSMenuItem(title: "Compare with Latest", action: nil, keyEquivalent: "")
@@ -142,6 +306,7 @@ final class ResultCardView: NSView {
     private(set) var entry: ResultEntry?
     private var title = ""
     private var detail = ""
+    var detailForChecks: String { detail }
     private var symbol: String?
     private var symbolColor = NSColor.secondaryLabelColor
     private var isSelected = false
@@ -173,10 +338,12 @@ final class ResultCardView: NSView {
         needsDisplay = true
     }
 
-    func show(_ entry: ResultEntry, isSelected: Bool) {
+    /// `time`: when it was made, as its line in the list says it (with the day, for a result of another day).
+    func show(_ entry: ResultEntry, isSelected: Bool, time: String? = nil) {
         self.entry = entry
         title = entry.title
-        detail = "\(entry.summary) · \(Self.timeFormatter.string(from: entry.date))"
+        let time = time ?? Self.timeFormatter.string(from: entry.date)
+        detail = "\(entry.summary) · \(time)"
         switch entry.content {
         case .failed: symbol = "exclamationmark.triangle.fill"; symbolColor = .systemRed
         case .expired: symbol = "clock.arrow.circlepath"; symbolColor = .tertiaryLabelColor
@@ -187,7 +354,7 @@ final class ResultCardView: NSView {
         isDimmed = entry.isExpired
         isPinned = entry.isPinned
         toolTip = entry.sql
-        setAccessibilityLabel("\(entry.title), \(entry.summary), \(Self.timeFormatter.string(from: entry.date))" + (entry.isPinned ? ", pinned" : "") + (isSelected ? ", shown" : ""))
+        setAccessibilityLabel("\(entry.title), \(entry.summary), \(time)" + (entry.isPinned ? ", pinned" : "") + (isSelected ? ", shown" : ""))
         needsDisplay = true
     }
 
@@ -247,6 +414,24 @@ final class ResultCardView: NSView {
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
     override func accessibilityPerformPress() -> Bool {
         stack?.chosen(self)
+        return true
+    }
+
+    /// For VoiceOver (the actions rotor): what the card's menu has for a pointer.
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let entry else { return nil }
+        return ResultStackView.actions(for: entry).filter(\.isEnabled).map { item in
+            NSAccessibilityCustomAction(name: item.title) { [weak self] in
+                guard let self, let stack = self.stack, self.entry === entry else { return false }
+                stack.performed(item.action, entry)
+                return true
+            }
+        }
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let menu = stack?.menu(for: self) else { return false }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY + 4), in: self)
         return true
     }
 }

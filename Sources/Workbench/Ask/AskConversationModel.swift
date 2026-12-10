@@ -275,7 +275,7 @@ public final class AskConversationModel {
             await self?.takeFiles(prepare == nil ? named : [], tools: tools)
             // (Stopped while the files it names became views: the model is not asked.)
             if prepare == nil, !named.isEmpty, Task.isCancelled { self?.endStopped(id); return }
-            let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens))
+            let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens), question: question)
             let context = await tools.contextSummary() + "\nThe person's home folder is \(self?.homeInEffect ?? NSHomeDirectory()) (~ stands for it in a path)." + "\n\n" + schema
             let columns = named.isEmpty ? "" : await tools.columnFacts(for: named)
             let asked = named.isEmpty ? question : question + "\n\n" + AskFileFacts.block(for: named, home: self?.homeInEffect ?? NSHomeDirectory(), views: await tools.viewNames()) + (columns.isEmpty ? "" : "\n" + columns)
@@ -385,7 +385,7 @@ public final class AskConversationModel {
     private func runPipeline(_ id: UUID, question: String, entry: ModelEntry, brief: String, previous: PreviousStatement?, assistant: Assistant, tools: AskTools) async {
         let started = Date()
         // 1. What the model is told: the schema with sample values, and the documentation when the question asks how.
-        let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens * 2))
+        let schema = await tools.schemaDigest(maxCharacters: max(2_000, entry.contextTokens * 2), question: question)
         var passages: [DocPassage] = []
         if AskPipeline.wantsDocumentation(question), let knowledge { passages = await knowledge.search(question, limit: 3, excerptCharacters: 500) }
         for passage in passages { headings[passage.id] = passage.heading }
@@ -588,6 +588,7 @@ public final class AskConversationModel {
         onChange = nil
         onSave = nil
         onTabChange = nil
+        liveGrids = nil
         queueTask?.cancel()
         for turn in turns { release(turn) }
         persistence = nil
@@ -1141,6 +1142,41 @@ public final class AskConversationModel {
         onSave?()
     }
 
+    /// The rows under a step of a turn's query log were opened or shut: kept with the turn.
+    public func setRowsOpen(_ open: Bool, ofStep step: String, in id: UUID) {
+        changeViewState(of: id) { state in
+            var rows = state.openRows ?? []
+            rows.removeAll { $0 == step }
+            if open { rows.append(step) }
+            state.openRows = rows.isEmpty ? nil : rows
+        }
+        onSave?()
+    }
+
+    /// The statement of a result in an answer was opened or folded by the person: kept with the turn.
+    public func setStatementShown(_ shown: Bool, of place: String, in id: UUID) {
+        changeViewState(of: id) { state in
+            var statements = state.statements ?? [:]
+            statements[place] = shown
+            state.statements = statements
+        }
+        onSave?()
+    }
+
+    /// How the grids of a turn were left, said when its views are let go: kept with the turn for the views that are
+    /// made when it comes back. (Nothing is shown anew for it, and it is written with the next thing that is.)
+    public func keepGrids(_ grids: [String: AskGridState], of id: UUID) {
+        changeViewState(of: id) { $0.grids = grids.isEmpty ? nil : grids }
+    }
+
+    /// Without a word to the views: what changes here is what the views already show.
+    private func changeViewState(of id: UUID, _ change: (inout AskTurnViewState) -> Void) {
+        guard let index = turns.firstIndex(where: { $0.id == id }) else { return }
+        var state = turns[index].viewState ?? AskTurnViewState()
+        change(&state)
+        turns[index].viewState = state.isEmpty ? nil : state
+    }
+
     /// "N attempts failed" in a turn's query log was opened or closed: kept with the turn.
     public func setAttemptsShown(_ shown: Bool, for id: UUID) {
         update(id) { $0.attemptsShown = shown ? true : nil }
@@ -1164,7 +1200,12 @@ public final class AskConversationModel {
 
     // MARK: kept across launches
 
+    /// How the grids of the turns whose views are live are now, by turn: only the views know, and they say it when
+    /// their turn is let go. A conversation that is written, closed or switched away from while they are live asks here.
+    public var liveGrids: (() -> [UUID: [String: AskGridState]])?
+
     public var persisted: PersistedConversation {
+        if let liveGrids { for (id, grids) in liveGrids() { keepGrids(grids, of: id) } }
         var state = PersistedConversation(id: id, turns: turns)
         state.subjects = subjects.isEmpty ? nil : subjects
         state.draft = draft.isEmpty ? nil : AskSQL.scrubbed(draft)

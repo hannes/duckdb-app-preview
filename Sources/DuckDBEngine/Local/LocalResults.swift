@@ -398,41 +398,50 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
 
     // Stage 1
 
+    /// How many columns one statement of the summary is about.
+    static let summaryColumnsAtOnce = 64
+
     func summary() async throws -> [ColumnSummary] {
         if let cached = lock.withLock({ cachedSummary }) { return cached }
         guard !columns.isEmpty else { return [] }
         let columns = self.columns
         let result: [ColumnSummary] = try await stage { [self] query, source in
-            // One pass: per column the non-NULL count, the approximate number of distinct
-            // values, and where they make sense smallest, largest and mean.
-            var parts = ["count(*)::VARCHAR"]
+            // Per column the non-NULL count, the number of distinct values (approximate where the rows are many),
+            // and where they make sense smallest, largest and mean. A limited number of columns in one statement:
+            // one statement about a thousand columns goes deeper into DuckDB than a thread of a queue has room for.
             // Counted where every row is looked at and there are not too many; estimated otherwise.
             let exact: Bool
             if case .allRows(let rows) = basis { exact = rows <= ColumnSummary.exactDistinctRowLimit } else { exact = false }
-            var layout: [(count: Int, distinct: Int, minimum: Int?, maximum: Int?, mean: Int?)] = []
-            for index in columns.indices {
-                let c = name(index)
-                var entry: (count: Int, distinct: Int, minimum: Int?, maximum: Int?, mean: Int?) = (parts.count, parts.count + 1, nil, nil, nil)
-                parts.append("count(\(c))::VARCHAR")
-                parts.append(exact ? "count(DISTINCT \(c))::VARCHAR" : "approx_count_distinct(\(c))::VARCHAR")
-                if isOrdered(index) {
-                    entry.minimum = parts.count; parts.append("min(\(c))::VARCHAR")
-                    entry.maximum = parts.count; parts.append("max(\(c))::VARCHAR")
+            var out: [ColumnSummary] = []
+            out.reserveCapacity(columns.count)
+            for start in stride(from: 0, to: columns.count, by: Self.summaryColumnsAtOnce) {
+                var parts = ["count(*)::VARCHAR"]
+                var layout: [(column: Int, count: Int, distinct: Int, minimum: Int?, maximum: Int?, mean: Int?)] = []
+                for index in start..<min(start + Self.summaryColumnsAtOnce, columns.count) {
+                    let c = name(index)
+                    var entry: (column: Int, count: Int, distinct: Int, minimum: Int?, maximum: Int?, mean: Int?) = (index, parts.count, parts.count + 1, nil, nil, nil)
+                    parts.append("count(\(c))::VARCHAR")
+                    parts.append(exact ? "count(DISTINCT \(c))::VARCHAR" : "approx_count_distinct(\(c))::VARCHAR")
+                    if isOrdered(index) {
+                        entry.minimum = parts.count; parts.append("min(\(c))::VARCHAR")
+                        entry.maximum = parts.count; parts.append("max(\(c))::VARCHAR")
+                    }
+                    if columns[index].typeClass == .number {
+                        entry.mean = parts.count; parts.append("avg(TRY_CAST(\(c) AS DOUBLE))::VARCHAR")       // (TRY: a number beyond a double's range has no mean, and fails nobody else's)
+                    }
+                    layout.append(entry)
                 }
-                if columns[index].typeClass == .number {
-                    entry.mean = parts.count; parts.append("avg(TRY_CAST(\(c) AS DOUBLE))::VARCHAR")       // (TRY: a number beyond a double's range has no mean, and fails nobody else's)
+                let rows = try query("SELECT \(parts.joined(separator: ", ")) FROM \(source)")
+                let total = Int(rows.cell(0, 0) ?? "") ?? 0
+                for entry in layout {
+                    let present = Int(rows.cell(0, entry.count) ?? "") ?? 0
+                    out.append(ColumnSummary(column: entry.column, rowCount: total, nullCount: total - present,
+                                             approximateDistinctCount: min(present, Int(rows.cell(0, entry.distinct) ?? "") ?? 0),
+                                             minimum: entry.minimum.flatMap { rows.cell(0, $0) }, maximum: entry.maximum.flatMap { rows.cell(0, $0) },
+                                             mean: entry.mean.flatMap { rows.cell(0, $0) }.flatMap { Double($0) }.flatMap { $0.isFinite ? $0 : nil }, isDistinctCountExact: exact))
                 }
-                layout.append(entry)
             }
-            let rows = try query("SELECT \(parts.joined(separator: ", ")) FROM \(source)")
-            let total = Int(rows.cell(0, 0) ?? "") ?? 0
-            return layout.enumerated().map { index, entry in
-                let present = Int(rows.cell(0, entry.count) ?? "") ?? 0
-                return ColumnSummary(column: index, rowCount: total, nullCount: total - present,
-                                     approximateDistinctCount: min(present, Int(rows.cell(0, entry.distinct) ?? "") ?? 0),
-                                     minimum: entry.minimum.flatMap { rows.cell(0, $0) }, maximum: entry.maximum.flatMap { rows.cell(0, $0) },
-                                     mean: entry.mean.flatMap { rows.cell(0, $0) }.flatMap { Double($0) }.flatMap { $0.isFinite ? $0 : nil }, isDistinctCountExact: exact)
-            }
+            return out
         }
         lock.withLock { cachedSummary = result }
         return result
@@ -452,26 +461,31 @@ final class LocalStatistics: ColumnStatistics, @unchecked Sendable {
         }
     }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-    private static let secondFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter
-    }()
+    /// Seconds since 1970 as DuckDB writes a day or a moment: in its calendar (the one of
+    /// today counted back without the days left out in 1582), the years before the year 1
+    /// marked as it marks them. What is no moment DuckDB has is written as the number.
+    static func dateText(seconds: Double, withTime: Bool) -> String {
+        guard seconds.isFinite, abs(seconds) < 1e16 else { return String(format: "%.6g", seconds) }
+        let whole = Int(seconds.rounded(.down))
+        let day = whole >= 0 ? whole / 86_400 : -((-whole + 86_399) / 86_400)
+        let second = whole - day * 86_400
+        // (Days to a date of the calendar: eras of 400 years, each of 146,097 days.)
+        let shifted = day + 719_468
+        let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+        let dayOfEra = shifted - era * 146_097
+        let yearOfEra = (dayOfEra - dayOfEra / 1_460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
+        let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+        let part = (5 * dayOfYear + 2) / 153
+        let month = part < 10 ? part + 3 : part - 9
+        let year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0)
+        var text = String(format: "%04d-%02d-%02d", year > 0 ? year : 1 - year, month, dayOfYear - (153 * part + 2) / 5 + 1)
+        if withTime { text += String(format: " %02d:%02d:%02d", second / 3_600, second / 60 % 60, second % 60) }
+        return year > 0 ? text : text + " (BC)"
+    }
 
     private func label(_ bound: Double, column: Int, span: Double) -> String {
         if columns[column].typeClass == .temporal {
-            let date = Date(timeIntervalSince1970: bound)
-            return columns[column].typeName.uppercased() == "DATE" || span >= 86_400 * 40
-                ? LocalStatistics.dayFormatter.string(from: date) : LocalStatistics.secondFormatter.string(from: date)
+            return LocalStatistics.dateText(seconds: bound, withTime: !(columns[column].typeName.uppercased() == "DATE" || span >= 86_400 * 40))
         }
         return String(format: "%.6g", bound)
     }

@@ -390,6 +390,64 @@ func qaRun(_ model: DatabaseWindowModel, _ sql: String, tab: QueryTabModel? = ni
         #expect(tab.visibleSlot != nil, "\(tab.paneState().status)")
         await model.close()
     }
+    /// Brackets, a star and a question mark in a path are characters of its name: the file
+    /// that was opened is read, and not another one that the path would match as a pattern.
+    @Test func aDataFileIsReadAndNotAnotherThatItsPathMatchesAsAPattern() async throws {
+        let scratch = try QAScratch()
+        let folder = scratch.file("reports [x]")
+        let other = scratch.file("reports x")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try "id,name\n1,Daisy\n2,Donald\n".write(to: folder.appendingPathComponent("what?.csv"), atomically: true, encoding: .utf8)
+        try "wrong\n9\n".write(to: other.appendingPathComponent("what?.csv"), atomically: true, encoding: .utf8)
+        try "wrong\n9\n".write(to: other.appendingPathComponent("whatX.csv"), atomically: true, encoding: .utf8)
+        try "id,name\n3,Dewey\n".write(to: folder.appendingPathComponent("st*r.csv"), atomically: true, encoding: .utf8)
+        try "wrong\n9\n".write(to: folder.appendingPathComponent("stAAr.csv"), atomically: true, encoding: .utf8)
+        let model = try await scratch.window()
+        for (name, rows) in [("what?.csv", 2), ("st*r.csv", 1)] {
+            await qaRun(model, OpenedFile.query(for: folder.appendingPathComponent(name)))
+            let slot = try #require(model.selectedTab?.visibleSlot, "\(String(describing: model.selectedTab?.paneState().status))")
+            #expect(slot.current.columns.map(\.name) == ["id", "name"] && slot.current.rowCount == rows)
+        }
+        #expect(OpenedFile.query(for: URL(fileURLWithPath: "/d/plain file.csv")) == "FROM '/d/plain file.csv';")
+        #expect(OpenedFile.query(for: URL(fileURLWithPath: "/d [1]/it's *?.csv")) == "FROM '/d [[]1]/it''s [*][?].csv';")
+        await model.close()
+    }
+    /// A file of text whose name tells DuckDB nothing (.txt, .dat, .log, no ending at all) is read as the
+    /// table of separated values it most likely is, and not asked for by a name DuckDB has no reader for.
+    @Test func aDataFileWhoseNameSaysNothingIsReadAsSeparatedValues() async throws {
+        let scratch = try QAScratch()
+        let model = try await scratch.window()
+        for name in ["ducks.txt", "ducks.dat", "ducks.log", "ducks", "ducks [1].txt"] {
+            let file = scratch.file(name)
+            try "id;name\n1;Daisy\n2;Donald\n".write(to: file, atomically: true, encoding: .utf8)
+            let statement = OpenedFile.query(for: file)
+            #expect(statement.hasPrefix("FROM read_csv('"), "\(statement)")
+            await qaRun(model, statement)
+            let slot = try #require(model.selectedTab?.visibleSlot, "\(name): \(String(describing: model.selectedTab?.paneState().status))")
+            #expect(slot.current.columns.map(\.name) == ["id", "name"] && slot.current.rowCount == 2, "\(name)")
+        }
+        // What DuckDB knows by its name is asked for by its name, also where it is compressed.
+        for name in ["a.csv", "a.TSV", "a.json", "a.ndjson", "a.jsonl", "a.geojson", "a.parquet", "a.xlsx", "a.avro", "a.csv.gz", "a.json.zst", "a.parquet"] {
+            #expect(OpenedFile.query(for: URL(fileURLWithPath: "/d/" + name)) == "FROM '/d/\(name)';")
+        }
+        // A Parquet file under another name (.pq, .parq, none): known by its first bytes, and read as what it is.
+        for name in ["ducks.pq", "ducks.parq", "ducks-as-parquet"] {
+            let file = scratch.file(name)
+            await qaRun(model, "COPY (SELECT 7 AS id, 'Daisy' AS name) TO '\(file.path)' (FORMAT parquet);")
+            let statement = OpenedFile.query(for: file)
+            #expect(statement == "FROM read_parquet('\(file.path)');")
+            await qaRun(model, statement)
+            let slot = try #require(model.selectedTab?.visibleSlot, "\(name): \(String(describing: model.selectedTab?.paneState().status))")
+            #expect(slot.current.columns.map(\.name) == ["id", "name"] && slot.current.rowCount == 1, "\(name)")
+        }
+        // Not text: left to DuckDB, which says that it has no reader for it. And a file that is not there.
+        let binary = scratch.file("picture.dat")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0, 1, 2, 3]).write(to: binary)
+        #expect(OpenedFile.query(for: binary) == "FROM '\(binary.path)';")
+        #expect(OpenedFile.query(for: URL(fileURLWithPath: "/nowhere/x.txt")) == "FROM '/nowhere/x.txt';")
+        await model.close()
+    }
 }
 
 @Suite(.serialized) @MainActor struct QAModeSwitch {

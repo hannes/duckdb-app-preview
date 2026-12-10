@@ -719,6 +719,14 @@ import DuckDBEngineMock
         #expect(ModeSwitch.clientArguments(for: .memory, readOnly: false).isEmpty)
         #expect(ModeSwitch.clientArguments(for: .file(URL(fileURLWithPath: "/data/my db.duckdb")), readOnly: true) == ["-readonly", "/data/my db.duckdb"])
         #expect(ModeSwitch.banner(for: .memory) == ModeSwitch.memoryBanner && ModeSwitch.banner(for: .file(URL(fileURLWithPath: "/x"))) == nil)
+        // The views of dropped files are the editor's too: the line says so, in a window on a file as well.
+        #expect(ModeSwitch.banner(for: .memory, fileViews: ["files.penguins"])
+                == "This terminal is a separate in-memory session: it does not see the editor's tables, nor the views of dropped files (files.penguins).")
+        #expect(ModeSwitch.banner(for: .memory, attached: ["side"], fileViews: ["files.a", "files.b", "files.c", "files.d", "files.e"])
+                == "This terminal is a separate in-memory session: it does not see the editor's tables, nor the views of dropped files (files.a, files.b, files.c and 2 more)."
+                + " The attached database side stays open in the editor and is not attached here.")
+        #expect(ModeSwitch.banner(for: .file(URL(fileURLWithPath: "/x")), fileViews: ["files.penguins"])
+                == "This terminal has the database file: it does not see the views of dropped files (files.penguins).")
 
         var machine = ModeMachine(.editor)
         let again = machine.begin(.editor)

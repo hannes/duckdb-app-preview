@@ -302,6 +302,23 @@ private let corpus = [
         #expect(open.layout == .asWritten)
     }
 
+    /// Calls and lists inside one another, a few kilobytes of them: the grammar's view of such a text takes twice as
+    /// long with every level and cannot be ended. It is not asked for: the text is shown, coloured by its tokens,
+    /// and the next preview finds DuckDB free. (Nine lambdas in one another kept it busy for ten seconds, thirty for
+    /// longer than anybody waits, and every preview after it was shown without colours.)
+    @Test func aTextNestedDeeperThanTheGrammarAnswersInTimeIsShownAllTheSame() throws {
+        for depth in [9, 30, 150] {
+            let lambdas = "select " + String(repeating: "list_transform([1], x -> ", count: depth) + "x" + String(repeating: ")", count: depth) + " as year"
+            let started = Date()
+            let shown = try document(lambdas + ";\nselect a,b from t")
+            #expect(Date().timeIntervalSince(started) < 2, "\(Date().timeIntervalSince(started)) s at \(depth)")
+            #expect(shown.statements == 2 && !shown.runs.isEmpty && shown.layout != .tookTooLong, "\(shown.layout) at \(depth)")
+            #expect(shown.text.hasSuffix("SELECT a, b\nFROM t"))
+            #expect(SQLPreview.turn.try())
+            SQLPreview.turn.unlock()
+        }
+    }
+
     @Test func whenTheTimeIsUpTheTextIsShownAsWritten() throws {
         var limits = SQLPreviewLimits()
         limits.seconds = 0
@@ -340,7 +357,6 @@ private let corpus = [
         func read(_ name: String, _ bytes: [UInt8]) throws -> Result<SQLPreviewDocument, SQLPreviewError> { SQLPreview.read(try files.file(name, Data(bytes))) }
         #expect(try read("binary.sql", [0x53, 0x51, 0x4C, 0x00, 0x01, 0x02, 0xFF]) == .failure(.notText))
         #expect(try read("sqlite.sql", Array("SQLite format 3".utf8) + [0] + [UInt8](repeating: 7, count: 4_000)) == .failure(.notText))
-        #expect(try read("latin1.sql", Array("select 'caf".utf8) + [0xE9] + Array("'".utf8)) == .failure(.notText))
         #expect(try read("random.sql", (0..<5_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 129) | 0x80 }) == .failure(.notText))
         #expect(try read("empty.sql", []) == .failure(.empty))
         #expect(try read("mark-only.sql", [0xEF, 0xBB, 0xBF]) == .failure(.empty))
@@ -350,6 +366,25 @@ private let corpus = [
         try FileManager.default.createSymbolicLink(atPath: dangling.path, withDestinationPath: "/nonexistent/x.sql")
         #expect(SQLPreview.read(dangling) == .failure(.notAFile))
         for error in [SQLPreviewError.notText, .empty, .notAFile, .engine("x")] { #expect(error.sentence.hasSuffix(".") || error.sentence.hasSuffix("x")) }
+    }
+
+    @Test func wideTextWithoutItsMarkIsReadWhereItCanBeTold() throws {
+        let files = try SQLFiles()
+        // Every second byte a zero, the others plain letters: sixteen bits a character, in either order.
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            let wide = try SQLPreview.read(try files.file("bare-\(encoding.rawValue).sql", "select 1 as x;\r\nselect 2;\r\n".data(using: encoding)!)).get()
+            #expect(wide.text == "SELECT 1 AS x;\nSELECT 2;\n" && wide.statements == 2)
+        }
+        // Longer than is read: cut at a whole character, and said to be cut.
+        let long = String(repeating: "select 1;\n", count: 400).data(using: .utf16LittleEndian)!
+        var limits = SQLPreviewLimits()
+        limits.bytes = 1_001
+        let cut = try SQLPreview.read(try files.file("long.sql", long), limits: limits).get()
+        #expect(cut.isCut && cut.text.hasPrefix("SELECT 1;\nSELECT 1;") && !cut.text.unicodeScalars.contains("\u{0}"))
+        // Zeros elsewhere, or other things than plain letters between them: not told, and not text.
+        #expect(SQLPreview.read(try files.file("zeros.sql", Data([0x53, 0x00, 0x45, 0x00, 0x00, 0x00]))) == .failure(.notText))
+        #expect(SQLPreview.read(try files.file("codes.sql", Data([0x01, 0x00, 0x02, 0x00, 0x03, 0x00]))) == .failure(.notText))
+        #expect(SQLPreview.read(try files.file("odd.sql", Data([0x53, 0x00, 0x45, 0x00, 0x4C]))) == .failure(.notText))
     }
 
     @Test func textInOtherShapesIsRead() throws {
@@ -362,6 +397,11 @@ private let corpus = [
             let wide = try SQLPreview.read(try files.file("wide-\(encoding.rawValue).sql", Data(mark) + "select 'ü🦆' as x".data(using: encoding)!)).get()
             #expect(wide.text == "SELECT 'ü🦆' AS x")
         }
+        // A one-byte encoding: Latin 1, and the one of Windows with its quotes and its euro.
+        let latin = try SQLPreview.read(try files.file("latin1.sql", Data(Array("select 'caf".utf8) + [0xE9] + Array("'".utf8)))).get()
+        #expect(latin.text == "SELECT 'café'")
+        let older = try SQLPreview.read(try files.file("cp1252.sql", Data(Array("select 1 -- ".utf8) + [0x93, 0x80, 0x94, 0x20, 0x96]))).get()
+        #expect(older.text == "SELECT 1 -- “€” –")
         let windows = try SQLPreview.read(try files.file("windows.sql", "select 1;\r\nselect 2;\r\n")).get()
         #expect(windows.text == "SELECT 1;\nSELECT 2;\n" && windows.lines == 2 && windows.statements == 2)
         // Only comments, only white space: the text.
